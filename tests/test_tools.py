@@ -468,3 +468,60 @@ async def test_sandbox_truncates_huge_stdout_in_evidence_node() -> None:
     assert res.ok is True
     assert len(ev.quote_or_stdout) <= _MAX_EVIDENCE_STDOUT_CHARS
     assert ev.quote_or_stdout.endswith("... [truncated]")
+
+
+@pytest.mark.asyncio
+async def test_audit_hardening_sandbox_escapes_web_cgnat_searxng_and_workspace_errors(
+    tmp_path: Path,
+) -> None:
+    from chain_of_command.config import get_profile_settings
+
+    scadg = FakeSCADG("run_hardening")
+    sbx = PythonSandbox.from_profile(get_profile_settings("slm"), timeout_sec=10)
+    assert sbx.rss_limit_mb == 512
+    assert sbx.vmem_limit_mb == 2048
+
+    # #2: All sandbox bypass vectors (sys.meta_path.pop(0), posix.system, z3 ctypes.CDLL, os._exit) blocked
+    escape_results = await sbx.execute_batch(
+        {
+            "meta_pop": "import sys; sys.meta_path.pop(0); import socket; socket.socket()",
+            "posix_sys": "import posix; posix.system('echo PWNED')",
+            "z3_cdll": "import z3; import z3.z3core; z3.z3core.ctypes.CDLL(None)",
+            "os_exit": "import os; os._exit(0)",
+        },
+        scadg,
+        "spec_sec",
+    )
+    for name, res in escape_results.items():
+        assert res.ok is False, f"Escape vector '{name}' was NOT blocked: {res}"
+        assert "PermissionError" in (res.error or ""), f"Unexpected error for {name}: {res.error}"
+
+    # #11: CGNAT 100.64.0.1 is blocked by SSRF filter; searxng without searxng_url raises ValueError
+    web_fetch_client = WebTools(
+        enabled=True,
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, text="ok")),
+    )
+    with pytest.raises(PermissionError, match="SSRF"):
+        await web_fetch_client.web_fetch("http://100.64.0.1/internal", scadg)
+
+    web_searx = WebTools(
+        enabled=True,
+        provider="searxng",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"results": []})),
+    )
+    with pytest.raises(ValueError, match="searxng_url"):
+        await web_searx.web_search("test", scadg)
+
+    # #13: WorkspaceTools.flush_pending_commits must surface SCADG commit errors instead of swallowing them
+    class _FailingSCADG(FakeSCADG):
+        async def commit_delta(
+            self, delta: GraphDelta, expected_version: int | None = None
+        ) -> CommitResult:
+            await asyncio.sleep(0)
+            raise RuntimeError("sqlite disk full")
+
+    (tmp_path / "doc.txt").write_text("hello", encoding="utf-8")
+    ws = WorkspaceTools(tmp_path, _FailingSCADG("run_fail_ws"))
+    ws.read_file("doc.txt")
+    with pytest.raises(RuntimeError, match="sqlite disk full"):
+        await ws.flush_pending_commits()

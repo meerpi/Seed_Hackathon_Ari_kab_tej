@@ -13,6 +13,7 @@ import re
 import shutil
 import tempfile
 import uuid
+import weakref
 from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any, ClassVar
@@ -29,7 +30,8 @@ from chain_of_command.graph.models import (
 _SKIP_DIRS: frozenset[str] = frozenset(
     {".git", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache"}
 )
-_WORKSPACE_LOCKS: dict[Path, asyncio.Lock] = {}
+_WORKSPACE_LOCKS: weakref.WeakValueDictionary[Path, asyncio.Lock] = weakref.WeakValueDictionary()
+_MAX_CACHED_RUN_ROOTS = 128
 
 
 def _get_canonical_lock(resolved_root: Path) -> asyncio.Lock:
@@ -242,9 +244,13 @@ class WorkspaceTools:
             asyncio.run(_resume_started_coro(first_yield, coro))
 
     async def flush_pending_commits(self) -> None:
-        """Await any background evidence commits scheduled from sync calls."""
-        if self._pending_commits:
-            await asyncio.gather(*list(self._pending_commits), return_exceptions=True)
+        """Await any background evidence commits scheduled from sync calls and surface errors."""
+        if not self._pending_commits:
+            return
+        results = await asyncio.gather(*list(self._pending_commits), return_exceptions=True)
+        for res in results:
+            if isinstance(res, BaseException):
+                raise res
 
     def list_files(self) -> list[str]:
         """List all regular files strictly inside the workspace jail as sorted POSIX paths."""
@@ -414,6 +420,8 @@ class WorkspaceTools:
                 resolved_targets.append((patch, target))
 
             self._RUN_JAIL_ROOTS[run_id] = jail
+            while len(self._RUN_JAIL_ROOTS) > _MAX_CACHED_RUN_ROOTS:
+                self._RUN_JAIL_ROOTS.pop(next(iter(self._RUN_JAIL_ROOTS)))
             store.save_patch_backups(backups)
 
             applied_paths: list[str] = []
@@ -502,6 +510,7 @@ class WorkspaceTools:
             "patches_rolled_back",
             {"jail_root": str(resolved_jail), "paths": restored},
         )
+        cls._RUN_JAIL_ROOTS.pop(run_id, None)
         return restored
 
 

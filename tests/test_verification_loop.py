@@ -639,3 +639,118 @@ async def test_broken_auditor_z3_script_does_not_emit_false_contradiction_and_st
     calls_before = len(llm_sc.calls)
     assert await aud_sc.run_evse_probe(claim) is False
     assert len(llm_sc.calls) == calls_before
+
+
+@pytest.mark.asyncio
+async def test_audit_hardening_evse_negation_z3_verdicts_loop_stale_reset_and_backoff_budget() -> (
+    None
+):
+    # #7: EVSE must NOT promote negated prose replies like "This statement is not true."
+    for negated in (
+        "This statement is not true.",
+        "This claim is not verified.",
+        "Cannot be supported from established facts.",
+    ):
+        assert BlindAuditors._is_affirmative_sample(negated) is False
+
+    # #8: Z3 stdout "no contradiction found" / "not unsat" must NOT emit a false CONTRADICTION,
+    # and missing target_node_id must NOT emit a fake "cross_step" placeholder when a node exists.
+    snap_z3 = GraphSnapshot(
+        run_id="run_z3_guard",
+        decisions=[DecisionNode(id="D_real", action="Deploy in Q2", owner_agent="finance_lead")],
+    )
+    llm_z3 = FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "tickets": [],
+                    "target_node_id": "",
+                    "z3_script": "print('no contradiction found; not unsat')",
+                }
+            ),
+            json.dumps(
+                {
+                    "tickets": [],
+                    "target_node_id": "",
+                    "z3_script": "print('unsat')",
+                }
+            ),
+        ]
+    )
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    budget = BudgetGovernor(get_profile_settings("slm"))
+    auditors = BlindAuditors(llm_z3, _StubProjector(), sbx, budget)
+
+    assert await auditors.audit_cross_step(snap_z3) == []
+    real_unsat_tickets = await auditors.audit_cross_step(snap_z3)
+    assert len(real_unsat_tickets) == 1
+    assert real_unsat_tickets[0].target_node_id == "D_real"
+
+    # #10: LoopController must allow rework on an ATMS STALE re-run after prior ACCEPT,
+    # and ignore global ConstraintNode / other-task nodes when checking regressions.
+    lc = LoopController(r_max=2, c_max=2, budget=budget)
+    snap_ok = GraphSnapshot(
+        run_id="run_stale_lc",
+        version=1,
+        claims=[
+            ClaimNode(
+                id="C_t1",
+                text="Initial valid claim.",
+                epistemic_tier=EpistemicTier.DERIVED,
+                supported_by=["P1"],
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    assert lc.evaluate_rework("T1", [], snap_ok).action == LoopActionType.ACCEPT
+    t_fresh = RejectionTicket(
+        ticket_id="tf1",
+        target_node_id="C_t1_new",
+        defect_class=DefectClass.UNSOURCED_FIGURE,
+        auditor_name="det_gate",
+        concrete_evidence="Figure 99% in C_t1_new lacks source.",
+        required_fix="Cite verified source.",
+    )
+    d_rerun = lc.evaluate_rework("T1", [t_fresh], snap_ok.model_copy(update={"version": 2}))
+    assert d_rerun.action == LoopActionType.REWORK
+
+    # #16: Conformal Back-Off rejects incomplete assumption promotion without placeholder strings
+    # ("unspecified" / "requires verification") and records LLM call in BudgetGovernor.
+    scadg = FakeSCADG("run_backoff_strict")
+    scadg._snapshot = snap_ok.model_copy(deep=True)
+    llm_incomplete = FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "actions": [
+                        {
+                            "node_id": "C_t1",
+                            "strategy": "PROMOTE_ASSUMPTION_WITH_THRESHOLD",
+                            "revised_text": "Assuming demand stays stable.",
+                            "parameter_name": "demand",
+                            "assumed_value_or_range": "",
+                            "sensitivity_threshold": "",
+                        }
+                    ]
+                }
+            )
+        ]
+    )
+    calls_before = budget.calls_used
+    t_inc = RejectionTicket(
+        ticket_id="ti1",
+        target_node_id="C_t1",
+        defect_class=DefectClass.UNSUPPORTED_CLAIM,
+        auditor_name="det_gate",
+        concrete_evidence="Claim C_t1 lacks primary evidence.",
+        required_fix="Promote with threshold or mark knowledge gap.",
+    )
+    await lc.apply_conformal_backoff(
+        scadg, llm_incomplete, DeterministicGate(FakeSandbox()), FakeSandbox(), [t_inc]
+    )
+    assert budget.calls_used == calls_before + 1
+    # Must NOT have committed placeholder assumption strings; fell back cleanly to KNOWLEDGE_GAP
+    assert not any(
+        a.assumed_value_or_range == "unspecified" for a in scadg.get_snapshot().assumptions
+    )
+    assert any(c.id == "C_t1_gap" for c in scadg.get_snapshot().claims)

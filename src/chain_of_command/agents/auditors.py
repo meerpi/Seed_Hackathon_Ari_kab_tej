@@ -12,6 +12,7 @@ import re
 import uuid
 from typing import Any
 
+from chain_of_command.agents.det_gate import _TransientSCADG
 from chain_of_command.contracts import (
     BudgetGovernorProtocol,
     LLMClientProtocol,
@@ -22,10 +23,8 @@ from chain_of_command.contracts import (
 from chain_of_command.graph.models import (
     AuditVerdict,
     ClaimNode,
-    CommitResult,
     DefectClass,
     EpistemicTier,
-    GraphDelta,
     GraphSnapshot,
     NodeStatus,
     RejectionTicket,
@@ -35,8 +34,12 @@ from chain_of_command.scheduler.loop_control import validate_ticket_contract
 _AGENT_ID_SCRUB_RE = re.compile(r"\b(?:spec|specialist|worker|agent)[_\-\s]?\d+\b", re.IGNORECASE)
 _AFFIRMATIVE_RE = re.compile(r"\b(?:TRUE|YES|VERIFIED|SUPPORTED|ESTABLISHED)\b", re.IGNORECASE)
 _NEGATIVE_RE = re.compile(
-    r"\b(?:FALSE|NO|UNCERTAIN|UNVERIFIED|CONFLICTING|UNKNOWN)\b", re.IGNORECASE
+    r"\b(?:FALSE|NO|NOT|NEVER|CANNOT|CAN['’]?T|ISN['’]?T|AREN['’]?T|DOESN['’]?T|"
+    r"UNCERTAIN|UNVERIFIED|UNSUPPORTED|CONFLICTING|UNKNOWN|INCORRECT|INACCURATE)\b",
+    re.IGNORECASE,
 )
+_Z3_UNSAT_LINE_RE = re.compile(r"(?im)^\s*(?:unsat|contradiction(?:\s*[:!-].*)?)\s*$")
+_Z3_NEGATED_UNSAT_RE = re.compile(r"(?i)\b(?:no|not|without|zero)\s+(?:unsat|contradiction)\b")
 
 _EVSE_TEMPLATES: tuple[str, str, str] = (
     "Evaluate the following standalone general statement strictly from established factual "
@@ -49,39 +52,40 @@ _EVSE_TEMPLATES: tuple[str, str, str] = (
 )
 
 
-class _ReadOnlyAuditSCADG:
-    """Fallback read-only SCADG wrapper if no live SCADGEngine was passed to BlindAuditors."""
-
-    def __init__(self, snapshot: GraphSnapshot) -> None:
-        self._snapshot = snapshot
-
-    async def commit_delta(
-        self,
-        delta: GraphDelta,
-        expected_version: int | None = None,
-    ) -> CommitResult:
-        return CommitResult(accepted=True, new_version=self._snapshot.version)
-
-    async def invalidate_dependents(self, node_ids: list[str], reason: str) -> list[str]:
-        return []
-
-    async def resolve_provenance_collision(self, node_a: str, node_b: str) -> str | None:
-        return None
-
-    async def lookup_entity_summary(
-        self,
-        target_agent: str,
-        ref_ids: list[str] | None = None,
-    ) -> str | None:
-        return None
-
-    def get_snapshot(self) -> GraphSnapshot:
-        return self._snapshot
+def _scrub_identities(text: str, snapshot: GraphSnapshot | None = None) -> str:
+    """Defense-in-depth scrubbing of numbered and named worker identifiers from blind audit slices."""
+    scrubbed = _AGENT_ID_SCRUB_RE.sub("[REDACTED_OWNER]", text)
+    if snapshot is None:
+        return scrubbed
+    owners = {
+        n.owner_agent.strip()
+        for coll in (snapshot.figures, snapshot.assumptions, snapshot.claims, snapshot.decisions)
+        for n in coll
+        if n.owner_agent and n.owner_agent.strip().lower() not in {"system", "lead"}
+    }
+    for owner in sorted(owners, key=len, reverse=True):
+        scrubbed = re.sub(rf"\b{re.escape(owner)}\b", "[REDACTED_OWNER]", scrubbed)
+    return scrubbed
 
 
-def _scrub_identities(text: str) -> str:
-    """Defense-in-depth scrubbing of worker identifiers from blind audit slices."""
-    return _AGENT_ID_SCRUB_RE.sub("[REDACTED_OWNER]", text)
+def _first_active_node_id(snapshot: GraphSnapshot, preferred: list[str] | None = None) -> str:
+    if preferred:
+        return preferred[0]
+    inactive = {NodeStatus.REJECTED, NodeStatus.SUPERSEDED, NodeStatus.STALE, NodeStatus.DISPUTED}
+    for coll in (snapshot.decisions, snapshot.claims, snapshot.figures, snapshot.constraints):
+        for node in coll:
+            if node.status not in inactive:
+                return node.id
+    return ""
+
+
+def _stdout_proves_unsat(stdout: str) -> bool:
+    for line in stdout.splitlines():
+        if _Z3_NEGATED_UNSAT_RE.search(line):
+            continue
+        if _Z3_UNSAT_LINE_RE.match(line):
+            return True
+    return False
 
 
 def _parse_defect_class(raw: Any, default: DefectClass) -> DefectClass:
@@ -142,7 +146,7 @@ class BlindAuditors:
         self._scadg = scadg
 
     def _sandbox_scadg(self, snapshot: GraphSnapshot) -> SCADGProtocol:
-        return self._scadg if self._scadg is not None else _ReadOnlyAuditSCADG(snapshot)
+        return self._scadg if self._scadg is not None else _TransientSCADG(snapshot)
 
     async def _run_single_auditor(
         self,
@@ -153,6 +157,7 @@ class BlindAuditors:
         default_defect: DefectClass,
         snapshot: GraphSnapshot,
         allow_script: bool = False,
+        fallback_node_ids: list[str] | None = None,
     ) -> tuple[list[RejectionTicket], int]:
         if self._budget.exhausted():
             return [], 0
@@ -179,16 +184,15 @@ class BlindAuditors:
                     self._sandbox_scadg(snapshot),
                     auditor_name,
                 )
-                stdout_lower = res.stdout.lower()
-                is_unsat = "unsat" in stdout_lower or "contradiction" in stdout_lower
+                is_unsat = _stdout_proves_unsat(res.stdout)
                 is_explicit_assertion = (
                     not res.ok
                     and not res.timed_out
                     and (res.error or "").startswith("AssertionError:")
                 )
                 if (res.ok and is_unsat) or is_explicit_assertion:
-                    target_id = (
-                        str(payload.get("target_node_id") or "cross_step").strip() or "cross_step"
+                    target_id = str(payload.get("target_node_id") or "").strip() or (
+                        _first_active_node_id(snapshot, fallback_node_ids)
                     )
                     proof = (res.stdout.strip() or res.error or res.stderr.strip())[:300]
                     ticket = RejectionTicket(
@@ -219,7 +223,7 @@ class BlindAuditors:
     ) -> AuditVerdict:
         """Run Stage 3B blind audit on a stripped slice (1 call if merged/LOW_MEM, else 3 concurrent)."""
         raw_slice = self._projector.compile_audit_slice(snapshot, node_ids)
-        blind_slice = _scrub_identities(raw_slice)
+        blind_slice = _scrub_identities(raw_slice, snapshot)
 
         all_tickets: list[RejectionTicket] = []
         calls_used = 0
@@ -239,6 +243,7 @@ class BlindAuditors:
                 default_defect=DefectClass.UNSUPPORTED_CLAIM,
                 snapshot=snapshot,
                 allow_script=True,
+                fallback_node_ids=node_ids,
             )
             all_tickets.extend(tickets)
             calls_used += used
@@ -271,6 +276,7 @@ class BlindAuditors:
                     default_defect=DefectClass.UNSUPPORTED_CLAIM,
                     snapshot=snapshot,
                     allow_script=False,
+                    fallback_node_ids=node_ids,
                 ),
                 self._run_single_auditor(
                     auditor_name="contradiction_auditor",
@@ -279,6 +285,7 @@ class BlindAuditors:
                     default_defect=DefectClass.CONTRADICTION,
                     snapshot=snapshot,
                     allow_script=True,
+                    fallback_node_ids=node_ids,
                 ),
                 self._run_single_auditor(
                     auditor_name="epistemic_falsifier",
@@ -287,6 +294,7 @@ class BlindAuditors:
                     default_defect=DefectClass.UNSUPPORTED_CLAIM,
                     snapshot=snapshot,
                     allow_script=False,
+                    fallback_node_ids=node_ids,
                 ),
             )
             for t_list, used in results:
@@ -347,13 +355,24 @@ class BlindAuditors:
 
     async def audit_cross_step(self, snapshot: GraphSnapshot) -> list[RejectionTicket]:
         """Per-wave & pre-synthesis cross-specialist Contradiction Auditor backed by Python/Z3."""
-        excluded_statuses = {NodeStatus.REJECTED, NodeStatus.SUPERSEDED, NodeStatus.STALE}
+        excluded_statuses = {
+            NodeStatus.REJECTED,
+            NodeStatus.SUPERSEDED,
+            NodeStatus.STALE,
+            NodeStatus.DISPUTED,
+        }
         lines: list[str] = ["CROSS-SPECIALIST ANONYMIZED SCADG SLICE"]
         for fig in snapshot.figures:
             if fig.status not in excluded_statuses:
                 lines.append(
                     f"FIGURE {fig.id}: ({fig.entity}, {fig.metric}, {fig.time_scope}) = "
                     f"{fig.raw_text} [{fig.value} {fig.unit} / {fig.denominator}] origin={fig.origin.value}"
+                )
+        for assumption in snapshot.assumptions:
+            if assumption.status not in excluded_statuses:
+                lines.append(
+                    f"ASSUMPTION {assumption.id}: {assumption.parameter_name}="
+                    f"{assumption.assumed_value_or_range} ({assumption.statement})"
                 )
         for claim in snapshot.claims:
             if claim.status not in excluded_statuses:
@@ -365,7 +384,7 @@ class BlindAuditors:
             if con.status not in excluded_statuses:
                 lines.append(f"CONSTRAINT {con.id}: {con.description} | expr={con.expression_py}")
 
-        blind_slice = _scrub_identities("\n".join(lines))
+        blind_slice = _scrub_identities("\n".join(lines), snapshot)
         system_prompt = (
             "You are the context-blind Cross-Step Contradiction Auditor with Python/Z3 access. "
             "Inspect figures, claims, decisions, and constraints across independent branches. "
@@ -399,6 +418,8 @@ class BlindAuditors:
         return has_aff and not has_neg
 
     async def _run_evse_probe_with_count(self, claim: ClaimNode) -> tuple[bool, int]:
+        if self._budget.exhausted():
+            return False, 0
         if hasattr(self._budget, "record_evse_probe"):
             self._budget.record_evse_probe()  # type: ignore[attr-defined] # reason: optional helper on BudgetGovernor beyond frozen Protocol
 

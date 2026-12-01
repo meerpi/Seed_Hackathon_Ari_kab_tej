@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import ipaddress
+import json
 import re
 import socket
 import uuid
@@ -48,18 +49,10 @@ _BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
 
 
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True if ``ip`` is loopback, private, link-local, multicast, reserved, or unspecified."""
+    """Return True for any non-global address (loopback, private, CGNAT, link-local, multicast, reserved)."""
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        if _is_blocked_ip(ip.ipv4_mapped):
-            return True
-    return bool(
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+        return not ip.ipv4_mapped.is_global
+    return not ip.is_global
 
 
 class _HTMLTextExtractor(HTMLParser):
@@ -244,20 +237,45 @@ class WebTools:
                         f"SSRF blocked: hostname '{host}' resolved to private/loopback IP '{resolved_ip}'."
                     )
 
+    async def _read_bounded_response(
+        self,
+        client: httpx.AsyncClient,
+        method: str,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[str, str]:
+        async with client.stream(
+            method, url, params=params, json=json_body, headers=headers
+        ) as resp:
+            resp.raise_for_status()
+            content_type = resp.headers.get("content-type", "").lower()
+            encoding = resp.encoding or "utf-8"
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes():
+                remaining = _MAX_RESPONSE_BYTES - len(buf)
+                if remaining <= 0:
+                    break
+                buf.extend(chunk[:remaining])
+                if len(buf) >= _MAX_RESPONSE_BYTES:
+                    break
+            return bytes(buf).decode(encoding, errors="replace"), content_type
+
     async def _search_duckduckgo(
         self,
         client: httpx.AsyncClient,
         query: str,
     ) -> list[dict[str, str]]:
-        resp = await client.get("https://html.duckduckgo.com/html/", params={"q": query})
-        resp.raise_for_status()
-        content_type = resp.headers.get("content-type", "").lower()
+        body, content_type = await self._read_bounded_response(
+            client, "GET", "https://html.duckduckgo.com/html/", params={"q": query}
+        )
         if "application/json" in content_type:
-            data = resp.json()
-            return self._normalize_json_results(data)
+            return self._normalize_json_results(json.loads(body))
 
         parser = _DuckDuckGoHTMLParser()
-        parser.feed(resp.text)
+        parser.feed(body)
         return parser.results[:8]
 
     async def _search_tavily(
@@ -272,9 +290,10 @@ class WebTools:
         }
         if self.api_key:
             payload["api_key"] = self.api_key
-        resp = await client.post("https://api.tavily.com/search", json=payload)
-        resp.raise_for_status()
-        return self._normalize_json_results(resp.json())
+        body, _ = await self._read_bounded_response(
+            client, "POST", "https://api.tavily.com/search", json_body=payload
+        )
+        return self._normalize_json_results(json.loads(body))
 
     async def _search_brave(
         self,
@@ -284,13 +303,14 @@ class WebTools:
         headers: dict[str, str] = {"Accept": "application/json"}
         if self.api_key:
             headers["X-Subscription-Token"] = self.api_key
-        resp = await client.get(
+        body, _ = await self._read_bounded_response(
+            client,
+            "GET",
             "https://api.search.brave.com/res/v1/web/search",
             params={"q": query, "count": 5},
             headers=headers,
         )
-        resp.raise_for_status()
-        data = resp.json()
+        data = json.loads(body)
         raw_items = data.get("web", {}).get("results", [])
         return [
             {
@@ -307,13 +327,13 @@ class WebTools:
         client: httpx.AsyncClient,
         query: str,
     ) -> list[dict[str, str]]:
-        base = (self.searxng_url or "http://127.0.0.1:8888").rstrip("/")
-        resp = await client.get(
-            f"{base}/search",
-            params={"q": query, "format": "json"},
+        if not self.searxng_url or not self.searxng_url.strip():
+            raise ValueError("searxng_url must be configured when provider='searxng'.")
+        base = self.searxng_url.strip().rstrip("/")
+        body, _ = await self._read_bounded_response(
+            client, "GET", f"{base}/search", params={"q": query, "format": "json"}
         )
-        resp.raise_for_status()
-        return self._normalize_json_results(resp.json())
+        return self._normalize_json_results(json.loads(body))
 
     @staticmethod
     def _normalize_json_results(data: dict[str, Any]) -> list[dict[str, str]]:
@@ -341,7 +361,7 @@ class WebTools:
     ) -> tuple[EvidenceNode, str]:
         """Search configured provider and log verbatim URLs + excerpts to SCADG BEFORE returning."""
         self._require_enabled()
-        async with self._make_client() as client:
+        async with self._make_client(follow_redirects=False) as client:
             if self.provider == "tavily":
                 results = await self._search_tavily(client, query)
             elif self.provider == "brave":

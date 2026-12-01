@@ -5,12 +5,14 @@ Owned by Lane 2 (Kabir). Implements `LoopControllerProtocol` from `contracts.py`
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from chain_of_command.agents.det_gate import NumericMatcher
 from chain_of_command.contracts import (
+    BudgetGovernorProtocol,
     DeterministicGateProtocol,
     LLMClientProtocol,
     SandboxProtocol,
@@ -30,6 +32,8 @@ from chain_of_command.graph.models import (
     NodeStatus,
     RejectionTicket,
 )
+
+logger = logging.getLogger(__name__)
 
 _STYLE_ONLY_RE = re.compile(
     r"\b(?:tone|style|stylistic|phrasing|wording|formatting|readability|verbose|wordy|"
@@ -120,11 +124,41 @@ def _strip_unbacked_tokens(text: str, matcher: NumericMatcher) -> str:
 class LoopController:
     """Monotonic defect-latching loop controller with best-so-far rollback and bounded back-off."""
 
-    def __init__(self, r_max: int = 2, c_max: int = 2) -> None:
+    def __init__(
+        self,
+        r_max: int = 2,
+        c_max: int = 2,
+        budget: BudgetGovernorProtocol | None = None,
+    ) -> None:
         self.r_max = max(0, r_max)
         self.c_max = max(0, c_max)
+        self._budget = budget
         self._tasks: dict[str, _TaskLoopState] = {}
         self.cascade_waves_used: int = 0
+
+    def reset_task(self, task_id: str) -> None:
+        """Reset monotonic loop state for ``task_id`` before an ATMS STALE re-execution."""
+        self._tasks.pop(task_id, None)
+
+    @staticmethod
+    def _task_output_node_ids(
+        snapshot: GraphSnapshot,
+        task_id: str,
+        failing_set: set[str],
+    ) -> set[str]:
+        """Return output node IDs scoped to ``task_id`` (excluding global constraints/evidence)."""
+        task_owners = {t.assigned_agent for t in snapshot.tasks if t.task_id == task_id}
+        output_nodes = (
+            *snapshot.figures,
+            *snapshot.assumptions,
+            *snapshot.claims,
+            *snapshot.decisions,
+        )
+        if not task_owners and failing_set:
+            task_owners = {n.owner_agent for n in output_nodes if n.id in failing_set}
+        if task_owners:
+            return {n.id for n in output_nodes if n.owner_agent in task_owners}
+        return {n.id for n in output_nodes}
 
     def can_cascade(self) -> bool:
         """Return True if another ATMS cascade wave is allowed under global `c_max`."""
@@ -160,10 +194,15 @@ class LoopController:
         failing_set = set(failing_nodes)
 
         state = self._tasks.setdefault(task_id, _TaskLoopState())
+        # A call arriving after a prior ACCEPT indicates an ATMS STALE re-run; start a fresh cycle.
+        if state.attempts > 0 and state.prev_defect_sum == 0:
+            state = _TaskLoopState()
+            self._tasks[task_id] = state
+        scoped_nodes = self._task_output_node_ids(snapshot, task_id, failing_set)
 
         if total_defects == 0:
             state.cleared_nodes.update(state.prev_failing_nodes)
-            state.cleared_nodes.update(snapshot.all_node_ids())
+            state.cleared_nodes.update(scoped_nodes)
             state.best_defect_sum = 0
             state.best_version = snapshot.version
             state.best_snapshot = snapshot.model_copy(deep=True)
@@ -208,8 +247,8 @@ class LoopController:
 
         # Update cleared nodes & best-so-far latch
         if state.attempts == 0:
-            # Nodes present in snapshot that passed without defects are latched as clean
-            state.cleared_nodes.update(snapshot.all_node_ids() - failing_set)
+            # Output nodes owned by this task that passed without defects are latched as clean
+            state.cleared_nodes.update(scoped_nodes - failing_set)
         else:
             newly_cleared = state.prev_failing_nodes - failing_set
             state.cleared_nodes.update(newly_cleared)
@@ -302,12 +341,15 @@ class LoopController:
         draft_parts: list[str] = []
         handled_ids: set[str] = set()
 
+        snapshot_node_ids = snapshot.all_node_ids()
         try:
-            _resp, parsed = await llm.complete_json_with_repair(
+            resp, parsed = await llm.complete_json_with_repair(
                 messages,
                 max_tokens=512,
                 thinking_mode="off",
             )
+            if self._budget is not None:
+                self._budget.record_call(resp.input_tokens, resp.output_tokens)
             payload = (
                 parsed.payload if parsed.payload and isinstance(parsed.payload, dict) else None
             )
@@ -329,15 +371,10 @@ class LoopController:
                     if not nid or not revised_text:
                         continue
 
-                    handled_ids.add(nid)
-                    draft_parts.append(revised_text)
-
                     if strategy == "PROMOTE_ASSUMPTION_WITH_THRESHOLD":
-                        param = str(item.get("parameter_name") or nid)
-                        val_range = str(item.get("assumed_value_or_range") or "unspecified")
-                        threshold = str(
-                            item.get("sensitivity_threshold") or "requires verification"
-                        )
+                        param = str(item.get("parameter_name") or nid).strip()
+                        val_range = str(item.get("assumed_value_or_range") or "").strip()
+                        threshold = str(item.get("sensitivity_threshold") or "").strip()
                         py_check = str(item.get("python_check") or "").strip()
                         if py_check:
                             _ev, sbx_res = await sandbox.execute(
@@ -345,6 +382,10 @@ class LoopController:
                             )
                             if sbx_res.ok and sbx_res.stdout.strip():
                                 threshold = sbx_res.stdout.strip()[:200]
+                        if not val_range or not threshold:
+                            continue
+                        handled_ids.add(nid)
+                        draft_parts.append(revised_text)
                         a_id = f"A_backoff_{nid}"
                         new_assumptions.append(
                             AssumptionNode(
@@ -367,36 +408,42 @@ class LoopController:
                                 status=NodeStatus.BACKED_OFF,
                             )
                         )
-                        new_edges.append(
-                            GraphEdge(
-                                source_id=f"{nid}_backed_off",
-                                target_id=nid,
-                                edge_type=EdgeType.SUPERSEDES,
-                                reason="Conformal back-off promoted to explicit assumption",
+                        if nid in snapshot_node_ids:
+                            new_edges.append(
+                                GraphEdge(
+                                    source_id=f"{nid}_backed_off",
+                                    target_id=nid,
+                                    edge_type=EdgeType.SUPERSEDES,
+                                    reason="Conformal back-off promoted to explicit assumption",
+                                )
                             )
-                        )
                     elif strategy == "BRANCH_CONDITIONAL":
-                        cond_target = str(item.get("conditional_on") or nid)
+                        cond_target = str(item.get("conditional_on") or nid).strip()
+                        handled_ids.add(nid)
+                        draft_parts.append(revised_text)
                         new_claims.append(
                             ClaimNode(
                                 id=f"{nid}_conditional",
                                 text=revised_text,
                                 epistemic_tier=EpistemicTier.EXPLICIT_ASSUMPTION,
-                                supported_by=[nid] if nid in snapshot.all_node_ids() else [],
+                                supported_by=[nid] if nid in snapshot_node_ids else [],
                                 owner_agent="conformal_backoff",
                                 status=NodeStatus.BACKED_OFF,
                             )
                         )
-                        new_edges.append(
-                            GraphEdge(
-                                source_id=f"{nid}_conditional",
-                                target_id=cond_target,
-                                edge_type=EdgeType.CONDITIONAL_ON,
-                                reason="Preserved unresolved contradiction as conditional branch",
+                        if cond_target in snapshot_node_ids:
+                            new_edges.append(
+                                GraphEdge(
+                                    source_id=f"{nid}_conditional",
+                                    target_id=cond_target,
+                                    edge_type=EdgeType.CONDITIONAL_ON,
+                                    reason="Preserved unresolved contradiction as conditional branch",
+                                )
                             )
-                        )
                     else:
                         # STRIP_PRECISION or MARK_KNOWLEDGE_GAP
+                        handled_ids.add(nid)
+                        draft_parts.append(revised_text)
                         tier = EpistemicTier.KNOWLEDGE_GAP
                         new_claims.append(
                             ClaimNode(
@@ -408,14 +455,15 @@ class LoopController:
                                 status=NodeStatus.BACKED_OFF,
                             )
                         )
-                        new_edges.append(
-                            GraphEdge(
-                                source_id=f"{nid}_backed_off",
-                                target_id=nid,
-                                edge_type=EdgeType.SUPERSEDES,
-                                reason=f"Conformal back-off ({strategy or 'MARK_KNOWLEDGE_GAP'})",
+                        if nid in snapshot_node_ids:
+                            new_edges.append(
+                                GraphEdge(
+                                    source_id=f"{nid}_backed_off",
+                                    target_id=nid,
+                                    edge_type=EdgeType.SUPERSEDES,
+                                    reason=f"Conformal back-off ({strategy or 'MARK_KNOWLEDGE_GAP'})",
+                                )
                             )
-                        )
 
                 if handled_ids >= set(target_ids):
                     candidate_delta = GraphDelta(
@@ -425,7 +473,10 @@ class LoopController:
                         claims=new_claims,
                         edges=new_edges,
                     )
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "Conformal back-off micro-call failed; using deterministic fallback: %s", exc
+            )
             candidate_delta = None
 
         # Verify the 1-shot LLM micro-call strictly through Stage 3A DeterministicGate
@@ -468,14 +519,15 @@ class LoopController:
                         status=NodeStatus.BACKED_OFF,
                     )
                 )
-                fallback_edges.append(
-                    GraphEdge(
-                        source_id=f"{nid}_conditional",
-                        target_id=nid,
-                        edge_type=EdgeType.CONDITIONAL_ON,
-                        reason="Deterministic fallback preserving unresolved contradiction transparently.",
+                if nid in snapshot_node_ids:
+                    fallback_edges.append(
+                        GraphEdge(
+                            source_id=f"{nid}_conditional",
+                            target_id=nid,
+                            edge_type=EdgeType.CONDITIONAL_ON,
+                            reason="Deterministic fallback preserving unresolved contradiction transparently.",
+                        )
                     )
-                )
             else:
                 stripped = (
                     _strip_unbacked_tokens(orig_claim.text, matcher)
@@ -496,14 +548,15 @@ class LoopController:
                         status=NodeStatus.BACKED_OFF,
                     )
                 )
-                fallback_edges.append(
-                    GraphEdge(
-                        source_id=f"{nid}_gap",
-                        target_id=nid,
-                        edge_type=EdgeType.SUPERSEDES,
-                        reason="Deterministic Conformal Back-Off safety net.",
+                if nid in snapshot_node_ids:
+                    fallback_edges.append(
+                        GraphEdge(
+                            source_id=f"{nid}_gap",
+                            target_id=nid,
+                            edge_type=EdgeType.SUPERSEDES,
+                            reason="Deterministic Conformal Back-Off safety net.",
+                        )
                     )
-                )
 
         fallback_delta = GraphDelta(
             agent_id="conformal_backoff_det",

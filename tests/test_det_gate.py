@@ -619,3 +619,123 @@ async def test_stale_and_disputed_figures_rejected_and_uncommitted_constraint_va
         for t in sub_tickets
     )
     assert not any(t.defect_class == DefectClass.CONSTRAINT_VIOLATION for t in sub_tickets)
+
+
+@pytest.mark.asyncio
+async def test_audit_hardening_computed_bypass_claim_numbers_supersedes_units_and_ranges() -> None:
+    from chain_of_command.agents.det_gate import normalize_value_and_unit, scan_thought_hesitation
+    from chain_of_command.graph.models import DecisionNode, EdgeType, GraphEdge
+
+    # #5: lowercase SI 'm' (meters) and 't' (tonnes) must NOT become millions/trillions
+    assert normalize_value_and_unit(5.0, "m") == (5.0, "m")
+    assert normalize_value_and_unit(10.0, "t") == (10.0, "t")
+    assert normalize_value_and_unit(5.0, "M") == (5_000_000.0, "")
+
+    # Range hyphen in "10%-20%" must parse +20%, NOT -20%
+    matcher = NumericMatcher()
+    range_qtys = matcher.extract_quantities("Expected lift is 10%-20%.")
+    assert [q.normalized_value for q in range_qtys] == [10.0, 20.0]
+
+    # #1: COMPUTED figure citing only a PromptFact (no sandbox evidence) AND unbacked numbers in
+    # DERIVED ClaimNode / DecisionNode must be rejected even when draft_text omits them.
+    gate = DeterministicGate(PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536))
+    snap = GraphSnapshot(
+        run_id="run_bypass",
+        prompt_facts=[PromptFactNode(id="P1", quote="Budget is $10.")],
+    )
+    delta_bypass = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        figures=[
+            FigureNode(
+                id="F_fake_comp",
+                entity="acme",
+                metric="rev",
+                value=999_999.0,
+                raw_text="$999,999",
+                unit="USD",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["P1"],
+            )
+        ],
+        claims=[
+            ClaimNode(
+                id="C_fake_num",
+                text="Revenue grew 420% last quarter.",
+                epistemic_tier=EpistemicTier.DERIVED,
+                supported_by=["P1"],
+                owner_agent="spec_1",
+            )
+        ],
+        decisions=[
+            DecisionNode(
+                id="D_fake_num",
+                action="Allocate $750,000 immediately.",
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    tickets = await gate.audit_submission(snap, delta_bypass, "See structured graph.", "spec_1")
+    unsourced_ids = {
+        t.target_node_id for t in tickets if t.defect_class == DefectClass.UNSOURCED_FIGURE
+    }
+    assert {"F_fake_comp", "C_fake_num", "D_fake_num"}.issubset(unsourced_ids)
+
+    # #9: Valid SUPERSEDES rework update must NOT collide with the superseded snapshot figure
+    snap_old = GraphSnapshot(
+        run_id="run_sup",
+        prompt_facts=[PromptFactNode(id="P1", quote="Budget is $2M.")],
+        figures=[
+            FigureNode(
+                id="F_old",
+                entity="acme",
+                metric="budget",
+                value=1.0,
+                raw_text="$1M",
+                unit="USD_M",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+            )
+        ],
+    )
+    delta_sup = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        figures=[
+            FigureNode(
+                id="F_new",
+                entity="acme",
+                metric="budget",
+                value=2.0,
+                raw_text="$2M",
+                unit="USD_M",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+            )
+        ],
+        edges=[GraphEdge(source_id="F_new", target_id="F_old", edge_type=EdgeType.SUPERSEDES)],
+    )
+    assert await gate.audit_submission(snap_old, delta_sup, "Budget is $2M.", "spec_1") == []
+
+    # #15: Delegated hesitation scanner must NOT false-flag "100" from single digit token "1"
+    d_lp = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        claims=[
+            ClaimNode(
+                id="C1",
+                text="Revenue reached 100 units.",
+                epistemic_tier=EpistemicTier.DERIVED,
+                supported_by=["P1"],
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    assert (
+        scan_thought_hesitation(
+            None,
+            d_lp,
+            logprobs=[{"token": "1", "logprob": -2.0, "top_logprobs": {"1": -2.0, "2": -2.05}}],
+        )
+        == []
+    )

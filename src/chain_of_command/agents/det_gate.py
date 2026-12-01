@@ -21,6 +21,7 @@ from chain_of_command.contracts import SandboxProtocol
 from chain_of_command.graph.models import (
     CommitResult,
     DefectClass,
+    EdgeType,
     EpistemicTier,
     EvidenceSourceType,
     FigureNode,
@@ -32,6 +33,7 @@ from chain_of_command.graph.models import (
     RejectionTicket,
     StrictModel,
 )
+from chain_of_command.llm.parser import scan_thought_hesitation as _scan_claims_hesitation
 
 _INACTIVE_STATUSES: frozenset[NodeStatus] = frozenset(
     {
@@ -174,7 +176,7 @@ _CURRENCY_NUM_RE = re.compile(
 _NUM_UNIT_RE = re.compile(
     _APPROX_PREFIX_RE
     + r"(?<![A-Za-z\d\.])"
-    + r"(?P<neg>-)?"
+    + r"(?P<neg>(?<![A-Za-z\d\.%])-)?"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
     + r"(?:"
     + r"\s*(?P<pct>%|percent\b|pct\b)"
@@ -208,13 +210,6 @@ _STANDALONE_NUM_RE = re.compile(
     + r"(?P<neg>-)?"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d{2,})"
     + r"(?![A-Za-z\d\.\-/])",
-    re.IGNORECASE,
-)
-
-_HESITATION_RE = re.compile(
-    r"\b(?:i(?:'|’)?m\s+guessing|just\s+guessing|wild\s+guess|guessing|not\s+sure|"
-    r"no\s+idea|probably\s+around|roughly|ballpark|made\s+up|fabricat\w*|"
-    r"unsure|might\s+be\s+around|hard\s+to\s+say|i\s+think\s+maybe|assuming\s+without)\b",
     re.IGNORECASE,
 )
 
@@ -290,7 +285,8 @@ def normalize_value_and_unit(value: float, unit: str = "") -> tuple[float, str]:
         return value, _CURRENCY_SYMBOL_MAP[raw_u]
     if raw_u.upper() in _CURRENCY_CODES:
         return value, raw_u.upper()
-    if lower_u in _SCALE_MAP:
+    # Keep lowercase SI single-letter units ('m' meters, 'b' bytes, 't' tonnes) distinct from K/M/B/T scales.
+    if raw_u in {"K", "M", "B", "T"} or (len(lower_u) > 1 and lower_u in _SCALE_MAP):
         return value * _SCALE_MAP[lower_u], ""
 
     # Time/mass/data canonical aliases
@@ -647,7 +643,7 @@ class NumericMatcher:
 
 
 class _TransientSCADG:
-    """Read-only lightweight SCADG wrapper used by DeterministicGate when invoking sandbox."""
+    """Read-only lightweight SCADG wrapper used for transient sandbox verification checks."""
 
     def __init__(self, snapshot: GraphSnapshot) -> None:
         self._snapshot = snapshot
@@ -681,95 +677,8 @@ def scan_thought_hesitation(
     delta: GraphDelta,
     logprobs: list[dict[str, Any]] | None = None,
 ) -> list[HesitationFlag]:
-    """Detect mismatches between uncertain `<think>`/logprobs and confident non-assumption claims."""
-    flags: list[HesitationFlag] = []
-    matcher = NumericMatcher()
-
-    if thinking:
-        sentences = re.split(r"(?<=[\.\!\?\n])\s+", thinking)
-        hedged_sentences = [s.strip() for s in sentences if _HESITATION_RE.search(s)]
-        if hedged_sentences:
-            hedged_nums: list[tuple[ExtractedQuantity, str, str]] = []
-            for sent in hedged_sentences:
-                m_phrase = _HESITATION_RE.search(sent)
-                phrase = m_phrase.group(0) if m_phrase else "uncertainty"
-                for qty in matcher.extract_quantities(sent):
-                    hedged_nums.append((qty, phrase, sent))
-
-            for claim in delta.claims:
-                if claim.epistemic_tier in {
-                    EpistemicTier.EXPLICIT_ASSUMPTION,
-                    EpistemicTier.KNOWLEDGE_GAP,
-                }:
-                    continue
-                claim_qtys = matcher.extract_quantities(claim.text)
-                matched = False
-                for c_qty in claim_qtys:
-                    for h_qty, phrase, sent in hedged_nums:
-                        if matcher.values_match(
-                            c_qty, h_qty.normalized_value, h_qty.normalized_unit
-                        ):
-                            flags.append(
-                                HesitationFlag(
-                                    node_id=claim.id,
-                                    claim_text=claim.text,
-                                    matched_phrase=phrase,
-                                    evidence_snippet=sent[:240],
-                                    severity="hard",
-                                )
-                            )
-                            matched = True
-                            break
-                    if matched:
-                        break
-
-                if not matched:
-                    # Also check strong keyword overlap between hedged thought and non-assumption claim
-                    claim_words = {w for w in re.findall(r"[a-z]{5,}", claim.text.lower())}
-                    for sent in hedged_sentences:
-                        sent_words = {w for w in re.findall(r"[a-z]{5,}", sent.lower())}
-                        if len(claim_words & sent_words) >= 3:
-                            m_phrase = _HESITATION_RE.search(sent)
-                            flags.append(
-                                HesitationFlag(
-                                    node_id=claim.id,
-                                    claim_text=claim.text,
-                                    matched_phrase=m_phrase.group(0) if m_phrase else "uncertainty",
-                                    evidence_snippet=sent[:240],
-                                    severity="hard",
-                                )
-                            )
-                            break
-
-    if logprobs:
-        low_conf_tokens: list[str] = []
-        for entry in logprobs:
-            tok = str(entry.get("token", "")).strip()
-            lp = entry.get("logprob")
-            if isinstance(lp, (int, float)) and lp < -1.5 and re.search(r"\d", tok):
-                low_conf_tokens.append(tok)
-        if low_conf_tokens:
-            flagged_ids = {f.node_id for f in flags}
-            for claim in delta.claims:
-                if claim.id in flagged_ids or claim.epistemic_tier in {
-                    EpistemicTier.EXPLICIT_ASSUMPTION,
-                    EpistemicTier.KNOWLEDGE_GAP,
-                }:
-                    continue
-                for tok in low_conf_tokens:
-                    if tok in claim.text:
-                        flags.append(
-                            HesitationFlag(
-                                node_id=claim.id,
-                                claim_text=claim.text,
-                                matched_phrase=f"low_logprob({tok})",
-                                evidence_snippet=f"Low token confidence on '{tok}'",
-                                severity="hard",
-                            )
-                        )
-                        break
-
-    return flags
+    """Delegate hesitation scanning to the canonical `llm.parser.scan_thought_hesitation`."""
+    return _scan_claims_hesitation(thinking, delta.claims, logprobs=logprobs)
 
 
 class DeterministicGate:
@@ -848,8 +757,10 @@ class DeterministicGate:
         snapshot: GraphSnapshot,
         delta: GraphDelta,
         all_ids: set[str],
+        superseded_ids: set[str],
     ) -> list[RejectionTicket]:
         tickets: list[RejectionTicket] = []
+        updated_fig_ids = {f.id for f in delta.figures}
         figure_by_id: dict[str, FigureNode] = {
             f.id: f
             for f in list(snapshot.figures) + list(delta.figures)
@@ -858,10 +769,10 @@ class DeterministicGate:
         prompt_by_id = {p.id: p for p in list(snapshot.prompt_facts) + list(delta.prompt_facts)}
         ev_by_id = {e.id: e for e in list(snapshot.evidence) + list(delta.evidence)}
 
-        # Index existing active snapshot figures by (entity, metric, time_scope)
+        # Index existing active snapshot figures (excluding figures superseded/updated by this delta)
         existing_index: dict[tuple[str, str, str], list[FigureNode]] = {}
         for f in snapshot.figures:
-            if f.status in _INACTIVE_STATUSES:
+            if f.status in _INACTIVE_STATUSES or f.id in superseded_ids or f.id in updated_fig_ids:
                 continue
             key = (f.entity.strip().lower(), f.metric.strip().lower(), f.time_scope.strip().lower())
             existing_index.setdefault(key, []).append(f)
@@ -1052,16 +963,18 @@ class DeterministicGate:
 
         ev_by_id = {e.id: e for e in list(snapshot.evidence) + list(delta.evidence)}
 
-        # 1. COMPUTED figure replay checks (and stdout verification when code is absent)
+        # 1. COMPUTED figure replay checks (must cite at least one verified sandbox/Z3 evidence node)
         for fig in delta.figures:
             if fig.origin != FigureOrigin.COMPUTED:
                 continue
+            has_sandbox_source = False
             for sid in fig.source_ids:
                 ev = ev_by_id.get(sid)
                 if ev and ev.source_type in {
                     EvidenceSourceType.PYTHON_SANDBOX,
                     EvidenceSourceType.Z3_SOLVER,
                 }:
+                    has_sandbox_source = True
                     if ev.code:
                         cid = f"replay_{fig.id}"
                         checks[cid] = ev.code
@@ -1072,9 +985,13 @@ class DeterministicGate:
                         )
                     else:
                         out_qtys = self._matcher.extract_quantities(ev.quote_or_stdout or "")
-                        if not out_qtys or not any(
-                            self._matcher.values_match(oq, fig.value, fig.unit, fig.raw_text)
-                            for oq in out_qtys
+                        if (
+                            not ev.verified
+                            or not out_qtys
+                            or not any(
+                                self._matcher.values_match(oq, fig.value, fig.unit, fig.raw_text)
+                                for oq in out_qtys
+                            )
                         ):
                             tickets.append(
                                 self._make_ticket(
@@ -1088,14 +1005,34 @@ class DeterministicGate:
                                 )
                             )
                     break
+            if not has_sandbox_source:
+                tickets.append(
+                    self._make_ticket(
+                        target_node_id=fig.id,
+                        defect_class=DefectClass.UNSOURCED_FIGURE,
+                        concrete_evidence=(
+                            f"COMPUTED figure '{fig.id}' ({fig.raw_text}) cites no PYTHON_SANDBOX "
+                            f"or Z3_SOLVER evidence in source_ids={fig.source_ids}."
+                        ),
+                        required_fix=(
+                            "Execute the calculation in PythonSandbox and cite the resulting "
+                            "PYTHON_SANDBOX/Z3_SOLVER EvidenceNode ID."
+                        ),
+                    )
+                )
 
-        # 2. Active CONSTRAINT evaluation checks
+        # 2. Active CONSTRAINT evaluation checks (avoid ambiguous bare-metric overwrites across entities)
         bindings: dict[str, float] = {}
+        metric_counts: dict[str, int] = {}
+        for fig in active_figures:
+            m_ident = _sanitize_ident(fig.metric)
+            metric_counts[m_ident] = metric_counts.get(m_ident, 0) + 1
         for fig in active_figures:
             norm_val, _ = normalize_value_and_unit(fig.value, fig.unit)
             m_ident = _sanitize_ident(fig.metric)
             em_ident = _sanitize_ident(f"{fig.entity}_{fig.metric}")
-            bindings[m_ident] = norm_val
+            if metric_counts[m_ident] == 1:
+                bindings[m_ident] = norm_val
             bindings[em_ident] = norm_val
 
         constraints = [
@@ -1233,14 +1170,22 @@ class DeterministicGate:
         ):
             all_ids.update(item.id for item in coll)
 
+        superseded_ids = {e.target_id for e in delta.edges if e.edge_type == EdgeType.SUPERSEDES}
+        updated_fig_ids = {f.id for f in delta.figures}
         active_figures = [
             f
-            for f in list(snapshot.figures) + list(delta.figures)
+            for f in snapshot.figures
             if f.status not in _INACTIVE_STATUSES
-        ]
+            and f.id not in superseded_ids
+            and f.id not in updated_fig_ids
+        ] + [f for f in delta.figures if f.status not in _INACTIVE_STATUSES]
         assumption_texts = [
             a.assumed_value_or_range
-            for a in list(snapshot.assumptions) + list(delta.assumptions)
+            for a in snapshot.assumptions
+            if a.status not in _INACTIVE_STATUSES and a.id not in superseded_ids
+        ] + [
+            a.assumed_value_or_range
+            for a in delta.assumptions
             if a.status not in _INACTIVE_STATUSES
         ]
 
@@ -1265,7 +1210,9 @@ class DeterministicGate:
                     )
 
         # 2. Figure provenance, unit/denominator mismatch, and collision checks
-        tickets.extend(self._audit_figure_provenance_and_collisions(snapshot, delta, all_ids))
+        tickets.extend(
+            self._audit_figure_provenance_and_collisions(snapshot, delta, all_ids, superseded_ids)
+        )
 
         # 3. Draft prose quantity verification
         for qty in self._matcher.extract_quantities(draft_text):
@@ -1285,7 +1232,7 @@ class DeterministicGate:
                     )
                 )
 
-        # 4. Claim lineage & PARAMETRIC_PROPOSED numeric gate
+        # 4. Claim & decision empirical quantity gate + claim lineage verification
         rejected_ids = {
             n.id
             for coll in (
@@ -1296,9 +1243,12 @@ class DeterministicGate:
             )
             for n in coll
             if n.status in _INACTIVE_STATUSES
-        }
+        } | superseded_ids
         for claim in delta.claims:
-            if claim.epistemic_tier == EpistemicTier.PARAMETRIC_PROPOSED:
+            if claim.epistemic_tier not in {
+                EpistemicTier.EXPLICIT_ASSUMPTION,
+                EpistemicTier.KNOWLEDGE_GAP,
+            }:
                 for qty in self._matcher.extract_quantities(claim.text):
                     if not self._match_quantity_against_figures(
                         qty, active_figures, assumption_texts
@@ -1308,16 +1258,16 @@ class DeterministicGate:
                                 target_node_id=claim.id,
                                 defect_class=DefectClass.UNSOURCED_FIGURE,
                                 concrete_evidence=(
-                                    f"PARAMETRIC_PROPOSED claim '{claim.id}' contains unsourced "
-                                    f"empirical figure '{qty.raw_text}'."
+                                    f"{claim.epistemic_tier.value} claim '{claim.id}' contains "
+                                    f"unsourced empirical figure '{qty.raw_text}'."
                                 ),
                                 required_fix=(
-                                    "Remove empirical figures from PARAMETRIC_PROPOSED claims or "
-                                    "back them with verified EVIDENCE / EXPLICIT_ASSUMPTION."
+                                    "Register a verified FIGURE node, downgrade to "
+                                    "EXPLICIT_ASSUMPTION, or remove the unbacked figure."
                                 ),
                             )
                         )
-            elif claim.epistemic_tier in {
+            if claim.epistemic_tier in {
                 EpistemicTier.PROMPT_FACT,
                 EpistemicTier.SOURCE_VERIFIED,
                 EpistemicTier.COMPUTED,
@@ -1336,6 +1286,24 @@ class DeterministicGate:
                                 f"invalid supported_by links: {claim.supported_by} (bad={bad_links})."
                             ),
                             required_fix="Link claim.supported_by to valid active SCADG node IDs.",
+                        )
+                    )
+
+        for dec in delta.decisions:
+            for qty in self._matcher.extract_quantities(dec.action):
+                if not self._match_quantity_against_figures(qty, active_figures, assumption_texts):
+                    tickets.append(
+                        self._make_ticket(
+                            target_node_id=dec.id,
+                            defect_class=DefectClass.UNSOURCED_FIGURE,
+                            concrete_evidence=(
+                                f"Decision '{dec.id}' contains unsourced empirical figure "
+                                f"'{qty.raw_text}'."
+                            ),
+                            required_fix=(
+                                "Back the figure with a verified FIGURE or EXPLICIT_ASSUMPTION "
+                                "before committing the decision."
+                            ),
                         )
                     )
 

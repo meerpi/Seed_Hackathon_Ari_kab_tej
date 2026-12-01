@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import sys
 import tempfile
@@ -23,6 +24,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from chain_of_command.config import ProfileSettings
 from chain_of_command.contracts import SCADGProtocol
 from chain_of_command.graph.models import (
     EvidenceNode,
@@ -33,6 +35,7 @@ from chain_of_command.graph.models import (
 
 _USES_Z3_RE = re.compile(r"\bz3\b")
 _MAX_EVIDENCE_STDOUT_CHARS = 32_000
+_MAX_RO_WORKSPACE_BYTES = 50 * 1024 * 1024  # 50 MiB cap for copied read-only workspace inputs
 
 
 def _truncate_evidence_output(text: str) -> str:
@@ -90,6 +93,18 @@ BLOCKED_FULLNAMES = frozenset({
     "asyncio.subprocess",
 })
 
+BLOCKED_AUDIT_EVENTS = frozenset({
+    "os.system",
+    "os.posix_spawn",
+    "os.exec",
+    "os.fork",
+    "os.forkpty",
+    "os.kill",
+    "os.spawn",
+    "subprocess.Popen",
+    "ctypes.dlopen",
+})
+
 
 class _SandboxImportBlocker:
     def find_spec(self, fullname, path=None, target=None):
@@ -97,6 +112,16 @@ class _SandboxImportBlocker:
         if root in BLOCKED_ROOTS or fullname in BLOCKED_FULLNAMES:
             raise PermissionError(f"Sandbox blocked import of '{fullname}'")
         return None
+
+
+def _sandbox_audit_hook(event, args):
+    if event == "import":
+        name = str(args[0])
+        root = name.split(".", 1)[0]
+        if root in BLOCKED_ROOTS or name in BLOCKED_FULLNAMES:
+            raise PermissionError(f"Sandbox blocked import of '{name}'")
+    elif event in BLOCKED_AUDIT_EVENTS or event.startswith("socket."):
+        raise PermissionError(f"Sandbox blocked operation '{event}'")
 
 
 def _apply_rlimits(timeout_sec: int, vmem_limit_mb: int) -> None:
@@ -128,21 +153,29 @@ def _install_security_barrier() -> None:
     def _blocked_os_call(*_args, **_kwargs):
         raise PermissionError("Sandbox blocked OS process execution call")
 
-    for name in (
-        "system",
-        "popen",
-        "fork",
-        "forkpty",
-        "kill",
-        "killpg",
-        "startfile",
-    ):
-        if hasattr(os, name):
-            setattr(os, name, _blocked_os_call)
+    targets = [os]
+    for mod_key in ("posix", "nt"):
+        mod_obj = sys.modules.get(mod_key)
+        if mod_obj is not None:
+            targets.append(mod_obj)
 
-    for attr in list(dir(os)):
-        if attr.startswith(("spawn", "exec", "posix_spawn")):
-            setattr(os, attr, _blocked_os_call)
+    for target in targets:
+        for name in (
+            "system",
+            "popen",
+            "fork",
+            "forkpty",
+            "kill",
+            "killpg",
+            "startfile",
+            "_exit",
+        ):
+            if hasattr(target, name):
+                setattr(target, name, _blocked_os_call)
+
+        for attr in list(dir(target)):
+            if attr.startswith(("spawn", "exec", "posix_spawn")):
+                setattr(target, attr, _blocked_os_call)
 
     for mod_name in list(sys.modules.keys()):
         root = mod_name.split(".", 1)[0]
@@ -150,19 +183,25 @@ def _install_security_barrier() -> None:
             sys.modules.pop(mod_name, None)
 
     sys.meta_path.insert(0, _SandboxImportBlocker())
+    # Irreversible CPython audit hook blocks sys.meta_path tampering, posix.system, and ctypes.dlopen.
+    sys.addaudithook(_sandbox_audit_hook)
 
 
 def main() -> int:
     payload_path = sys.argv[1]
-    result_path = sys.argv[2]
-
     with open(payload_path, "r", encoding="utf-8") as fh:
         payload = json.load(fh)
+    try:
+        os.unlink(payload_path)
+    except OSError:
+        pass
 
     timeout_sec = int(payload["timeout_sec"])
     vmem_limit_mb = int(payload["vmem_limit_mb"])
     checks = payload["checks"]
     workspace_dir = payload.get("workspace_dir")
+    result_sentinel = str(payload["result_sentinel"])
+    sys.argv[:] = ["<sandbox>"]
 
     _apply_rlimits(timeout_sec, vmem_limit_mb)
 
@@ -174,6 +213,7 @@ def main() -> int:
         preloaded["z3"] = importlib.import_module("z3")
 
     _install_security_barrier()
+    real_stdout = sys.stdout
 
     results = {}
     for check_id, code in checks.items():
@@ -203,8 +243,8 @@ def main() -> int:
             "error": error,
         }
 
-    with open(result_path, "w", encoding="utf-8") as fh:
-        json.dump(results, fh)
+    real_stdout.write(f"\n{result_sentinel}\n{json.dumps(results)}\n{result_sentinel}\n")
+    real_stdout.flush()
     return 0
 
 
@@ -268,8 +308,18 @@ def _read_process_rss_mb(pid: int) -> float:
 
 
 def _copy_workspace_readonly(src: Path, dst: Path) -> None:
-    """Copy a workspace snapshot into scratch dir as read-only inputs."""
-    skip = {".git", ".venv", "__pycache__", ".pytest_cache"}
+    """Copy a workspace snapshot into scratch dir as read-only inputs with a hard byte cap."""
+    skip = {
+        ".git",
+        ".venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".coc",
+        "node_modules",
+        "dist",
+        "build",
+    }
+    copied_bytes = 0
     for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
         dirnames[:] = [d for d in dirnames if d not in skip]
         rel_dir = Path(dirpath).relative_to(src)
@@ -279,7 +329,11 @@ def _copy_workspace_readonly(src: Path, dst: Path) -> None:
             src_file = Path(dirpath) / fname
             dst_file = target_dir / fname
             if src_file.is_file() and not src_file.is_symlink():
+                size = src_file.stat().st_size
+                if copied_bytes + size > _MAX_RO_WORKSPACE_BYTES:
+                    continue
                 shutil.copy2(src_file, dst_file)
+                copied_bytes += size
                 try:
                     os.chmod(dst_file, 0o444)
                 except OSError:
@@ -314,6 +368,15 @@ class PythonSandbox:
         self.vmem_limit_mb = vmem_limit_mb
         self._active_temp_dirs: set[Path] = set()
 
+    @classmethod
+    def from_profile(cls, profile: ProfileSettings, *, timeout_sec: int = 15) -> PythonSandbox:
+        """Build a sandbox sized directly from a resolved hardware `ProfileSettings`."""
+        return cls(
+            timeout_sec=timeout_sec,
+            rss_limit_mb=profile.sandbox_rss_limit_mb,
+            vmem_limit_mb=profile.sandbox_vmem_limit_mb,
+        )
+
     def cleanup_all(self) -> None:
         """Best-effort cleanup of any active sandbox temp dirs (e.g., on cancellation)."""
         for tmp in list(self._active_temp_dirs):
@@ -337,19 +400,22 @@ class PythonSandbox:
         try:
             runner_path = scratch_dir / "_coc_runner.py"
             payload_path = scratch_dir / "_coc_payload.json"
-            result_path = scratch_dir / "_coc_result.json"
+            result_sentinel = f"__COC_RESULT_{secrets.token_hex(16)}__"
             runner_path.write_text(_CHILD_RUNNER_SCRIPT, encoding="utf-8")
 
             ro_copy_dir: Path | None = None
             if ro_workspace is not None and ro_workspace.exists():
                 ro_copy_dir = scratch_dir / "workspace"
-                _copy_workspace_readonly(ro_workspace.resolve(), ro_copy_dir)
+                await asyncio.to_thread(
+                    _copy_workspace_readonly, ro_workspace.resolve(), ro_copy_dir
+                )
 
             payload_data: dict[str, Any] = {
                 "timeout_sec": self.timeout_sec,
                 "vmem_limit_mb": self.vmem_limit_mb,
                 "checks": checks,
                 "workspace_dir": str(ro_copy_dir) if ro_copy_dir is not None else None,
+                "result_sentinel": result_sentinel,
             }
             payload_path.write_text(json.dumps(payload_data), encoding="utf-8")
 
@@ -358,7 +424,6 @@ class PythonSandbox:
                 "-I",
                 str(runner_path),
                 str(payload_path),
-                str(result_path),
                 cwd=str(scratch_dir),
                 env={},
                 stdout=asyncio.subprocess.PIPE,
@@ -450,10 +515,17 @@ class PythonSandbox:
                     for cid in checks
                 }
 
-            if result_path.exists():
-                parsed: dict[str, dict[str, Any]] = json.loads(
-                    result_path.read_text(encoding="utf-8")
-                )
+            parsed: dict[str, dict[str, Any]] | None = None
+            parts = stdout_text.split(result_sentinel)
+            if len(parts) >= 3:
+                try:
+                    loaded = json.loads(parts[-2].strip())
+                    if isinstance(loaded, dict):
+                        parsed = loaded
+                except (ValueError, json.JSONDecodeError):
+                    parsed = None
+
+            if parsed is not None:
                 out: dict[str, SandboxResult] = {}
                 for cid in checks:
                     item = parsed.get(cid)
