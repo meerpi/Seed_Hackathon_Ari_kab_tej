@@ -233,5 +233,32 @@ async def test_deadlock_cycle_detection_staggered_exit_scadg_fastpath_and_low_me
             is not None
         )
         assert await bus_low.query_peer("spec_1", "spec_live", "Live Q") is None
+
+        # 7. Timeout cleanup + late reply delivers cleanly via mailbox + unregister unblocks waiters
+        bus_to = MessageBus("run_to", store, query_timeout_sec=0.05)
+        bus_to.register("a1")
+        bus_to.register("a2")
+        assert await bus_to.query_peer("a1", "a2", "Timeout?") is None
+        assert bus_to.would_deadlock("a2", "a1") is False
+        req_to = await bus_to.receive("a2", timeout=0.05)
+        assert req_to is not None
+        await bus_to.reply(req_to, "Late reply")
+        late = await bus_to.receive("a1", timeout=0.05)
+        assert (
+            late is not None
+            and late.intent == MessageIntent.ANSWER_PEER
+            and late.payload == "Late reply"
+        )
+
+        # Unregister mid-query resolves waiter immediately (<0.1s)
+        bus_unreg = MessageBus("run_unreg", store, query_timeout_sec=4.0)
+        bus_unreg.register("u1")
+        bus_unreg.register("u2")
+        t_wait = asyncio.create_task(bus_unreg.query_peer("u1", "u2", "Still here?"))
+        await asyncio.sleep(0.01)
+        t5 = time.monotonic()
+        bus_unreg.unregister("u2")
+        assert await t_wait is None
+        assert time.monotonic() - t5 < 0.1
     finally:
         store.close()
