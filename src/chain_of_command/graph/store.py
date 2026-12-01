@@ -118,7 +118,8 @@ class RunStore:
                 self._conn.execute("COMMIT;")
                 return result
             except Exception:
-                self._conn.execute("ROLLBACK;")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
                 raise
 
     def create_run(self, status: RunStatus, prompt: str) -> None:
@@ -328,10 +329,22 @@ class RunStore:
             loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1024)
         with self._sub_lock:
             self._subscribers[run_id].append((loop, queue))
         return queue
+
+    def unsubscribe(self, run_id: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        """Remove a closed SSE subscriber queue so disconnected clients don't leak RAM."""
+        with self._sub_lock:
+            subs = self._subscribers.get(run_id)
+            if not subs:
+                return
+            kept = [(loop, q) for loop, q in subs if q is not queue]
+            if kept:
+                self._subscribers[run_id] = kept
+            else:
+                self._subscribers.pop(run_id, None)
 
     def flush_and_evict(self, run_id: str) -> None:
         """Evict `run_id` from in-memory caches and drop live SSE subscribers."""
@@ -350,11 +363,32 @@ class RunStore:
         except RuntimeError:
             running_loop = None
 
+        dead_queues: list[asyncio.Queue[dict[str, Any]]] = []
         for sub_loop, queue in subs:
-            if sub_loop is not None and not sub_loop.is_closed():
-                if running_loop is sub_loop:
-                    queue.put_nowait(event)
-                else:
-                    sub_loop.call_soon_threadsafe(queue.put_nowait, event)
-            elif sub_loop is None:
-                queue.put_nowait(event)
+            if sub_loop is not None:
+                if sub_loop.is_closed():
+                    dead_queues.append(queue)
+                    continue
+                try:
+                    if running_loop is sub_loop:
+                        queue.put_nowait(event)
+                    else:
+                        sub_loop.call_soon_threadsafe(self._enqueue_safe, queue, event)
+                except RuntimeError:
+                    dead_queues.append(queue)
+            else:
+                self._enqueue_safe(queue, event)
+
+        if dead_queues:
+            dead_ids = {id(q) for q in dead_queues}
+            with self._sub_lock:
+                cur = self._subscribers.get(run_id)
+                if cur:
+                    self._subscribers[run_id] = [(lp, q) for lp, q in cur if id(q) not in dead_ids]
+
+    @staticmethod
+    def _enqueue_safe(queue: asyncio.Queue[dict[str, Any]], event: dict[str, Any]) -> None:
+        try:
+            queue.put_nowait(event)
+        except asyncio.QueueFull:
+            pass

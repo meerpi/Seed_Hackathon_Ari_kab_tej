@@ -503,3 +503,197 @@ async def test_run_store_wal_persistence_sse_and_concurrent_thread_writes(tmp_pa
         assert len(backups) == 1 and backups[0].previous_content == "print(1)\n"
     finally:
         reopened.close()
+
+
+async def test_audit_fixes_scadg_persistence_normalization_decisions_store_and_fake_bus(
+    tmp_path: Path,
+) -> None:
+    from tests.fakes import FakeMessageBus
+
+    # #2: FakeMessageBus preserves FIFO on equal-priority envelopes without TypeError
+    bus = FakeMessageBus()
+    bus.register("spec_2")
+    env1 = PeerEnvelope(
+        msg_id="m1",
+        run_id="r",
+        from_agent="spec_1",
+        to_agent="spec_2",
+        intent=MessageIntent.QUERY_PEER,
+        priority=5,
+        payload="first",
+    )
+    env2 = PeerEnvelope(
+        msg_id="m2",
+        run_id="r",
+        from_agent="spec_1",
+        to_agent="spec_2",
+        intent=MessageIntent.QUERY_PEER,
+        priority=5,
+        payload="second",
+    )
+    assert await bus.send(env1) is True
+    assert await bus.send(env2) is True
+    got1 = await bus.receive("spec_2")
+    got2 = await bus.receive("spec_2")
+    assert got1 is not None and got1.msg_id == "m1"
+    assert got2 is not None and got2.msg_id == "m2"
+
+    # #7 & #11: resolve_provenance_collision persists + invalidates dependents; decision update cascades
+    db_path = tmp_path / "audit.sqlite"
+    store = RunStore(db_path, max_cached_snapshots=1)
+    try:
+        engine = SCADGEngine("run_audit", store=store)
+        await engine.commit_delta(
+            GraphDelta(
+                agent_id="spec_1",
+                task_id="T1",
+                figures=[
+                    FigureNode(
+                        id="F_high",
+                        entity="x",
+                        metric="rate",
+                        value=10.0,
+                        raw_text="10%",
+                        unit="%",
+                        origin=FigureOrigin.PROMPT,
+                        owner_agent="spec_1",
+                    ),
+                    FigureNode(
+                        id="F_low",
+                        entity="y",
+                        metric="rate",
+                        value=20.0,
+                        raw_text="20%",
+                        unit="%",
+                        origin=FigureOrigin.ASSUMPTION,
+                        owner_agent="spec_2",
+                    ),
+                ],
+                claims=[
+                    ClaimNode(
+                        id="C_dep",
+                        text="Depends on F_low",
+                        epistemic_tier=EpistemicTier.DERIVED,
+                        supported_by=["F_low"],
+                        owner_agent="spec_2",
+                        status=NodeStatus.VERIFIED,
+                    )
+                ],
+                decisions=[
+                    DecisionNode(
+                        id="D_parent",
+                        action="Use option A",
+                        owner_agent="spec_1",
+                        status=NodeStatus.VERIFIED,
+                    ),
+                    DecisionNode(
+                        id="D_child",
+                        action="Follow D_parent",
+                        depends_on=["D_parent"],
+                        owner_agent="spec_2",
+                        status=NodeStatus.VERIFIED,
+                    ),
+                ],
+            )
+        )
+        winner = await engine.resolve_provenance_collision("F_high", "F_low")
+        assert winner == "F_high"
+        assert await engine.resolve_provenance_collision("F_high", "MISSING") is None
+
+        # Persist verified on reload (#7) & C_dep invalidated to STALE
+        reloaded_snap = store.load_graph_snapshot("run_audit")
+        assert reloaded_snap is not None
+        assert {f.id: f.status for f in reloaded_snap.figures}["F_low"] == NodeStatus.REJECTED
+        assert {c.id: c.status for c in reloaded_snap.claims}["C_dep"] == NodeStatus.STALE
+
+        # #11: updating D_parent invalidates D_child
+        dec_res = await engine.commit_delta(
+            GraphDelta(
+                agent_id="spec_1",
+                task_id="T1",
+                decisions=[
+                    DecisionNode(
+                        id="D_parent",
+                        action="Use option B",
+                        owner_agent="spec_1",
+                        status=NodeStatus.VERIFIED,
+                    )
+                ],
+            )
+        )
+        assert "D_child" in dec_res.stale_node_ids
+
+        # #8: monthly_* vs annual_* in same 2026 scope & integer % rounding
+        await engine.commit_delta(
+            GraphDelta(
+                agent_id="spec_1",
+                task_id="T1",
+                figures=[
+                    FigureNode(
+                        id="F_mo",
+                        entity="acme",
+                        metric="monthly_burn",
+                        value=100_000.0,
+                        raw_text="$100k",
+                        unit="USD",
+                        time_scope="2026",
+                        origin=FigureOrigin.COMPUTED,
+                        owner_agent="spec_1",
+                    ),
+                    FigureNode(
+                        id="F_pct_exact",
+                        entity="acme",
+                        metric="margin",
+                        value=14.285714,
+                        raw_text="14.285714%",
+                        unit="%",
+                        origin=FigureOrigin.COMPUTED,
+                        owner_agent="spec_1",
+                    ),
+                ],
+            )
+        )
+        col_res = await engine.commit_delta(
+            GraphDelta(
+                agent_id="spec_2",
+                task_id="T2",
+                figures=[
+                    FigureNode(
+                        id="F_yr_bad",
+                        entity="acme",
+                        metric="annual_burn",
+                        value=2.0,
+                        raw_text="$2.0M",
+                        unit="USD_M",
+                        time_scope="2026",
+                        origin=FigureOrigin.ASSUMPTION,
+                        owner_agent="spec_2",
+                    ),
+                    FigureNode(
+                        id="F_pct_int",
+                        entity="acme",
+                        metric="margin",
+                        value=14.0,
+                        raw_text="14%",
+                        unit="%",
+                        origin=FigureOrigin.COMPUTED,
+                        owner_agent="spec_2",
+                    ),
+                ],
+            )
+        )
+        assert len(col_res.collisions) == 1
+        assert {col_res.collisions[0].node_a, col_res.collisions[0].node_b} == {"F_mo", "F_yr_bad"}
+
+        # #9 & #16: RunStore unsubscribe, LRU eviction reload, standalone update_run_status, closed loop safety
+        q = store.subscribe("run_audit")
+        store.unsubscribe("run_audit", q)
+        store.append_event("run_audit", "after_unsub", {"ok": True})
+        assert q.empty()
+
+        store.update_run_status(_make_status("run_standalone", RunState.COMPLETED))
+        assert store.get_run_status("run_standalone") is not None
+        store.save_graph_snapshot(GraphSnapshot(run_id="run_standalone", version=1))
+        assert store.load_graph_snapshot("run_audit") is not None
+    finally:
+        store.close()

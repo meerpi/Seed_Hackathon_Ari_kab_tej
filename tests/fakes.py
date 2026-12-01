@@ -7,6 +7,7 @@ rather than inventing ad-hoc incompatible mocks.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -212,8 +213,9 @@ class FakeMessageBus:
     """In-memory fake implementing `MessageBusProtocol`."""
 
     def __init__(self) -> None:
-        self.queues: dict[str, asyncio.PriorityQueue[tuple[int, PeerEnvelope]]] = {}
+        self.queues: dict[str, asyncio.PriorityQueue[tuple[int, int, PeerEnvelope]]] = {}
         self.exited: set[str] = set()
+        self._seq = itertools.count()
 
     def register(self, agent_id: str) -> None:
         self.queues.setdefault(agent_id, asyncio.PriorityQueue())
@@ -229,7 +231,7 @@ class FakeMessageBus:
         if envelope.hop_count > envelope.max_hops:
             return False
         q = self.queues.setdefault(envelope.to_agent, asyncio.PriorityQueue())
-        await q.put((envelope.priority, envelope))
+        await q.put((envelope.priority, next(self._seq), envelope))
         return True
 
     async def receive(
@@ -241,7 +243,7 @@ class FakeMessageBus:
         if q is None:
             return None
         try:
-            _, env = await asyncio.wait_for(q.get(), timeout=timeout)
+            _, _, env = await asyncio.wait_for(q.get(), timeout=timeout)
             return env
         except TimeoutError:
             return None

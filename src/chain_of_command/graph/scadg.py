@@ -178,15 +178,21 @@ def normalize_figure(fig: FigureNode) -> tuple[tuple[str, str, str], str, str, f
     elif canon_scope in _ANNUAL_SCOPE:
         canon_scope = "annual"
 
-    if canon_scope == "annual":
-        for prefix in ("monthly_", "annual_"):
-            if canon_metric.startswith(prefix):
-                canon_metric = canon_metric[len(prefix) :]
-                break
+    if canon_metric.startswith("monthly_"):
+        if rate_mult == 1.0:
+            rate_mult = 12.0
+        canon_metric = canon_metric[len("monthly_") :]
+    elif canon_metric.startswith("annual_"):
+        canon_metric = canon_metric[len("annual_") :]
 
     dec_match = _DECIMAL_RE.search(fig.raw_text)
     dec_places = len(dec_match.group(1)) if dec_match else 0
-    half_ulp = 0.5 * (10.0 ** (-dec_places)) * scale * rate_mult if dec_places > 0 else 0.0
+    if dec_places > 0:
+        half_ulp = 0.5 * (10.0 ** (-dec_places)) * scale * rate_mult
+    elif base_unit == "ratio" and "%" in fig.raw_text:
+        half_ulp = 0.5 * scale * rate_mult
+    else:
+        half_ulp = 0.0
     norm_val = fig.value * scale * rate_mult
     return (canon_entity, canon_metric, canon_scope), base_unit, canon_denom, norm_val, half_ulp
 
@@ -219,10 +225,36 @@ class SCADGEngine:
         self._node_versions: dict[str, int] = {
             nid: self._snapshot.version for nid in self._snapshot.all_node_ids()
         }
+        self._nodes_by_id: dict[str, Any] = {}
+        self._figures_by_key: dict[tuple[str, str, str], list[FigureNode]] = defaultdict(list)
+        self._rebuild_indices()
+
+    def _rebuild_indices(self) -> None:
+        self._nodes_by_id.clear()
+        self._figures_by_key.clear()
+        for coll in (
+            self._snapshot.prompt_facts,
+            self._snapshot.evidence,
+            self._snapshot.figures,
+            self._snapshot.assumptions,
+            self._snapshot.claims,
+            self._snapshot.decisions,
+            self._snapshot.constraints,
+        ):
+            for item in coll:
+                self._nodes_by_id[item.id] = item
+        for fig in self._snapshot.figures:
+            key, *_ = normalize_figure(fig)
+            self._figures_by_key[key].append(fig)
 
     def get_snapshot(self) -> GraphSnapshot:
         """Return a deep copy of the current `GraphSnapshot`."""
         return self._snapshot.model_copy(deep=True)
+
+    async def _persist_snapshot(self) -> None:
+        if self._store is not None:
+            snap_copy = self._snapshot.model_copy(deep=True)
+            await asyncio.to_thread(self._store.save_graph_snapshot, snap_copy)
 
     async def commit_delta(
         self,
@@ -269,7 +301,7 @@ class SCADGEngine:
                 self._snapshot.evidence, delta.evidence, new_version, committed, allow_update=False
             )
             changed_figs = self._merge_nodes(
-                self._snapshot.figures, delta.figures, new_version, committed
+                self._snapshot.figures, delta.figures, new_version, committed, is_figure=True
             )
             changed_assumptions = self._merge_nodes(
                 self._snapshot.assumptions, delta.assumptions, new_version, committed
@@ -277,8 +309,12 @@ class SCADGEngine:
             changed_claims = self._merge_nodes(
                 self._snapshot.claims, delta.claims, new_version, committed
             )
-            self._merge_nodes(self._snapshot.decisions, delta.decisions, new_version, committed)
-            self._merge_nodes(self._snapshot.constraints, delta.constraints, new_version, committed)
+            changed_decisions = self._merge_nodes(
+                self._snapshot.decisions, delta.decisions, new_version, committed
+            )
+            changed_constraints = self._merge_nodes(
+                self._snapshot.constraints, delta.constraints, new_version, committed
+            )
             self._snapshot.edges.extend(delta.edges)
             for edge in delta.edges:
                 if edge.edge_type == EdgeType.SUPERSEDES:
@@ -290,7 +326,13 @@ class SCADGEngine:
                         superseded.status = NodeStatus.SUPERSEDED
                         self._node_versions[edge.target_id] = new_version
                         mutated_roots.append(edge.target_id)
-            mutated_roots.extend(changed_figs + changed_assumptions + changed_claims)
+            mutated_roots.extend(
+                changed_figs
+                + changed_assumptions
+                + changed_claims
+                + changed_decisions
+                + changed_constraints
+            )
 
             collisions: list[CollisionRecord] = []
             for fig in delta.figures:
@@ -301,7 +343,8 @@ class SCADGEngine:
                     NodeStatus.STALE,
                 }:
                     continue
-                for existing in self._snapshot.figures:
+                key, *_ = normalize_figure(fig_obj)
+                for existing in self._figures_by_key.get(key, ()):
                     if existing.id == fig_obj.id or existing.status in {
                         NodeStatus.REJECTED,
                         NodeStatus.SUPERSEDED,
@@ -317,8 +360,7 @@ class SCADGEngine:
                 reason="Upstream dependency rejected or superseded",
                 bump_version=False,
             )
-            if self._store is not None:
-                self._store.save_graph_snapshot(self._snapshot)
+            await self._persist_snapshot()
 
             return CommitResult(
                 accepted=True,
@@ -336,8 +378,15 @@ class SCADGEngine:
         """Transitively mark all downstream dependents of `node_ids` as `STALE`."""
         async with self._lock:
             stale = self._invalidate_bfs(node_ids, reason=reason, bump_version=True)
-            if stale and self._store is not None:
-                self._store.save_graph_snapshot(self._snapshot)
+            if stale:
+                if self._store is not None:
+                    await asyncio.to_thread(
+                        self._store.append_event,
+                        self.run_id,
+                        "atms_invalidation",
+                        {"roots": node_ids, "stale_ids": stale, "reason": reason},
+                    )
+                await self._persist_snapshot()
             return stale
 
     async def resolve_provenance_collision(
@@ -345,9 +394,22 @@ class SCADGEngine:
         node_a: str,
         node_b: str,
     ) -> str | None:
-        """Compare provenance priority of two nodes; return winner ID or `None` if equal-tier."""
+        """Compare provenance priority of two nodes; persist status and cascade ATMS if rejected."""
         async with self._lock:
-            return self._resolve_pair(node_a, node_b, self._snapshot.version)
+            if self._find_node(node_a) is None or self._find_node(node_b) is None:
+                return None
+            next_version = self._snapshot.version + 1
+            winner = self._resolve_pair(node_a, node_b, next_version)
+            self._snapshot.version = next_version
+            if winner is not None:
+                loser = node_b if winner == node_a else node_a
+                self._invalidate_bfs(
+                    [loser],
+                    reason=f"Lost provenance collision against {winner}",
+                    bump_version=False,
+                )
+            await self._persist_snapshot()
+            return winner
 
     async def lookup_entity_summary(
         self,
@@ -360,43 +422,27 @@ class SCADGEngine:
             wanted_ids = set(ref_ids or ())
             lines: list[str] = []
 
-            for fig in self._snapshot.figures:
-                if fig.status in inactive:
-                    continue
-                if wanted_ids and fig.id not in wanted_ids:
-                    continue
-                if not wanted_ids and fig.owner_agent != target_agent:
-                    continue
-                lines.append(f"@{fig.id} {fig.entity}.{fig.metric}={fig.raw_text} [{fig.status}]")
-
-            for claim in self._snapshot.claims:
-                if claim.status in inactive:
-                    continue
-                if wanted_ids and claim.id not in wanted_ids:
-                    continue
-                if not wanted_ids and claim.owner_agent != target_agent:
-                    continue
-                lines.append(f"@{claim.id} {claim.text} [{claim.status}]")
-
-            for assumption in self._snapshot.assumptions:
-                if assumption.status in inactive:
-                    continue
-                if wanted_ids and assumption.id not in wanted_ids:
-                    continue
-                if not wanted_ids and assumption.owner_agent != target_agent:
-                    continue
-                lines.append(
-                    f"@{assumption.id} {assumption.parameter_name}={assumption.assumed_value_or_range} [{assumption.status}]"
-                )
-
-            for decision in self._snapshot.decisions:
-                if decision.status in inactive:
-                    continue
-                if wanted_ids and decision.id not in wanted_ids:
-                    continue
-                if not wanted_ids and decision.owner_agent != target_agent:
-                    continue
-                lines.append(f"@{decision.id} {decision.action} [{decision.status}]")
+            collections: tuple[tuple[list[Any], Any], ...] = (
+                (
+                    self._snapshot.figures,
+                    lambda f: f"@{f.id} {f.entity}.{f.metric}={f.raw_text} [{f.status}]",
+                ),
+                (self._snapshot.claims, lambda c: f"@{c.id} {c.text} [{c.status}]"),
+                (
+                    self._snapshot.assumptions,
+                    lambda a: f"@{a.id} {a.parameter_name}={a.assumed_value_or_range} [{a.status}]",
+                ),
+                (self._snapshot.decisions, lambda d: f"@{d.id} {d.action} [{d.status}]"),
+            )
+            for coll, fmt in collections:
+                for node in coll:
+                    if node.status in inactive:
+                        continue
+                    if wanted_ids and node.id not in wanted_ids:
+                        continue
+                    if not wanted_ids and node.owner_agent != target_agent:
+                        continue
+                    lines.append(fmt(node))
 
             return "\n".join(lines) if lines else None
 
@@ -439,6 +485,7 @@ class SCADGEngine:
         committed: list[str],
         *,
         allow_update: bool = True,
+        is_figure: bool = False,
     ) -> list[str]:
         idx_by_id = {item.id: i for i, item in enumerate(target_list)}
         updated_ids: list[str] = []
@@ -447,23 +494,39 @@ class SCADGEngine:
                 if not allow_update:
                     continue
                 pos = idx_by_id[item.id]
-                if target_list[pos] != item:
+                old_item = target_list[pos]
+                if old_item != item:
                     target_list[pos] = item
                     updated_ids.append(item.id)
+                self._nodes_by_id[item.id] = item
+                if is_figure:
+                    old_key, *_ = normalize_figure(old_item)
+                    new_key, *_ = normalize_figure(item)
+                    if old_key == new_key:
+                        self._figures_by_key[old_key] = [
+                            item if f.id == item.id else f for f in self._figures_by_key[old_key]
+                        ]
+                    else:
+                        self._figures_by_key[old_key] = [
+                            f for f in self._figures_by_key[old_key] if f.id != item.id
+                        ]
+                        self._figures_by_key[new_key].append(item)
                 self._node_versions[item.id] = new_version
                 committed.append(item.id)
             else:
                 target_list.append(item)
                 idx_by_id[item.id] = len(target_list) - 1
+                self._nodes_by_id[item.id] = item
+                if is_figure:
+                    key, *_ = normalize_figure(item)
+                    self._figures_by_key[key].append(item)
                 self._node_versions[item.id] = new_version
                 committed.append(item.id)
         return updated_ids
 
     def _find_figure(self, node_id: str) -> FigureNode | None:
-        for fig in self._snapshot.figures:
-            if fig.id == node_id:
-                return fig
-        return None
+        node = self._nodes_by_id.get(node_id)
+        return node if isinstance(node, FigureNode) else None
 
     def _find_node(
         self, node_id: str
@@ -477,19 +540,7 @@ class SCADGEngine:
         | ConstraintNode
         | None
     ):
-        for coll in (
-            self._snapshot.prompt_facts,
-            self._snapshot.evidence,
-            self._snapshot.figures,
-            self._snapshot.assumptions,
-            self._snapshot.claims,
-            self._snapshot.decisions,
-            self._snapshot.constraints,
-        ):
-            for item in coll:
-                if item.id == node_id:
-                    return item
-        return None
+        return self._nodes_by_id.get(node_id)
 
     def _node_priority(self, node_id: str) -> int:
         node = self._find_node(node_id)
@@ -651,10 +702,4 @@ class SCADGEngine:
 
         if bump_version and stale_ids:
             self._snapshot.version = next_version
-            if self._store is not None:
-                self._store.append_event(
-                    self.run_id,
-                    "atms_invalidation",
-                    {"roots": root_ids, "stale_ids": stale_ids, "reason": reason},
-                )
         return stale_ids
