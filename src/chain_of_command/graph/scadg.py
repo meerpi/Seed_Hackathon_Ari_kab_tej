@@ -58,18 +58,25 @@ _UNIT_TABLE: dict[str, tuple[str, float]] = {
     "usd_m": ("USD", 1e6),
     "usd_mm": ("USD", 1e6),
     "$m": ("USD", 1e6),
+    "$mm": ("USD", 1e6),
     "usd_b": ("USD", 1e9),
     "$b": ("USD", 1e9),
     "eur": ("EUR", 1.0),
     "€": ("EUR", 1.0),
     "eur_k": ("EUR", 1e3),
+    "€k": ("EUR", 1e3),
     "eur_m": ("EUR", 1e6),
+    "€m": ("EUR", 1e6),
     "eur_b": ("EUR", 1e9),
+    "€b": ("EUR", 1e9),
     "gbp": ("GBP", 1.0),
     "£": ("GBP", 1.0),
     "gbp_k": ("GBP", 1e3),
+    "£k": ("GBP", 1e3),
     "gbp_m": ("GBP", 1e6),
+    "£m": ("GBP", 1e6),
     "gbp_b": ("GBP", 1e9),
+    "£b": ("GBP", 1e9),
     "k": ("scalar", 1e3),
     "thousand": ("scalar", 1e3),
     "mm": ("scalar", 1e6),
@@ -154,6 +161,12 @@ def _normalize_unit(unit: str, raw_text: str) -> tuple[str, float, float]:
         # Treat 'mm' with '$' raw_text as million USD, otherwise millimeters.
         return ("USD", 1e6, rate_mult) if "$" in raw_text else ("m", 1e-3, rate_mult)
 
+    # Match currency-symbol scale forms ($k/$m/$b, €m, £m) before _slug strips symbols.
+    compact_lower = raw_u.replace(" ", "").lower()
+    if compact_lower in _UNIT_TABLE:
+        base_unit, scale = _UNIT_TABLE[compact_lower]
+        return base_unit, scale, rate_mult
+
     lowered = _slug(raw_u) if raw_u not in {"$", "€", "£", "%"} else raw_u
     if lowered in _UNIT_TABLE:
         base_unit, scale = _UNIT_TABLE[lowered]
@@ -175,7 +188,9 @@ def normalize_figure(fig: FigureNode) -> tuple[tuple[str, str, str], str, str, f
     if canon_scope in _MONTHLY_SCOPE:
         rate_mult = 12.0
         canon_scope = "annual"
-    elif canon_scope in _ANNUAL_SCOPE:
+    elif canon_scope in _ANNUAL_SCOPE or (
+        canon_scope == "unspecified" and _RATE_SUFFIX_RE.search(fig.unit.strip())
+    ):
         canon_scope = "annual"
 
     if canon_metric.startswith("monthly_"):
@@ -315,8 +330,12 @@ class SCADGEngine:
             changed_constraints = self._merge_nodes(
                 self._snapshot.constraints, delta.constraints, new_version, committed
             )
-            self._snapshot.edges.extend(delta.edges)
+            existing_edges = {(e.source_id, e.target_id, e.edge_type) for e in self._snapshot.edges}
             for edge in delta.edges:
+                edge_key = (edge.source_id, edge.target_id, edge.edge_type)
+                if edge_key not in existing_edges:
+                    self._snapshot.edges.append(edge)
+                    existing_edges.add(edge_key)
                 if edge.edge_type == EdgeType.SUPERSEDES:
                     superseded = self._find_node(edge.target_id)
                     if isinstance(
@@ -498,20 +517,21 @@ class SCADGEngine:
                 if old_item != item:
                     target_list[pos] = item
                     updated_ids.append(item.id)
-                self._nodes_by_id[item.id] = item
-                if is_figure:
-                    old_key, *_ = normalize_figure(old_item)
-                    new_key, *_ = normalize_figure(item)
-                    if old_key == new_key:
-                        self._figures_by_key[old_key] = [
-                            item if f.id == item.id else f for f in self._figures_by_key[old_key]
-                        ]
-                    else:
-                        self._figures_by_key[old_key] = [
-                            f for f in self._figures_by_key[old_key] if f.id != item.id
-                        ]
-                        self._figures_by_key[new_key].append(item)
-                self._node_versions[item.id] = new_version
+                    self._nodes_by_id[item.id] = item
+                    if is_figure:
+                        old_key, *_ = normalize_figure(old_item)
+                        new_key, *_ = normalize_figure(item)
+                        if old_key == new_key:
+                            self._figures_by_key[old_key] = [
+                                item if f.id == item.id else f
+                                for f in self._figures_by_key[old_key]
+                            ]
+                        else:
+                            self._figures_by_key[old_key] = [
+                                f for f in self._figures_by_key[old_key] if f.id != item.id
+                            ]
+                            self._figures_by_key[new_key].append(item)
+                    self._node_versions[item.id] = new_version
                 committed.append(item.id)
             else:
                 target_list.append(item)

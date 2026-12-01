@@ -678,3 +678,73 @@ def test_audit_fixes_parser_trailing_prose_stray_brace_and_hesitation_precision(
         )
     ]
     assert scan_thought_hesitation(thinking, claims) == []
+
+
+async def test_audit2_client_anthropic_alternation_empty_repair_gemini_system_only_and_retry_after() -> (
+    None
+):
+    # Anthropic consecutive user messages merge cleanly, and empty repair snippet never sends ""
+    ant_bodies: list[dict[str, Any]] = []
+
+    def ant_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        ant_bodies.append(body)
+        if len(ant_bodies) == 1:
+            return httpx.Response(200, json={"content": [{"type": "text", "text": ""}]})
+        return httpx.Response(200, json={"content": [{"type": "text", "text": '{"ok": true}'}]})
+
+    ant = LLMClient(
+        ModelEndpointConfig(provider="anthropic", model="claude-sonnet-4-5", api_key="k"),
+        transport=_mock_transport(ant_handler),
+    )
+    _, parsed = await ant.complete_json_with_repair(
+        [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "part 1"},
+            {"role": "user", "content": "part 2"},
+        ]
+    )
+    assert parsed.payload == {"ok": True}
+    assert len(ant_bodies[0]["messages"]) == 1
+    assert "part 1" in ant_bodies[0]["messages"][0]["content"]
+    assert "part 2" in ant_bodies[0]["messages"][0]["content"]
+    # Repair call must strictly alternate user/assistant/user with non-empty content
+    repair_msgs = ant_bodies[1]["messages"]
+    assert [m["role"] for m in repair_msgs] == ["user", "assistant", "user"]
+    assert all(m["content"].strip() for m in repair_msgs)
+
+    # Gemini system-only call injects non-empty user contents instead of sending contents=[]
+    gem_bodies: list[dict[str, Any]] = []
+
+    def gem_handler(request: httpx.Request) -> httpx.Response:
+        gem_bodies.append(json.loads(request.content.decode()))
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
+
+    gem = LLMClient(
+        ModelEndpointConfig(provider="gemini", model="gemini-2.5-flash", api_key="k"),
+        transport=_mock_transport(gem_handler),
+    )
+    await gem.complete([{"role": "system", "content": "Only system"}])
+    assert len(gem_bodies[0]["contents"]) == 1
+    assert gem_bodies[0]["contents"][0]["role"] == "user"
+
+    # Retry-After header on HTTP 429 succeeds cleanly without choking on non-numeric values
+    attempts = 0
+
+    def retry_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "0.01"})
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        )
+
+    oa = LLMClient(
+        ModelEndpointConfig(provider="openai", model="gpt-4.1-mini", api_key="k"),
+        retry_delay=0.0,
+        transport=_mock_transport(retry_handler),
+    )
+    resp = await oa.complete([{"role": "user", "content": "hi"}])
+    assert resp.text == "ok"
+    assert attempts == 2

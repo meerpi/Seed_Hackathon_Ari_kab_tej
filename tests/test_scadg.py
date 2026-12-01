@@ -697,3 +697,72 @@ async def test_audit_fixes_scadg_persistence_normalization_decisions_store_and_f
         assert store.load_graph_snapshot("run_audit") is not None
     finally:
         store.close()
+
+
+async def test_audit2_scadg_usd_m_unit_noop_version_edge_dedup_and_store_sse_queuefull() -> None:
+    # #5: "$M", "$K", "$B" must normalize to USD scale (NOT meters) and unify with USD
+    from chain_of_command.graph.scadg import normalize_figure
+
+    f_usd_m = FigureNode(
+        id="F_m",
+        entity="Acme",
+        metric="revenue",
+        value=1.2,
+        raw_text="$1.2M",
+        unit="$M",
+        origin=FigureOrigin.PROMPT,
+    )
+    key, base_unit, _denom, norm_val, _ulp = normalize_figure(f_usd_m)
+    assert key == ("acme", "revenue", "unspecified")
+    assert base_unit == "USD"
+    assert norm_val == 1_200_000.0
+
+    # #17: No-op re-commit must NOT bump _node_versions or duplicate edges
+    engine = SCADGEngine("run_noop")
+    c1 = ClaimNode(
+        id="C1",
+        text="Base fact",
+        epistemic_tier=EpistemicTier.PROMPT_FACT,
+        owner_agent="spec_1",
+    )
+    e1 = GraphEdge(source_id="C1", target_id="P1", edge_type=EdgeType.DEPENDS_ON)
+    r1 = await engine.commit_delta(
+        GraphDelta(agent_id="spec_1", task_id="T1", claims=[c1], edges=[e1])
+    )
+    assert r1.new_version == 1
+
+    # Re-committing unchanged C1 + duplicate edge e1 must keep C1's version at 1 and deduplicate edges
+    r2 = await engine.commit_delta(
+        GraphDelta(agent_id="spec_1", task_id="T1", claims=[c1], edges=[e1])
+    )
+    assert r2.new_version == 2
+    assert len(engine.get_snapshot().edges) == 1
+
+    # Parallel specialist expecting v1 depending on unchanged C1 must NOT get OCC-rejected
+    r3 = await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_2",
+            task_id="T2",
+            claims=[
+                ClaimNode(
+                    id="C2",
+                    text="Uses C1",
+                    epistemic_tier=EpistemicTier.DERIVED,
+                    supported_by=["C1"],
+                    owner_agent="spec_2",
+                )
+            ],
+        ),
+        expected_version=1,
+    )
+    assert r3.accepted is True
+
+    # #6: Same-loop full SSE subscriber queue must NOT crash RunStore.append_event
+    store = RunStore(":memory:")
+    try:
+        q = store.subscribe("run_sse_full")
+        for idx in range(1030):
+            store.append_event("run_sse_full", "tick", {"i": idx})
+        assert q.full()
+    finally:
+        store.close()

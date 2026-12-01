@@ -256,6 +256,10 @@ class RunStore:
             return None
         loaded = GraphSnapshot.model_validate_json(row["snapshot_json"])
         with self._lock:
+            existing = self._snapshot_cache.get(run_id)
+            if existing is not None and existing.version >= loaded.version:
+                self._snapshot_cache.move_to_end(run_id)
+                return existing.model_copy(deep=True)
             self._snapshot_cache[run_id] = loaded.model_copy(deep=True)
             self._snapshot_cache.move_to_end(run_id)
             while len(self._snapshot_cache) > self._max_cached:
@@ -371,7 +375,7 @@ class RunStore:
                     continue
                 try:
                     if running_loop is sub_loop:
-                        queue.put_nowait(event)
+                        self._enqueue_safe(queue, event)
                     else:
                         sub_loop.call_soon_threadsafe(self._enqueue_safe, queue, event)
                 except RuntimeError:

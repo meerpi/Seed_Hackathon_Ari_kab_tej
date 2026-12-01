@@ -27,6 +27,16 @@ _ANTHROPIC_NON_THINKING_RE = re.compile(r"claude-3-(?:haiku|opus|5-)", re.IGNORE
 _RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
+def _parse_retry_after(header_value: str | None) -> float | None:
+    if not header_value:
+        return None
+    try:
+        delay = float(header_value.strip())
+    except ValueError:
+        return None
+    return max(0.0, min(delay, 5.0))
+
+
 def _join_thinking(*parts: str | None) -> str | None:
     cleaned = [p.strip() for p in parts if p and p.strip()]
     return "\n".join(dict.fromkeys(cleaned)) if cleaned else None
@@ -97,7 +107,7 @@ class LLMClient:
         if parsed.payload is not None:
             return resp, parsed
 
-        prior_snippet = (resp.text or parsed.thinking or "")[-2000:]
+        prior_snippet = (resp.text or parsed.thinking or "").strip()[-2000:] or "(empty response)"
         repair_messages = [
             *messages,
             {"role": "assistant", "content": prior_snippet},
@@ -203,7 +213,9 @@ class LLMClient:
             try:
                 resp = await self._http.post(url, headers=headers, json=payload)
                 if resp.status_code in _RETRY_STATUS_CODES and attempt + 1 < self._max_retries:
-                    await asyncio.sleep(self._retry_delay * (2**attempt))
+                    backoff = self._retry_delay * (2**attempt)
+                    retry_after = _parse_retry_after(resp.headers.get("retry-after"))
+                    await asyncio.sleep(max(backoff, retry_after or 0.0))
                     continue
                 resp.raise_for_status()
                 data = resp.json()
@@ -362,9 +374,12 @@ class LLMClient:
             if msg.get("role") == "system":
                 system_blocks.append({"type": "text", "text": msg.get("content", "")})
             else:
-                chat_messages.append(
-                    {"role": msg.get("role", "user"), "content": msg.get("content", "")}
-                )
+                role = "assistant" if msg.get("role") == "assistant" else "user"
+                content = msg.get("content", "") or "(empty)"
+                if chat_messages and chat_messages[-1]["role"] == role:
+                    chat_messages[-1]["content"] = f"{chat_messages[-1]['content']}\n\n{content}"
+                else:
+                    chat_messages.append({"role": role, "content": content})
         if json_mode:
             system_blocks.append({"type": "text", "text": "Output ONLY a valid JSON object."})
         if system_blocks:
@@ -458,6 +473,8 @@ class LLMClient:
                         "parts": [{"text": content}],
                     }
                 )
+        if not contents:
+            contents.append({"role": "user", "parts": [{"text": "Proceed."}]})
 
         gen_config: dict[str, Any] = {
             "temperature": temperature,
