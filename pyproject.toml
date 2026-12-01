@@ -107,3 +107,4 @@ forbidden_modules = [
     "chain_of_command.observatory",
     "chain_of_command.agents",
 ]
+# smoke dep edit

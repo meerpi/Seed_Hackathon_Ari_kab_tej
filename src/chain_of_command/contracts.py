@@ -402,3 +402,4 @@ __all__ = [
     "WebToolsProtocol",
     "WorkspaceToolsProtocol",
 ]
+# smoke frozen contract edit
