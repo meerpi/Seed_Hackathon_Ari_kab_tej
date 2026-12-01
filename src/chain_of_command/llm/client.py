@@ -1,0 +1,500 @@
+"""Unified async httpx BYOK LLM client supporting OpenAI-compat, Ollama, Anthropic, and Gemini."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections.abc import Mapping
+from typing import Any
+
+import httpx
+
+from chain_of_command.config import ModelEndpointConfig, ThinkingMode
+from chain_of_command.graph.models import LLMResponse, ParsedOutput
+from chain_of_command.llm.parser import extract_thought_and_payload, split_thinking
+
+_DEFAULT_URLS: dict[str, str] = {
+    "openai": "https://api.openai.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "vllm": "http://127.0.0.1:8000/v1",
+    "sglang": "http://127.0.0.1:30000/v1",
+    "ollama": "http://127.0.0.1:11434",
+    "anthropic": "https://api.anthropic.com",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+}
+_REASONING_MODEL_RE = re.compile(r"(?:^|/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)", re.IGNORECASE)
+_RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def _join_thinking(*parts: str | None) -> str | None:
+    cleaned = [p.strip() for p in parts if p and p.strip()]
+    return "\n".join(dict.fromkeys(cleaned)) if cleaned else None
+
+
+class LLMClient:
+    """Async BYOK adapter implementing `LLMClientProtocol` via direct `httpx` wire formats."""
+
+    def __init__(
+        self,
+        endpoint: ModelEndpointConfig,
+        *,
+        timeout: float = 60.0,
+        max_retries: int = 3,
+        retry_delay: float = 0.25,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.endpoint = endpoint
+        self._max_retries = max(1, max_retries)
+        self._retry_delay = max(0.0, retry_delay)
+        self._http = httpx.AsyncClient(timeout=timeout, transport=transport)
+
+    async def aclose(self) -> None:
+        """Close the underlying `httpx.AsyncClient`."""
+        await self._http.aclose()
+
+    async def __aenter__(self) -> LLMClient:
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        await self.aclose()
+
+    async def complete(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.2,
+        max_tokens: int = 1536,
+        expect_logprobs: bool = False,
+        thinking_mode: ThinkingMode = "default",
+        thinking_budget: int | None = None,
+    ) -> LLMResponse:
+        """Execute a single provider-normalized completion request."""
+        return await self._complete_raw(
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            expect_logprobs=expect_logprobs,
+            thinking_mode=thinking_mode,
+            thinking_budget=thinking_budget,
+            json_mode=False,
+        )
+
+    async def complete_json_with_repair(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int = 1536,
+        thinking_mode: ThinkingMode = "default",
+    ) -> tuple[LLMResponse, ParsedOutput]:
+        """Run a reasoning turn, then trigger one cheap think-off JSON repair call only if needed."""
+        resp = await self.complete(
+            messages,
+            max_tokens=max_tokens,
+            thinking_mode=thinking_mode,
+        )
+        parsed = extract_thought_and_payload(resp)
+        if parsed.payload is not None:
+            return resp, parsed
+
+        prior_snippet = (resp.text or parsed.thinking or "")[-2000:]
+        repair_messages = [
+            *messages,
+            {"role": "assistant", "content": prior_snippet},
+            {
+                "role": "user",
+                "content": (
+                    "Return ONLY a single valid JSON object matching the requested schema. "
+                    "No markdown fences, no commentary."
+                ),
+            },
+        ]
+        repair_resp = await self._complete_raw(
+            repair_messages,
+            temperature=0.0,
+            max_tokens=min(512, max_tokens),
+            expect_logprobs=False,
+            thinking_mode="off",
+            thinking_budget=None,
+            json_mode=True,
+        )
+        repaired = extract_thought_and_payload(repair_resp)
+        preserved_thinking = _join_thinking(resp.thinking, parsed.thinking, repaired.thinking)
+        combined_resp = LLMResponse(
+            text=repair_resp.text,
+            thinking=preserved_thinking,
+            input_tokens=resp.input_tokens + repair_resp.input_tokens,
+            output_tokens=resp.output_tokens + repair_resp.output_tokens,
+            logprobs=repair_resp.logprobs,
+            model=repair_resp.model or resp.model,
+            finish_reason=repair_resp.finish_reason,
+        )
+        combined_parsed = ParsedOutput(
+            reasoning=repaired.reasoning,
+            thinking=preserved_thinking,
+            payload=repaired.payload,
+            parse_error=repaired.parse_error,
+        )
+        return combined_resp, combined_parsed
+
+    async def _complete_raw(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: int,
+        expect_logprobs: bool,
+        thinking_mode: ThinkingMode,
+        thinking_budget: int | None,
+        json_mode: bool,
+    ) -> LLMResponse:
+        provider = self.endpoint.provider
+        if provider == "ollama":
+            url, headers, payload = self._build_ollama_request(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                thinking_mode=thinking_mode,
+            )
+            data = await self._post_with_retry(url, headers, payload)
+            return self._parse_ollama_response(data)
+
+        if provider == "anthropic":
+            url, headers, payload = self._build_anthropic_request(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                thinking_mode=thinking_mode,
+                thinking_budget=thinking_budget,
+            )
+            data = await self._post_with_retry(url, headers, payload)
+            return self._parse_anthropic_response(data)
+
+        if provider == "gemini":
+            url, headers, payload = self._build_gemini_request(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                thinking_mode=thinking_mode,
+                thinking_budget=thinking_budget,
+                json_mode=json_mode,
+            )
+            data = await self._post_with_retry(url, headers, payload)
+            return self._parse_gemini_response(data)
+
+        url, headers, payload = self._build_openai_compat_request(
+            messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            expect_logprobs=expect_logprobs,
+            thinking_mode=thinking_mode,
+            json_mode=json_mode,
+        )
+        data = await self._post_with_retry(url, headers, payload)
+        return self._parse_openai_compat_response(data)
+
+    async def _post_with_retry(
+        self,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries):
+            try:
+                resp = await self._http.post(url, headers=headers, json=payload)
+                if resp.status_code in _RETRY_STATUS_CODES and attempt + 1 < self._max_retries:
+                    await asyncio.sleep(self._retry_delay * (2**attempt))
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                if not isinstance(data, dict):
+                    raise ValueError(f"Expected JSON object from {url}, got {type(data).__name__}")
+                return data
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt + 1 >= self._max_retries:
+                    raise
+                await asyncio.sleep(self._retry_delay * (2**attempt))
+        assert last_exc is not None
+        raise last_exc
+
+    def _base_url(self) -> str:
+        return (self.endpoint.base_url or _DEFAULT_URLS[self.endpoint.provider]).rstrip("/")
+
+    def _build_openai_compat_request(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: int,
+        expect_logprobs: bool,
+        thinking_mode: ThinkingMode,
+        json_mode: bool,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        base = self._base_url()
+        url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.endpoint.api_key:
+            headers["Authorization"] = f"Bearer {self.endpoint.api_key}"
+
+        is_reasoning = self.endpoint.provider in {"openai", "openrouter"} and bool(
+            _REASONING_MODEL_RE.search(self.endpoint.model)
+        )
+        payload: dict[str, Any] = {
+            "model": self.endpoint.model,
+            "messages": messages,
+        }
+        if is_reasoning:
+            payload["max_completion_tokens"] = max_tokens
+            payload["reasoning_effort"] = "medium" if thinking_mode == "default" else "low"
+        else:
+            payload["temperature"] = temperature
+            payload["max_tokens"] = max_tokens
+
+        if expect_logprobs and not is_reasoning:
+            payload["logprobs"] = True
+            payload["top_logprobs"] = 5
+
+        if self.endpoint.provider in {"vllm", "sglang"} and thinking_mode == "off":
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        return url, headers, payload
+
+    def _parse_openai_compat_response(self, data: Mapping[str, Any]) -> LLMResponse:
+        choices = data.get("choices") or []
+        first = choices[0] if choices else {}
+        message = first.get("message") or {}
+        raw_content = message.get("content") or ""
+        reasoning_content = message.get("reasoning_content")
+        thinking, cleaned_text = split_thinking(str(raw_content), reasoning_content)
+
+        logprobs_content = None
+        lp = first.get("logprobs")
+        if isinstance(lp, Mapping) and isinstance(lp.get("content"), list):
+            logprobs_content = lp["content"]
+
+        usage = data.get("usage") or {}
+        return LLMResponse(
+            text=cleaned_text,
+            thinking=thinking,
+            input_tokens=int(usage.get("prompt_tokens", 0) or 0),
+            output_tokens=int(usage.get("completion_tokens", 0) or 0),
+            logprobs=logprobs_content,
+            model=str(data.get("model") or self.endpoint.model),
+            finish_reason=first.get("finish_reason"),
+        )
+
+    def _build_ollama_request(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: int,
+        thinking_mode: ThinkingMode,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        base = self._base_url()
+        for suffix in ("/v1/chat/completions", "/v1", "/api/chat"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+                break
+        url = f"{base}/api/chat"
+        headers = {"Content-Type": "application/json"}
+        if self.endpoint.api_key:
+            headers["Authorization"] = f"Bearer {self.endpoint.api_key}"
+
+        payload: dict[str, Any] = {
+            "model": self.endpoint.model,
+            "messages": messages,
+            "stream": False,
+            "options": {"temperature": temperature, "num_predict": max_tokens},
+        }
+        if thinking_mode == "off":
+            payload["think"] = False
+        return url, headers, payload
+
+    def _parse_ollama_response(self, data: Mapping[str, Any]) -> LLMResponse:
+        message = data.get("message") or {}
+        raw_content = str(message.get("content") or "")
+        thinking, cleaned_text = split_thinking(raw_content, message.get("thinking"))
+        return LLMResponse(
+            text=cleaned_text,
+            thinking=thinking,
+            input_tokens=int(data.get("prompt_eval_count", 0) or 0),
+            output_tokens=int(data.get("eval_count", 0) or 0),
+            model=str(data.get("model") or self.endpoint.model),
+            finish_reason=data.get("done_reason"),
+        )
+
+    def _build_anthropic_request(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: int,
+        thinking_mode: ThinkingMode,
+        thinking_budget: int | None,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        base = self._base_url()
+        if base.endswith("/v1/messages"):
+            url = base
+        elif base.endswith("/v1"):
+            url = f"{base}/messages"
+        else:
+            url = f"{base}/v1/messages"
+
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "anthropic-version": "2023-06-01",
+        }
+        if self.endpoint.api_key:
+            headers["x-api-key"] = self.endpoint.api_key
+
+        system_blocks: list[dict[str, Any]] = []
+        chat_messages: list[dict[str, str]] = []
+        for msg in messages:
+            if msg.get("role") == "system":
+                system_blocks.append(
+                    {
+                        "type": "text",
+                        "text": msg.get("content", ""),
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                )
+            else:
+                chat_messages.append(
+                    {"role": msg.get("role", "user"), "content": msg.get("content", "")}
+                )
+
+        payload: dict[str, Any] = {
+            "model": self.endpoint.model,
+            "messages": chat_messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        if system_blocks:
+            payload["system"] = system_blocks
+
+        if thinking_mode != "off" and thinking_budget != 0:
+            budget = thinking_budget if thinking_budget is not None else 1024
+            payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            payload["temperature"] = (
+                1.0  # Required by Anthropic whenever extended thinking is enabled.
+            )
+            payload["max_tokens"] = max(max_tokens, budget + 256)
+
+        return url, headers, payload
+
+    def _parse_anthropic_response(self, data: Mapping[str, Any]) -> LLMResponse:
+        thinking_parts: list[str] = []
+        text_parts: list[str] = []
+        for block in data.get("content") or []:
+            if not isinstance(block, Mapping):
+                continue
+            btype = block.get("type")
+            if btype == "thinking":
+                thinking_parts.append(str(block.get("thinking") or ""))
+            elif btype == "text":
+                text_parts.append(str(block.get("text") or ""))
+
+        usage = data.get("usage") or {}
+        input_tokens = (
+            int(usage.get("input_tokens", 0) or 0)
+            + int(usage.get("cache_creation_input_tokens", 0) or 0)
+            + int(usage.get("cache_read_input_tokens", 0) or 0)
+        )
+        return LLMResponse(
+            text="\n".join(text_parts).strip(),
+            thinking=_join_thinking(*thinking_parts),
+            input_tokens=input_tokens,
+            output_tokens=int(usage.get("output_tokens", 0) or 0),
+            model=str(data.get("model") or self.endpoint.model),
+            finish_reason=data.get("stop_reason"),
+        )
+
+    def _build_gemini_request(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: int,
+        thinking_mode: ThinkingMode,
+        thinking_budget: int | None,
+        json_mode: bool,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        base = self._base_url()
+        url = (
+            base
+            if base.endswith(":generateContent")
+            else f"{base}/models/{self.endpoint.model}:generateContent"
+        )
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.endpoint.api_key:
+            headers["x-goog-api-key"] = self.endpoint.api_key
+
+        system_parts: list[dict[str, str]] = []
+        contents: list[dict[str, Any]] = []
+        for msg in messages:
+            role = msg.get("role", "user")
+            content = msg.get("content", "")
+            if role == "system":
+                system_parts.append({"text": content})
+            else:
+                contents.append(
+                    {
+                        "role": "model" if role == "assistant" else "user",
+                        "parts": [{"text": content}],
+                    }
+                )
+
+        gen_config: dict[str, Any] = {
+            "temperature": temperature,
+            "maxOutputTokens": max_tokens,
+        }
+        if json_mode:
+            gen_config["responseMimeType"] = "application/json"
+        if thinking_mode == "off":
+            gen_config["thinkingConfig"] = {"thinkingBudget": 0}
+        elif thinking_budget is not None:
+            gen_config["thinkingConfig"] = {"thinkingBudget": thinking_budget}
+        elif thinking_mode == "low":
+            gen_config["thinkingConfig"] = {"thinkingBudget": 1024}
+
+        payload: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": gen_config,
+        }
+        if system_parts:
+            payload["systemInstruction"] = {"parts": system_parts}
+
+        return url, headers, payload
+
+    def _parse_gemini_response(self, data: Mapping[str, Any]) -> LLMResponse:
+        candidates = data.get("candidates") or []
+        first = candidates[0] if candidates else {}
+        parts = (first.get("content") or {}).get("parts") or []
+        thinking_parts: list[str] = []
+        text_parts: list[str] = []
+        for part in parts:
+            if not isinstance(part, Mapping):
+                continue
+            txt = str(part.get("text") or "")
+            if part.get("thought"):
+                thinking_parts.append(txt)
+            else:
+                text_parts.append(txt)
+
+        usage = data.get("usageMetadata") or {}
+        output_tokens = int(usage.get("candidatesTokenCount", 0) or 0) + int(
+            usage.get("thoughtsTokenCount", 0) or 0
+        )
+        return LLMResponse(
+            text="\n".join(text_parts).strip(),
+            thinking=_join_thinking(*thinking_parts),
+            input_tokens=int(usage.get("promptTokenCount", 0) or 0),
+            output_tokens=output_tokens,
+            model=self.endpoint.model,
+            finish_reason=first.get("finishReason"),
+        )
