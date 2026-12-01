@@ -54,9 +54,6 @@ LANE_OWNERSHIP: dict[str, tuple[str, ...]] = {
     ),
 }
 
-_ALL_EXCLUSIVE_PREFIXES: tuple[str, ...] = tuple(
-    p for prefixes in LANE_OWNERSHIP.values() for p in prefixes
-)
 _SKIP_OR_XFAIL_RE = re.compile(r"@pytest\.mark\.(skip|xfail)\b|pytest\.skip\(")
 _TYPE_IGNORE_RE = re.compile(r"#\s*type:\s*ignore\b")
 

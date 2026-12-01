@@ -5,8 +5,8 @@ services:
       - "8000:8000"
       - "8765:8765"
     environment:
-      COC_LLM_PROVIDER: ${COC_LLM_PROVIDER:-openai}
-      COC_LLM_MODEL: ${COC_LLM_MODEL:-gpt-4.1-mini}
+      COC_LLM_PROVIDER: ${COC_LLM_PROVIDER:-}
+      COC_LLM_MODEL: ${COC_LLM_MODEL:-}
       COC_LLM_BASE_URL: ${COC_LLM_BASE_URL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}

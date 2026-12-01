@@ -13,18 +13,12 @@
 # Default fallback owner
 *                                          @meerpi
 
-# TODO(Ari): Invite Kabir & Tejas as repo collaborators, replace placeholders with
-# their real GitHub @handles, and uncomment these lane lines:
-# /src/chain_of_command/tools/                  @kabir-github-handle
-# /src/chain_of_command/agents/constitution.py  @kabir-github-handle
-# /src/chain_of_command/agents/det_gate.py      @kabir-github-handle
-# /src/chain_of_command/agents/auditors.py      @kabir-github-handle
-# /src/chain_of_command/scheduler/loop_control.py @kabir-github-handle
-# /src/chain_of_command/scheduler/budget.py     @kabir-github-handle
-# /src/chain_of_command/agents/baseline.py      @tejas-github-handle
-# /src/chain_of_command/eval/                   @tejas-github-handle
-# /src/chain_of_command/mcp_server/             @tejas-github-handle
-# /src/chain_of_command/cli.py                  @tejas-github-handle
-# /src/chain_of_command/observatory/            @tejas-github-handle
-# /eval/                                        @tejas-github-handle
-# /notebooks/                                   @tejas-github-handle
+# Lane 2 (Kabir) — Tools, Constitution, Deterministic Gate, Auditors, Loop & Budget
+/src/chain_of_command/tools/                  @Kabirroy12345
+/src/chain_of_command/agents/constitution.py  @Kabirroy12345
+/src/chain_of_command/agents/det_gate.py      @Kabirroy12345
+/src/chain_of_command/agents/auditors.py      @Kabirroy12345
+/src/chain_of_command/scheduler/loop_control.py @Kabirroy12345
+/src/chain_of_command/scheduler/budget.py     @Kabirroy12345
+
+# Lane 3 (Tejas) currently routes via default owner (*) until Tejas joins as a repo collaborator.

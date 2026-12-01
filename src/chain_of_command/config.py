@@ -27,6 +27,15 @@ ProviderName = Literal[
 ThinkingMode = Literal["default", "low", "off"]
 
 _LOCAL_HOST_HINTS = ("127.0.0.1", "localhost", "0.0.0.0", "[::1]", ":11434")
+_DEFAULT_MODELS: dict[str, str] = {
+    "openai": "gpt-4.1-mini",
+    "anthropic": "claude-sonnet-4-5",
+    "gemini": "gemini-2.5-flash",
+    "openrouter": "openai/gpt-4.1-mini",
+    "ollama": "qwen2.5:7b-instruct",
+    "vllm": "Qwen/Qwen2.5-7B-Instruct",
+    "sglang": "Qwen/Qwen2.5-7B-Instruct",
+}
 _SMALL_OPEN_MODEL_RE = re.compile(
     r"(qwen|llama|phi|gemma|mistral|mixtral|deepseek|gpt-oss|yi-|command-r)",
     re.IGNORECASE,
@@ -175,10 +184,13 @@ def _parse_bool(value: Any) -> bool | None:
         return value
     if isinstance(value, str):
         lowered = value.strip().lower()
+        if not lowered:
+            return None
         if lowered in {"1", "true", "yes", "on"}:
             return True
         if lowered in {"0", "false", "no", "off"}:
             return False
+        raise ValueError(f"Invalid boolean value: {value!r}")
     return bool(value)
 
 
@@ -236,7 +248,10 @@ def _normalize_layer(layer: Mapping[str, Any] | None) -> dict[str, Any]:
     for canonical, candidates in alias_map.items():
         for candidate in candidates:
             if candidate in lowered_keys and lowered_keys[candidate] is not None:
-                normalized[canonical] = lowered_keys[candidate]
+                val = lowered_keys[candidate]
+                if isinstance(val, str) and not val.strip():
+                    continue
+                normalized[canonical] = val
                 break
     return normalized
 
@@ -252,10 +267,15 @@ def resolve_config(
     env_map: Mapping[str, Any] = os.environ if env is None else env
     inferred_provider = _infer_provider_from_env(env_map)
 
+    env_base_url = str(env_map.get("COC_LLM_BASE_URL") or "").strip() or (
+        str(env_map.get("OLLAMA_HOST") or "").strip() if inferred_provider == "ollama" else ""
+    )
+    env_model = str(env_map.get("COC_LLM_MODEL") or "").strip()
+
     merged: dict[str, Any] = {
         "provider": inferred_provider,
-        "model": env_map.get("COC_LLM_MODEL") or "gpt-4.1-mini",
-        "base_url": env_map.get("COC_LLM_BASE_URL") or env_map.get("OLLAMA_HOST"),
+        "model": env_model or None,
+        "base_url": env_base_url or None,
         "api_key": None,
         "profile": env_map.get("COC_PROFILE"),
         "enable_web_search": _parse_bool(env_map.get("COC_ENABLE_WEB_SEARCH")),
@@ -266,26 +286,32 @@ def resolve_config(
 
     for layer in (stored, tool_args, request_meta):
         norm = _normalize_layer(layer)
-        # Clear any lower-layer api_key when a higher layer switches provider without supplying one.
+        # Clear provider-scoped fields when a higher layer switches provider without supplying them.
         if (
             "provider" in norm
-            and str(norm["provider"]).lower() != str(merged["provider"]).lower()
-            and "api_key" not in norm
+            and str(norm["provider"]).strip().lower() != str(merged["provider"]).strip().lower()
         ):
-            merged["api_key"] = None
+            for scoped_key in ("api_key", "base_url", "model"):
+                if scoped_key not in norm:
+                    merged[scoped_key] = None
         merged.update(norm)
 
-    final_provider = str(merged["provider"]).lower()
+    final_provider = str(merged["provider"]).strip().lower()
     if merged.get("api_key") is None:
         merged["api_key"] = _pick_env_api_key(
             env_map,
             final_provider,
             allow_global_coc_key=(final_provider == inferred_provider),
         )
+    final_model = (
+        str(merged["model"]).strip()
+        if merged.get("model")
+        else _DEFAULT_MODELS.get(final_provider, "gpt-4.1-mini")
+    )
 
     endpoint = ModelEndpointConfig(
         provider=final_provider,  # type: ignore[arg-type] # reason: validated by Pydantic
-        model=str(merged["model"]),
+        model=final_model,
         api_key=str(merged["api_key"]) if merged.get("api_key") is not None else None,
         base_url=str(merged["base_url"]) if merged.get("base_url") is not None else None,
     )

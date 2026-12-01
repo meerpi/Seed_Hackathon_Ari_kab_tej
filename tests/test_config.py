@@ -41,9 +41,19 @@ def test_byok_four_layer_precedence() -> None:
     assert cfg.endpoint.provider == "anthropic"
     assert cfg.endpoint.model == "claude-opus-4-5"
     assert cfg.endpoint.api_key == "header-key"
-    assert cfg.endpoint.base_url == "https://api.openai.com/v1"
+    # Switching provider from openai -> anthropic must NOT inherit OpenAI's base_url!
+    assert cfg.endpoint.base_url is None
     assert cfg.enable_web_search is True
     assert cfg.workspace_root == Path("/tmp/coc_test_ws")
+
+    # Explicit base_url on the active provider still flows through layer precedence.
+    cfg_same = resolve_config(
+        env=env,
+        stored={"base_url": "https://proxy.example.com/v1"},
+        request_meta={"X-LLM-API-Key": "header-key"},
+    )
+    assert cfg_same.endpoint.provider == "openai"
+    assert cfg_same.endpoint.base_url == "https://proxy.example.com/v1"
 
 
 def test_profile_auto_detection() -> None:
@@ -140,3 +150,32 @@ def test_byok_provider_switch_never_leaks_other_provider_env_key_and_profile_val
 
     with pytest.raises(ValueError, match="Unknown profile"):
         resolve_config(env={"COC_PROFILE": "typo_profile"})
+
+
+def test_provider_switch_clears_base_url_picks_provider_model_and_validates_bool() -> None:
+    # Switching from Ollama to Anthropic must not leak OLLAMA_HOST or force low_mem
+    ant_from_ollama = resolve_config(
+        env={"OLLAMA_HOST": "http://127.0.0.1:11434"},
+        request_meta={"x-llm-provider": "anthropic", "x-llm-api-key": "sk-ant"},
+    )
+    assert ant_from_ollama.endpoint.provider == "anthropic"
+    assert ant_from_ollama.endpoint.base_url is None
+    assert ant_from_ollama.endpoint.model.startswith("claude-")
+    assert ant_from_ollama.profile.name == "standard"
+
+    # Non-OpenAI env key without COC_LLM_MODEL must NOT default to gpt-4.1-mini
+    ant_env = resolve_config(env={"ANTHROPIC_API_KEY": "sk-ant"})
+    assert ant_env.endpoint.provider == "anthropic"
+    assert ant_env.endpoint.model != "gpt-4.1-mini"
+    assert ant_env.endpoint.model.startswith("claude-")
+
+    # OLLAMA_HOST in ambient shell must not leak into explicit openai provider
+    oa_env = resolve_config(
+        env={"COC_LLM_PROVIDER": "openai", "OLLAMA_HOST": "http://127.0.0.1:11434"}
+    )
+    assert oa_env.endpoint.base_url is None
+
+    # Blank whitespace keeps offline default (False); invalid bool strings raise ValueError
+    assert resolve_config(env={"COC_ENABLE_WEB_SEARCH": "   "}).enable_web_search is False
+    with pytest.raises(ValueError, match="Invalid boolean"):
+        resolve_config(env={"COC_ENABLE_WEB_SEARCH": "disabled"})
