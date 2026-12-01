@@ -1,0 +1,419 @@
+"""Stage 3B Context-Blind MARCH Auditors, Trace Inversion, Z3 Contradiction Prover & Prompt-Free EVSE.
+
+Owned by Lane 2 (Kabir). Implements `BlindAuditorsProtocol` from `contracts.py`.
+Zero worker identity leakage, zero persuasive narrative exposure, and strictly prompt-free
+(`thinking_mode="off"`, `max_tokens=128`) closed-book EVSE consistency probes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import uuid
+from typing import Any
+
+from chain_of_command.contracts import (
+    BudgetGovernorProtocol,
+    LLMClientProtocol,
+    PromptProjectorProtocol,
+    SandboxProtocol,
+    SCADGProtocol,
+)
+from chain_of_command.graph.models import (
+    AuditVerdict,
+    ClaimNode,
+    CommitResult,
+    DefectClass,
+    EpistemicTier,
+    GraphDelta,
+    GraphSnapshot,
+    NodeStatus,
+    RejectionTicket,
+)
+from chain_of_command.scheduler.loop_control import validate_ticket_contract
+
+_AGENT_ID_SCRUB_RE = re.compile(r"\b(?:spec|specialist|worker|agent)[_\-\s]?\d+\b", re.IGNORECASE)
+_AFFIRMATIVE_RE = re.compile(r"\b(?:TRUE|YES|VERIFIED|SUPPORTED|ESTABLISHED)\b", re.IGNORECASE)
+_NEGATIVE_RE = re.compile(
+    r"\b(?:FALSE|NO|UNCERTAIN|UNVERIFIED|CONFLICTING|UNKNOWN)\b", re.IGNORECASE
+)
+
+_EVSE_TEMPLATES: tuple[str, str, str] = (
+    "Evaluate the following standalone general statement strictly from established factual "
+    "knowledge. Reply with a single verdict word (TRUE, FALSE, or UNCERTAIN) followed by one "
+    "brief sentence:\nStatement: {claim}",
+    "Is the following general domain principle universally well-established and accurate? "
+    "Answer TRUE, FALSE, or UNCERTAIN:\nStatement: {claim}",
+    "Closed-book factual consistency check. Without assuming any external context, classify "
+    "this claim as TRUE, FALSE, or UNCERTAIN:\nStatement: {claim}",
+)
+
+
+class _ReadOnlyAuditSCADG:
+    """Fallback read-only SCADG wrapper if no live SCADGEngine was passed to BlindAuditors."""
+
+    def __init__(self, snapshot: GraphSnapshot) -> None:
+        self._snapshot = snapshot
+
+    async def commit_delta(
+        self,
+        delta: GraphDelta,
+        expected_version: int | None = None,
+    ) -> CommitResult:
+        return CommitResult(accepted=True, new_version=self._snapshot.version)
+
+    async def invalidate_dependents(self, node_ids: list[str], reason: str) -> list[str]:
+        return []
+
+    async def resolve_provenance_collision(self, node_a: str, node_b: str) -> str | None:
+        return None
+
+    async def lookup_entity_summary(
+        self,
+        target_agent: str,
+        ref_ids: list[str] | None = None,
+    ) -> str | None:
+        return None
+
+    def get_snapshot(self) -> GraphSnapshot:
+        return self._snapshot
+
+
+def _scrub_identities(text: str) -> str:
+    """Defense-in-depth scrubbing of worker identifiers from blind audit slices."""
+    return _AGENT_ID_SCRUB_RE.sub("[REDACTED_OWNER]", text)
+
+
+def _parse_defect_class(raw: Any, default: DefectClass) -> DefectClass:
+    if isinstance(raw, DefectClass):
+        return raw
+    if isinstance(raw, str):
+        cleaned = raw.strip().upper()
+        for member in DefectClass:
+            if member.value == cleaned:
+                return member
+    return default
+
+
+def _parse_tickets_from_payload(
+    payload: dict[str, Any] | None,
+    auditor_name: str,
+    default_defect: DefectClass,
+) -> list[RejectionTicket]:
+    if not payload:
+        return []
+    raw_items = payload.get("tickets")
+    if not isinstance(raw_items, list):
+        return []
+
+    tickets: list[RejectionTicket] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        ticket = RejectionTicket(
+            ticket_id=str(item.get("ticket_id") or f"aud_{uuid.uuid4().hex[:8]}"),
+            target_node_id=str(item.get("target_node_id") or "").strip(),
+            defect_class=_parse_defect_class(item.get("defect_class"), default_defect),
+            auditor_name=auditor_name,
+            concrete_evidence=str(item.get("concrete_evidence") or "").strip(),
+            required_fix=str(item.get("required_fix") or "").strip(),
+            severity="soft" if str(item.get("severity", "hard")).lower() == "soft" else "hard",
+        )
+        if validate_ticket_contract(ticket):
+            tickets.append(ticket)
+    return tickets
+
+
+class BlindAuditors:
+    """Stage 3B persuasion-stripped blind MARCH auditors + Z3 prover + prompt-free EVSE."""
+
+    def __init__(
+        self,
+        llm: LLMClientProtocol,
+        projector: PromptProjectorProtocol,
+        sandbox: SandboxProtocol,
+        budget: BudgetGovernorProtocol,
+        scadg: SCADGProtocol | None = None,
+    ) -> None:
+        self._llm = llm
+        self._projector = projector
+        self._sandbox = sandbox
+        self._budget = budget
+        self._scadg = scadg
+
+    def _sandbox_scadg(self, snapshot: GraphSnapshot) -> SCADGProtocol:
+        return self._scadg if self._scadg is not None else _ReadOnlyAuditSCADG(snapshot)
+
+    async def _run_single_auditor(
+        self,
+        *,
+        auditor_name: str,
+        system_prompt: str,
+        audit_slice: str,
+        default_defect: DefectClass,
+        snapshot: GraphSnapshot,
+        allow_script: bool = False,
+    ) -> tuple[list[RejectionTicket], int]:
+        if self._budget.exhausted():
+            return [], 0
+
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": audit_slice},
+        ]
+        resp, parsed = await self._llm.complete_json_with_repair(
+            messages,
+            max_tokens=768,
+            thinking_mode="off",
+        )
+        self._budget.record_call(resp.input_tokens, resp.output_tokens)
+
+        payload = parsed.payload if isinstance(parsed.payload, dict) else None
+        tickets = _parse_tickets_from_payload(payload, auditor_name, default_defect)
+
+        if allow_script and payload:
+            script = str(payload.get("z3_script") or payload.get("python_script") or "").strip()
+            if script:
+                ev, res = await self._sandbox.execute(
+                    script,
+                    self._sandbox_scadg(snapshot),
+                    auditor_name,
+                )
+                stdout_lower = res.stdout.lower()
+                is_unsat = "unsat" in stdout_lower or "contradiction" in stdout_lower
+                if is_unsat or not res.ok:
+                    target_id = (
+                        str(payload.get("target_node_id") or "cross_step").strip() or "cross_step"
+                    )
+                    proof = (res.stdout.strip() or res.error or res.stderr.strip())[:300]
+                    ticket = RejectionTicket(
+                        ticket_id=f"z3_{uuid.uuid4().hex[:8]}",
+                        target_node_id=target_id,
+                        defect_class=DefectClass.CONTRADICTION,
+                        auditor_name=auditor_name,
+                        concrete_evidence=(
+                            f"Z3/Python formal check ({ev.id}) proved contradiction/infeasibility: {proof}"
+                        ),
+                        required_fix=(
+                            "Reconcile the conflicting numeric/schedule/budget premises or split into "
+                            "explicit CONDITIONAL_ON branches."
+                        ),
+                        severity="hard",
+                    )
+                    if validate_ticket_contract(ticket):
+                        tickets.append(ticket)
+
+        return tickets, 1
+
+    async def audit_specialist(
+        self,
+        snapshot: GraphSnapshot,
+        task_id: str,
+        node_ids: list[str],
+        merged: bool,
+    ) -> AuditVerdict:
+        """Run Stage 3B blind audit on a stripped slice (1 call if merged/LOW_MEM, else 3 concurrent)."""
+        raw_slice = self._projector.compile_audit_slice(snapshot, node_ids)
+        blind_slice = _scrub_identities(raw_slice)
+
+        all_tickets: list[RejectionTicket] = []
+        calls_used = 0
+
+        if merged:
+            merged_prompt = (
+                "You are a context-blind combined verification auditor (Source & Numeric Entailment, "
+                "Cross-Step Contradiction, and Epistemic Trace Inversion). You see ONLY stripped records "
+                "and cited evidence spans. Never critique tone, style, or formatting. "
+                'Emit ONLY JSON: {"tickets": [{"target_node_id", "defect_class", '
+                '"concrete_evidence", "required_fix"}], "z3_script": ""}.'
+            )
+            tickets, used = await self._run_single_auditor(
+                auditor_name="merged_blind_auditor",
+                system_prompt=merged_prompt,
+                audit_slice=blind_slice,
+                default_defect=DefectClass.UNSUPPORTED_CLAIM,
+                snapshot=snapshot,
+                allow_script=True,
+            )
+            all_tickets.extend(tickets)
+            calls_used += used
+        else:
+            source_prompt = (
+                "You are the context-blind Source & Numeric Entailment Auditor. Verify strict entailment "
+                "between cited PROMPT_FACT/EVIDENCE spans and each CLAIM/FIGURE (catch entity swaps, "
+                "extrapolations, and denominator shifts). Reject ONLY falsifiable factual defects; "
+                'never emit style nitpicks. Return JSON: {"tickets": [{"target_node_id", '
+                '"defect_class", "concrete_evidence", "required_fix"}]}.'
+            )
+            contradiction_prompt = (
+                "You are the context-blind Contradiction Auditor (Python/Z3-backed). Detect logical, "
+                "numeric, schedule, or budget incompatibilities across nodes. Optionally provide a "
+                "self-contained Python/Z3 script in 'z3_script' printing 'unsat' on infeasibility. "
+                'Return JSON: {"tickets": [...], "target_node_id": "", "z3_script": ""}.'
+            )
+            epistemic_prompt = (
+                "You are the context-blind Epistemic Falsifier running Trace Inversion. Check whether "
+                "any conclusion silently shifts premises or papers over an unanswerable sub-question. "
+                'Reject ONLY falsifiable epistemic defects. Return JSON: {"tickets": '
+                '[{"target_node_id", "defect_class", "concrete_evidence", "required_fix"}]}.'
+            )
+
+            results = await asyncio.gather(
+                self._run_single_auditor(
+                    auditor_name="source_numeric_auditor",
+                    system_prompt=source_prompt,
+                    audit_slice=blind_slice,
+                    default_defect=DefectClass.UNSUPPORTED_CLAIM,
+                    snapshot=snapshot,
+                    allow_script=False,
+                ),
+                self._run_single_auditor(
+                    auditor_name="contradiction_auditor",
+                    system_prompt=contradiction_prompt,
+                    audit_slice=blind_slice,
+                    default_defect=DefectClass.CONTRADICTION,
+                    snapshot=snapshot,
+                    allow_script=True,
+                ),
+                self._run_single_auditor(
+                    auditor_name="epistemic_falsifier",
+                    system_prompt=epistemic_prompt,
+                    audit_slice=blind_slice,
+                    default_defect=DefectClass.UNSUPPORTED_CLAIM,
+                    snapshot=snapshot,
+                    allow_script=False,
+                ),
+            )
+            for t_list, used in results:
+                all_tickets.extend(t_list)
+                calls_used += used
+
+        # Top-K prompt-free EVSE probe on PARAMETRIC_PROPOSED claims in this submission
+        node_id_set = set(node_ids)
+        parametric_claims = [
+            c
+            for c in snapshot.claims
+            if c.id in node_id_set
+            and c.epistemic_tier == EpistemicTier.PARAMETRIC_PROPOSED
+            and c.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}
+        ]
+        parametric_claims.sort(key=lambda c: c.centrality, reverse=True)
+
+        promoted_ids: list[str] = []
+        for claim in parametric_claims:
+            if not self._budget.allow_evse():
+                break
+            passed_evse = await self.run_evse_probe(claim)
+            calls_used += 3
+            if passed_evse:
+                promoted_ids.append(claim.id)
+            else:
+                all_tickets.append(
+                    RejectionTicket(
+                        ticket_id=f"evse_{uuid.uuid4().hex[:8]}",
+                        target_node_id=claim.id,
+                        defect_class=DefectClass.UNSUPPORTED_CLAIM,
+                        auditor_name="evse_probe",
+                        concrete_evidence=(
+                            f"Closed-book 3-sample EVSE probe failed consensus (< 3/3) for "
+                            f"PARAMETRIC_PROPOSED claim '{claim.id}'."
+                        ),
+                        required_fix=(
+                            "Provide primary EVIDENCE, downgrade to EXPLICIT_ASSUMPTION, or mark "
+                            "as KNOWLEDGE_GAP."
+                        ),
+                        severity="hard",
+                    )
+                )
+
+        return AuditVerdict(
+            task_id=task_id,
+            passed=(len(all_tickets) == 0),
+            tickets=all_tickets,
+            promoted_node_ids=promoted_ids,
+            auditor_calls_used=calls_used,
+        )
+
+    async def audit_cross_step(self, snapshot: GraphSnapshot) -> list[RejectionTicket]:
+        """Per-wave & pre-synthesis cross-specialist Contradiction Auditor backed by Python/Z3."""
+        lines: list[str] = ["CROSS-SPECIALIST ANONYMIZED SCADG SLICE"]
+        for fig in snapshot.figures:
+            if fig.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}:
+                lines.append(
+                    f"FIGURE {fig.id}: ({fig.entity}, {fig.metric}, {fig.time_scope}) = "
+                    f"{fig.raw_text} [{fig.value} {fig.unit} / {fig.denominator}] origin={fig.origin.value}"
+                )
+        for claim in snapshot.claims:
+            if claim.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}:
+                lines.append(f"CLAIM {claim.id} [{claim.epistemic_tier.value}]: {claim.text}")
+        for dec in snapshot.decisions:
+            if dec.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}:
+                lines.append(f"DECISION {dec.id}: {dec.action} (depends_on={dec.depends_on})")
+        for con in snapshot.constraints:
+            if con.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}:
+                lines.append(f"CONSTRAINT {con.id}: {con.description} | expr={con.expression_py}")
+
+        blind_slice = _scrub_identities("\n".join(lines))
+        system_prompt = (
+            "You are the context-blind Cross-Step Contradiction Auditor with Python/Z3 access. "
+            "Inspect figures, claims, decisions, and constraints across independent branches. "
+            "When numerical, timeline, or budget constraints may conflict, emit a self-contained "
+            "Z3/Python script in 'z3_script' that prints 'unsat' if infeasible. "
+            'Return JSON: {"tickets": [{"target_node_id", "defect_class", '
+            '"concrete_evidence", "required_fix"}], "target_node_id": "", "z3_script": ""}.'
+        )
+        tickets, _used = await self._run_single_auditor(
+            auditor_name="cross_step_contradiction_auditor",
+            system_prompt=system_prompt,
+            audit_slice=blind_slice,
+            default_defect=DefectClass.CONTRADICTION,
+            snapshot=snapshot,
+            allow_script=True,
+        )
+        return tickets
+
+    @staticmethod
+    def _is_affirmative_sample(text: str) -> bool:
+        stripped = text.strip()
+        if not stripped:
+            return False
+        first_token = re.split(r"[\s:,\.\-\n]+", stripped, maxsplit=1)[0].upper()
+        if first_token in {"TRUE", "YES", "VERIFIED", "SUPPORTED", "ESTABLISHED"}:
+            return True
+        if first_token in {"FALSE", "NO", "UNCERTAIN", "UNVERIFIED", "CONFLICTING", "UNKNOWN"}:
+            return False
+        has_aff = bool(_AFFIRMATIVE_RE.search(stripped))
+        has_neg = bool(_NEGATIVE_RE.search(stripped))
+        return has_aff and not has_neg
+
+    async def run_evse_probe(self, claim: ClaimNode) -> bool:
+        """Strictly prompt-free 3-sample closed-book EVSE probe (`thinking_mode='off'`, `max_tokens=128`).
+
+        Never inherits `[STATIC PREFIX B]` or user prompt context so prompt phrasing cannot bias
+        consistency evaluation. Requires unanimous 3/3 affirmative agreement to return True.
+        """
+        if hasattr(self._budget, "record_evse_probe"):
+            self._budget.record_evse_probe()  # type: ignore[attr-defined] # reason: optional helper on BudgetGovernor beyond frozen Protocol
+
+        affirmative_count = 0
+        for template in _EVSE_TEMPLATES:
+            messages = [
+                {
+                    "role": "user",
+                    "content": template.format(claim=claim.text),
+                }
+            ]
+            resp = await self._llm.complete(
+                messages,
+                temperature=0.3,
+                max_tokens=128,
+                thinking_mode="off",
+            )
+            self._budget.record_call(resp.input_tokens, resp.output_tokens)
+            if self._is_affirmative_sample(resp.text):
+                affirmative_count += 1
+
+        return affirmative_count == 3
+
+
+__all__ = ["BlindAuditors"]
