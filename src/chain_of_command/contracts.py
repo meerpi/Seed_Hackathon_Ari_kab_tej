@@ -402,3 +402,4 @@ __all__ = [
     "WebToolsProtocol",
     "WorkspaceToolsProtocol",
 ]
+# smoke contract comment
