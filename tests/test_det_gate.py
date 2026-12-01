@@ -17,6 +17,7 @@ from chain_of_command.graph.models import (
     FigureOrigin,
     GraphDelta,
     GraphSnapshot,
+    NodeStatus,
     PromptFactNode,
 )
 from chain_of_command.tools.sandbox import PythonSandbox
@@ -455,3 +456,166 @@ async def test_negative_figures_ratios_iso_dates_and_sympy_constraints() -> None
         t.defect_class == DefectClass.UNSOURCED_FIGURE and "2026-12-31" in t.concrete_evidence
         for t in tickets_bad_date
     )
+
+
+def test_scaled_half_ulp_rejects_1b_vs_600m_while_keeping_decimal_rounding() -> None:
+    """PR #6 Must-Fix #1: $1B must NOT match $600M; 14.3% still matches 14.285714%."""
+    matcher = NumericMatcher()
+
+    qty_1b = matcher.extract_quantities("Revenue reached $1B.")[0]
+    assert matcher.values_match(qty_1b, 600.0, "USD_M", "$600M") is False
+    assert matcher.values_match(qty_1b, 1_000.0, "USD_M", "$1,000M") is True
+
+    qty_1_2b = matcher.extract_quantities("Budget is $1.2B.")[0]
+    # Within <= 0.5% relative cap ($6M on $1.202B) passes, while $1.24B (3.2% off) rejects
+    assert matcher.values_match(qty_1_2b, 1_202.0, "USD_M", "$1,202M") is True
+    assert matcher.values_match(qty_1_2b, 1_240.0, "USD_M", "$1,240M") is False
+
+    qty_pct = matcher.extract_quantities("Margin is 14.3%.")[0]
+    assert matcher.values_match(qty_pct, 14.285714, "%", "14.285714%") is True
+    assert matcher.values_match(qty_pct, 14.4, "%", "14.4%") is False
+
+
+@pytest.mark.asyncio
+async def test_empty_stdout_computed_script_is_rejected() -> None:
+    """PR #6 Must-Fix #2: COMPUTED scripts/stdout with zero extracted quantities must fail Stage 3A."""
+    snapshot = GraphSnapshot(
+        run_id="run_empty_stdout",
+        evidence=[
+            EvidenceNode(
+                id="E_empty_code",
+                source_type=EvidenceSourceType.PYTHON_SANDBOX,
+                locator="sandbox://silent",
+                quote_or_stdout="",
+                code="x = 1",
+            ),
+            EvidenceNode(
+                id="E_empty_log",
+                source_type=EvidenceSourceType.PYTHON_SANDBOX,
+                locator="sandbox://silent_log",
+                quote_or_stdout="",
+                code=None,
+            ),
+        ],
+    )
+    delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        figures=[
+            FigureNode(
+                id="F_fake1",
+                entity="plan",
+                metric="gain",
+                value=999.0,
+                raw_text="999%",
+                unit="%",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_empty_code"],
+            ),
+            FigureNode(
+                id="F_fake2",
+                entity="plan",
+                metric="gain2",
+                value=888.0,
+                raw_text="888%",
+                unit="%",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_empty_log"],
+            ),
+        ],
+    )
+    gate = DeterministicGate(PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536))
+    tickets = await gate.audit_submission(snapshot, delta, "", "spec_1")
+    unsourced_targets = {
+        t.target_node_id for t in tickets if t.defect_class == DefectClass.UNSOURCED_FIGURE
+    }
+    assert "F_fake1" in unsourced_targets
+    assert "F_fake2" in unsourced_targets
+
+
+@pytest.mark.asyncio
+async def test_stale_and_disputed_figures_rejected_and_uncommitted_constraint_vars_skipped() -> (
+    None
+):
+    """PR #6 Must-Fix #4 & Should-Fix #2: STALE/DISPUTED excluded; partial constraints skip cleanly."""
+    snapshot = GraphSnapshot(
+        run_id="run_stale",
+        figures=[
+            FigureNode(
+                id="F_stale",
+                entity="plan",
+                metric="old_margin",
+                value=33.3,
+                raw_text="33.3%",
+                unit="%",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+                status=NodeStatus.STALE,
+            ),
+            FigureNode(
+                id="F_disputed",
+                entity="plan",
+                metric="disputed_cost",
+                value=450_000.0,
+                raw_text="$450,000",
+                unit="USD",
+                origin=FigureOrigin.ASSUMPTION,
+                source_ids=[],
+                status=NodeStatus.DISPUTED,
+            ),
+            FigureNode(
+                id="F_cost",
+                entity="plan",
+                metric="total_cost",
+                value=50_000.0,
+                raw_text="$50,000",
+                unit="USD",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+                status=NodeStatus.VERIFIED,
+            ),
+        ],
+        constraints=[
+            ConstraintNode(
+                id="K_partial",
+                description="Wait until max_budget is also committed",
+                expression_py="total_cost <= max_budget",
+                bound_keys=["total_cost"],
+            )
+        ],
+        prompt_facts=[PromptFactNode(id="P1", quote="Cost is $50,000.")],
+    )
+    gate = DeterministicGate(PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536))
+
+    # Synthesis prose referencing STALE or DISPUTED figures must fail
+    synth_tickets = await gate.audit_synthesis_prose(
+        snapshot,
+        "Projected margin is 33.3% with $450,000 spend and $50,000 base cost.",
+    )
+    evidences = " ".join(t.concrete_evidence for t in synth_tickets)
+    assert "33.3%" in evidences
+    assert "$450,000" in evidences
+    assert "$50,000" not in evidences
+
+    # Submission citing STALE node in supported_by must fail; K_partial skips without NameError
+    delta_stale_ref = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        claims=[
+            ClaimNode(
+                id="C_stale_ref",
+                text="Old margin still holds.",
+                epistemic_tier=EpistemicTier.DERIVED,
+                supported_by=["F_stale"],
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    sub_tickets = await gate.audit_submission(
+        snapshot, delta_stale_ref, "Cost is $50,000.", "spec_1"
+    )
+    assert any(
+        t.target_node_id == "C_stale_ref" and t.defect_class == DefectClass.UNSUPPORTED_CLAIM
+        for t in sub_tickets
+    )
+    assert not any(t.defect_class == DefectClass.CONSTRAINT_VIOLATION for t in sub_tickets)

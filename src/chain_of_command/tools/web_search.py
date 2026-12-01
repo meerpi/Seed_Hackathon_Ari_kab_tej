@@ -6,13 +6,16 @@ Disabled by default (`enabled=False`) to preserve offline-first guarantees.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import ipaddress
 import re
+import socket
 import uuid
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 
@@ -24,6 +27,39 @@ from chain_of_command.graph.models import (
 )
 
 _MAX_EXCERPT_CHARS = 8000
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB hard stream cap for web_fetch
+_MAX_REDIRECTS = 5
+_BLOCKED_HOST_SUFFIXES: tuple[str, ...] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".localdomain",
+)
+_BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata.google.internal",
+        "metadata",
+        "ip6-localhost",
+        "ip6-loopback",
+    }
+)
+
+
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if ``ip`` is loopback, private, link-local, multicast, reserved, or unspecified."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        if _is_blocked_ip(ip.ipv4_mapped):
+            return True
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
 
 
 class _HTMLTextExtractor(HTMLParser):
@@ -144,13 +180,69 @@ class WebTools:
                 "Set enable_web_search=True (or COC_ENABLE_WEB_SEARCH=true) to opt in."
             )
 
-    def _make_client(self) -> httpx.AsyncClient:
+    def _make_client(self, *, follow_redirects: bool = True) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             transport=self._transport,
             timeout=self._timeout_sec,
-            follow_redirects=True,
+            follow_redirects=follow_redirects,
             headers={"User-Agent": "chain-of-command/0.1 (+offline-first-opt-in)"},
         )
+
+    async def _validate_public_url(self, url: str) -> None:
+        """Reject non-http(s) URLs and any loopback, private, link-local, or metadata SSRF targets."""
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+            raise ValueError(f"Invalid URL for web_fetch: {url!r}")
+
+        host = parsed.hostname.rstrip(".").lower()
+        if host in _BLOCKED_HOSTNAMES or any(
+            host.endswith(suffix) for suffix in _BLOCKED_HOST_SUFFIXES
+        ):
+            raise PermissionError(f"SSRF blocked: private/local hostname '{host}' is not allowed.")
+
+        # Direct IP literal check (IPv4, IPv6, IPv4-mapped IPv6)
+        try:
+            direct_ip = ipaddress.ip_address(host)
+        except ValueError:
+            direct_ip = None
+        if direct_ip is not None:
+            if _is_blocked_ip(direct_ip):
+                raise PermissionError(
+                    f"SSRF blocked: target IP '{host}' is loopback/private/link-local."
+                )
+            return
+
+        # Shorthand numeric IPv4 encodings (e.g., 127.1, 2130706433, 0x7f000001)
+        try:
+            packed = socket.inet_aton(host)
+            shorthand_ip = ipaddress.IPv4Address(packed)
+            if _is_blocked_ip(shorthand_ip):
+                raise PermissionError(
+                    f"SSRF blocked: shorthand target IP '{host}' resolves to '{shorthand_ip}'."
+                )
+            return
+        except OSError:
+            pass
+
+        # DNS resolution check on real network calls (skipped for injected unit-test MockTransport)
+        if self._transport is None:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            try:
+                infos = await asyncio.to_thread(
+                    socket.getaddrinfo,
+                    host,
+                    port,
+                    type=socket.SOCK_STREAM,
+                )
+            except OSError as exc:
+                raise PermissionError(f"Failed to resolve host '{host}': {exc}") from exc
+            for _family, _type, _proto, _canon, sockaddr in infos:
+                resolved_str = str(sockaddr[0])
+                resolved_ip = ipaddress.ip_address(resolved_str)
+                if _is_blocked_ip(resolved_ip):
+                    raise PermissionError(
+                        f"SSRF blocked: hostname '{host}' resolved to private/loopback IP '{resolved_ip}'."
+                    )
 
     async def _search_duckduckgo(
         self,
@@ -291,17 +383,39 @@ class WebTools:
         url: str,
         scadg: SCADGProtocol,
     ) -> tuple[EvidenceNode, str]:
-        """Fetch a web page, extract clean text, and commit immutable WEB_FETCH EvidenceNode."""
+        """Fetch a public web page safely (SSRF-protected + capped streaming) and commit EvidenceNode."""
         self._require_enabled()
-        parsed = urlparse(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError(f"Invalid URL for web_fetch: {url!r}")
+        current_url = url
+        raw_text = ""
+        content_type = ""
 
-        async with self._make_client() as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            content_type = resp.headers.get("content-type", "").lower()
-            raw_text = resp.text
+        async with self._make_client(follow_redirects=False) as client:
+            for _hop in range(_MAX_REDIRECTS + 1):
+                await self._validate_public_url(current_url)
+                async with client.stream("GET", current_url) as resp:
+                    if resp.status_code in {301, 302, 303, 307, 308}:
+                        location = resp.headers.get("location")
+                        if not location:
+                            raise ValueError(
+                                f"Redirect response ({resp.status_code}) missing Location header."
+                            )
+                        current_url = urljoin(current_url, location)
+                        continue
+                    resp.raise_for_status()
+                    content_type = resp.headers.get("content-type", "").lower()
+                    encoding = resp.encoding or "utf-8"
+                    buf = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        remaining = _MAX_RESPONSE_BYTES - len(buf)
+                        if remaining <= 0:
+                            break
+                        buf.extend(chunk[:remaining])
+                        if len(buf) >= _MAX_RESPONSE_BYTES:
+                            break
+                    raw_text = bytes(buf).decode(encoding, errors="replace")
+                    break
+            else:
+                raise ValueError(f"Too many redirects (> {_MAX_REDIRECTS}) fetching {url!r}")
 
         clean_excerpt = (
             _html_to_clean_text(raw_text)
@@ -314,10 +428,10 @@ class WebTools:
         node = EvidenceNode(
             id=f"E_fetch_{uuid.uuid4().hex[:8]}",
             source_type=EvidenceSourceType.WEB_FETCH,
-            locator=url,
+            locator=current_url,
             quote_or_stdout=clean_excerpt,
             code_hash=digest,
-            url=url,
+            url=current_url,
             retrieved_at=retrieved_at,
             owner_agent=self._agent_id,
             verified=True,

@@ -181,7 +181,12 @@ class BlindAuditors:
                 )
                 stdout_lower = res.stdout.lower()
                 is_unsat = "unsat" in stdout_lower or "contradiction" in stdout_lower
-                if is_unsat or not res.ok:
+                is_explicit_assertion = (
+                    not res.ok
+                    and not res.timed_out
+                    and (res.error or "").startswith("AssertionError:")
+                )
+                if (res.ok and is_unsat) or is_explicit_assertion:
                     target_id = (
                         str(payload.get("target_node_id") or "cross_step").strip() or "cross_step"
                     )
@@ -295,7 +300,13 @@ class BlindAuditors:
             for c in snapshot.claims
             if c.id in node_id_set
             and c.epistemic_tier == EpistemicTier.PARAMETRIC_PROPOSED
-            and c.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}
+            and c.status
+            not in {
+                NodeStatus.REJECTED,
+                NodeStatus.SUPERSEDED,
+                NodeStatus.STALE,
+                NodeStatus.DISPUTED,
+            }
         ]
         parametric_claims.sort(key=lambda c: c.centrality, reverse=True)
 
@@ -303,8 +314,8 @@ class BlindAuditors:
         for claim in parametric_claims:
             if not self._budget.allow_evse():
                 break
-            passed_evse = await self.run_evse_probe(claim)
-            calls_used += 3
+            passed_evse, probe_calls = await self._run_evse_probe_with_count(claim)
+            calls_used += probe_calls
             if passed_evse:
                 promoted_ids.append(claim.id)
             else:
@@ -336,21 +347,22 @@ class BlindAuditors:
 
     async def audit_cross_step(self, snapshot: GraphSnapshot) -> list[RejectionTicket]:
         """Per-wave & pre-synthesis cross-specialist Contradiction Auditor backed by Python/Z3."""
+        excluded_statuses = {NodeStatus.REJECTED, NodeStatus.SUPERSEDED, NodeStatus.STALE}
         lines: list[str] = ["CROSS-SPECIALIST ANONYMIZED SCADG SLICE"]
         for fig in snapshot.figures:
-            if fig.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}:
+            if fig.status not in excluded_statuses:
                 lines.append(
                     f"FIGURE {fig.id}: ({fig.entity}, {fig.metric}, {fig.time_scope}) = "
                     f"{fig.raw_text} [{fig.value} {fig.unit} / {fig.denominator}] origin={fig.origin.value}"
                 )
         for claim in snapshot.claims:
-            if claim.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}:
+            if claim.status not in excluded_statuses:
                 lines.append(f"CLAIM {claim.id} [{claim.epistemic_tier.value}]: {claim.text}")
         for dec in snapshot.decisions:
-            if dec.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}:
+            if dec.status not in excluded_statuses:
                 lines.append(f"DECISION {dec.id}: {dec.action} (depends_on={dec.depends_on})")
         for con in snapshot.constraints:
-            if con.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}:
+            if con.status not in excluded_statuses:
                 lines.append(f"CONSTRAINT {con.id}: {con.description} | expr={con.expression_py}")
 
         blind_slice = _scrub_identities("\n".join(lines))
@@ -386,17 +398,14 @@ class BlindAuditors:
         has_neg = bool(_NEGATIVE_RE.search(stripped))
         return has_aff and not has_neg
 
-    async def run_evse_probe(self, claim: ClaimNode) -> bool:
-        """Strictly prompt-free 3-sample closed-book EVSE probe (`thinking_mode='off'`, `max_tokens=128`).
-
-        Never inherits `[STATIC PREFIX B]` or user prompt context so prompt phrasing cannot bias
-        consistency evaluation. Requires unanimous 3/3 affirmative agreement to return True.
-        """
+    async def _run_evse_probe_with_count(self, claim: ClaimNode) -> tuple[bool, int]:
         if hasattr(self._budget, "record_evse_probe"):
             self._budget.record_evse_probe()  # type: ignore[attr-defined] # reason: optional helper on BudgetGovernor beyond frozen Protocol
 
-        affirmative_count = 0
+        calls_made = 0
         for template in _EVSE_TEMPLATES:
+            if self._budget.exhausted():
+                return False, calls_made
             messages = [
                 {
                     "role": "user",
@@ -409,11 +418,21 @@ class BlindAuditors:
                 max_tokens=128,
                 thinking_mode="off",
             )
+            calls_made += 1
             self._budget.record_call(resp.input_tokens, resp.output_tokens)
-            if self._is_affirmative_sample(resp.text):
-                affirmative_count += 1
+            if not self._is_affirmative_sample(resp.text):
+                return False, calls_made
 
-        return affirmative_count == 3
+        return True, calls_made
+
+    async def run_evse_probe(self, claim: ClaimNode) -> bool:
+        """Strictly prompt-free 3-sample closed-book EVSE probe (`thinking_mode='off'`, `max_tokens=128`).
+
+        Never inherits `[STATIC PREFIX B]` or user prompt context so prompt phrasing cannot bias
+        consistency evaluation. Short-circuits on the first non-affirmative sample (requires 3/3).
+        """
+        passed, _calls_made = await self._run_evse_probe_with_count(claim)
+        return passed
 
 
 __all__ = ["BlindAuditors"]

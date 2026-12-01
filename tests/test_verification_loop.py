@@ -235,9 +235,11 @@ async def test_evse_probe_prompt_free_promotion_and_rejection() -> None:
     assert evse_tickets[0].target_node_id == "C_p2"
     assert evse_tickets[0].defect_class == DefectClass.UNSUPPORTED_CLAIM
 
-    # Verify EVSE purity: thinking_mode="off", max_tokens=128, ZERO user prompt context!
+    # Verify EVSE purity & short-circuiting:
+    # C_p1 took 3 calls (TRUE, TRUE, TRUE); C_p2 short-circuited on call #2 (TRUE, FALSE) -> 5 calls!
     evse_calls = llm.calls[1:]
-    assert len(evse_calls) == 6
+    assert len(evse_calls) == 5
+    assert verdict.auditor_calls_used == 6
     for call in evse_calls:
         assert call["thinking_mode"] == "off"
         assert call["max_tokens"] == 128
@@ -539,3 +541,101 @@ async def test_direct_evse_probe_branch_conditional_and_assumption_backoff() -> 
         a.id == "A_backoff_C_est" and "800 req/s" in a.sensitivity_threshold
         for a in scadg.get_snapshot().assumptions
     )
+
+
+@pytest.mark.asyncio
+async def test_broken_auditor_z3_script_does_not_emit_false_contradiction_and_stale_excluded() -> (
+    None
+):
+    """PR #6 Must-Fix #3, #4 & Should-Fix #1: broken Z3 script ignored, STALE omitted, EVSE budget check."""
+    snapshot = GraphSnapshot(
+        run_id="run_broken_z3",
+        figures=[
+            FigureNode(
+                id="F_stale_x",
+                entity="plan",
+                metric="stale_days",
+                value=99.0,
+                raw_text="99 days",
+                unit="days",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+                status=NodeStatus.STALE,
+            ),
+            FigureNode(
+                id="F_live_x",
+                entity="plan",
+                metric="live_days",
+                value=10.0,
+                raw_text="10 days",
+                unit="days",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+                status=NodeStatus.VERIFIED,
+            ),
+        ],
+    )
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+
+    # 1. SyntaxError / NameError in auditor script must NOT emit a false CONTRADICTION ticket
+    llm_syntax = FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "tickets": [],
+                    "target_node_id": "F_live_x",
+                    "z3_script": "def broken(:\n    pass",
+                }
+            ),
+            json.dumps(
+                {
+                    "tickets": [],
+                    "target_node_id": "F_live_x",
+                    "z3_script": "print(undefined_variable_xyz)",
+                }
+            ),
+            json.dumps(
+                {
+                    "tickets": [],
+                    "target_node_id": "F_live_x",
+                    "z3_script": "assert 10 + 20 <= 25, 'schedule overflow'",
+                }
+            ),
+        ]
+    )
+    budget = BudgetGovernor(get_profile_settings("slm"))
+    auditors = BlindAuditors(llm_syntax, _StubProjector(), sbx, budget)
+
+    assert await auditors.audit_cross_step(snapshot) == []
+    # Verify STALE figure was omitted from cross-step audit slice while VERIFIED figure stayed
+    slice_sent = llm_syntax.calls[0]["messages"][1]["content"]
+    assert "F_stale_x" not in slice_sent
+    assert "F_live_x" in slice_sent
+
+    assert await auditors.audit_cross_step(snapshot) == []
+
+    # Explicit AssertionError IS a genuine formal check failure -> emits CONTRADICTION
+    assertion_tickets = await auditors.audit_cross_step(snapshot)
+    assert len(assertion_tickets) == 1
+    assert assertion_tickets[0].defect_class == DefectClass.CONTRADICTION
+    assert "schedule overflow" in assertion_tickets[0].concrete_evidence
+
+    # 2. EVSE short-circuits on sample #1 FALSE (1 call) and respects exhausted budget (0 calls)
+    claim = ClaimNode(
+        id="C_sc",
+        text="Unverified claim.",
+        epistemic_tier=EpistemicTier.PARAMETRIC_PROPOSED,
+        owner_agent="spec_1",
+    )
+    llm_sc = FakeLLMClient(["FALSE. Not established.", "TRUE.", "TRUE."])
+    budget_sc = BudgetGovernor(get_profile_settings("low_mem"))
+    aud_sc = BlindAuditors(llm_sc, _StubProjector(), FakeSandbox(), budget_sc)
+    assert await aud_sc.run_evse_probe(claim) is False
+    assert len(llm_sc.calls) == 1
+
+    # Exhausted budget prevents any EVSE LLM calls
+    while not budget_sc.exhausted():
+        budget_sc.record_call(10, 10)
+    calls_before = len(llm_sc.calls)
+    assert await aud_sc.run_evse_probe(claim) is False
+    assert len(llm_sc.calls) == calls_before

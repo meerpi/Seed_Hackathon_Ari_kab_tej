@@ -40,26 +40,68 @@ def _get_canonical_lock(resolved_root: Path) -> asyncio.Lock:
     return lock
 
 
+async def _await_yielded(value: Any) -> Any:
+    """Safely await a coroutine yield value, including bare None from asyncio.sleep(0)."""
+    if value is None:
+        await asyncio.sleep(0)
+        return None
+    return await value
+
+
 async def _resume_started_coro(first_yield: Any, coro: Coroutine[Any, Any, Any]) -> Any:
     """Finish driving a coroutine that already yielded once."""
     try:
-        sent = await first_yield
+        sent = await _await_yielded(first_yield)
         while True:
             try:
                 nxt = coro.send(sent)
             except StopIteration as stop:
                 return stop.value
             try:
-                sent = await nxt
+                sent = await _await_yielded(nxt)
             except BaseException as exc:
                 try:
                     nxt = coro.throw(exc)
                 except StopIteration as stop:
                     return stop.value
-                sent = await nxt
+                sent = await _await_yielded(nxt)
     except BaseException:
         coro.close()
         raise
+
+
+def _glob_match_posix(rel_posix: str, pattern: str) -> bool:
+    """Segment-aware POSIX glob matcher where `*` never crosses `/` and `**` matches 0+ segments."""
+    norm_path = rel_posix.strip("/")
+    norm_pat = pattern.replace("\\", "/").strip("/")
+    while norm_pat.startswith("./"):
+        norm_pat = norm_pat[2:]
+    while norm_path.startswith("./"):
+        norm_path = norm_path[2:]
+
+    path_parts = [p for p in norm_path.split("/") if p]
+    pat_parts = [p for p in norm_pat.split("/") if p]
+
+    memo: dict[tuple[int, int], bool] = {}
+
+    def _match(pi: int, qi: int) -> bool:
+        key = (pi, qi)
+        if key in memo:
+            return memo[key]
+        if pi == len(pat_parts) and qi == len(path_parts):
+            res = True
+        elif pi == len(pat_parts):
+            res = False
+        elif pat_parts[pi] == "**":
+            res = _match(pi + 1, qi) or (qi < len(path_parts) and _match(pi, qi + 1))
+        elif qi == len(path_parts):
+            res = False
+        else:
+            res = fnmatch.fnmatchcase(path_parts[qi], pat_parts[pi]) and _match(pi + 1, qi + 1)
+        memo[key] = res
+        return res
+
+    return _match(0, 0)
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
@@ -281,11 +323,7 @@ class WorkspaceTools:
         if self._owner_globs is None:
             return
         allowed_globs = self._owner_globs.get(agent_id, [])
-        matched = any(
-            fnmatch.fnmatch(rel_posix, pat)
-            or ("**/" in pat and fnmatch.fnmatch(rel_posix, pat.replace("**/", "")))
-            for pat in allowed_globs
-        )
+        matched = any(_glob_match_posix(rel_posix, pat) for pat in allowed_globs)
         if not matched:
             raise PermissionError(
                 f"Agent '{agent_id}' is not authorized to edit '{rel_posix}'. "

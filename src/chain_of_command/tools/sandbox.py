@@ -32,6 +32,16 @@ from chain_of_command.graph.models import (
 )
 
 _USES_Z3_RE = re.compile(r"\bz3\b")
+_MAX_EVIDENCE_STDOUT_CHARS = 32_000
+
+
+def _truncate_evidence_output(text: str) -> str:
+    """Cap EvidenceNode.quote_or_stdout size so large prints never bloat SQLite snapshots."""
+    if len(text) <= _MAX_EVIDENCE_STDOUT_CHARS:
+        return text
+    suffix = "\n... [truncated]"
+    return text[: _MAX_EVIDENCE_STDOUT_CHARS - len(suffix)] + suffix
+
 
 # Child script executed inside `sys.executable -I` with stripped `env={}`.
 # Uses dynamic `importlib.import_module` for lazy sympy/z3 loading before activating
@@ -502,7 +512,7 @@ class PythonSandbox:
             if _USES_Z3_RE.search(code)
             else EvidenceSourceType.PYTHON_SANDBOX
         )
-        output_text = (
+        output_text = _truncate_evidence_output(
             result.stdout if result.ok else (result.error or result.stderr or result.stdout)
         )
         node = EvidenceNode(
@@ -544,7 +554,7 @@ class PythonSandbox:
             id=f"E_batch_{uuid.uuid4().hex[:8]}",
             source_type=source_type,
             locator=f"sandbox://batch/{code_hash[:12]}",
-            quote_or_stdout="\n".join(summary_lines),
+            quote_or_stdout=_truncate_evidence_output("\n".join(summary_lines)),
             code=combined_code,
             code_hash=code_hash,
             owner_agent=agent_id,

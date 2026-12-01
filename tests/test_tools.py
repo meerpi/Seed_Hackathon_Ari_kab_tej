@@ -17,9 +17,9 @@ from chain_of_command.contracts import (
     WebToolsProtocol,
     WorkspaceToolsProtocol,
 )
-from chain_of_command.graph.models import EvidenceSourceType
-from chain_of_command.tools.sandbox import PythonSandbox
-from chain_of_command.tools.web_search import WebTools
+from chain_of_command.graph.models import CommitResult, EvidenceSourceType, GraphDelta
+from chain_of_command.tools.sandbox import _MAX_EVIDENCE_STDOUT_CHARS, PythonSandbox
+from chain_of_command.tools.web_search import _MAX_RESPONSE_BYTES, WebTools
 from chain_of_command.tools.workspace import WorkspaceTools
 from tests.fakes import FakeRunStore, FakeSCADG
 
@@ -359,3 +359,112 @@ async def test_concurrent_same_file_patch_race_and_cross_restart_rollback(tmp_pa
     WorkspaceTools.rollback_run_patches(second_run, store)
     WorkspaceTools.rollback_run_patches(first_run, store)
     assert shared.read_text(encoding="utf-8") == "VALUE = 0\n"
+
+
+class _AsyncYieldNoneSCADG(FakeSCADG):
+    """SCADG whose commit_delta yields None via asyncio.sleep(0) before committing."""
+
+    async def commit_delta(
+        self,
+        delta: GraphDelta,
+        expected_version: int | None = None,
+    ) -> CommitResult:
+        await asyncio.sleep(0)
+        return await super().commit_delta(delta, expected_version=expected_version)
+
+
+@pytest.mark.asyncio
+async def test_workspace_async_sleep0_commit_and_segment_glob_boundaries(tmp_path: Path) -> None:
+    """PR #6 Must-Fix #5: asyncio.sleep(0) commit_delta succeeds & `*` does not cross `/`."""
+    src_dir = tmp_path / "src"
+    sub_dir = src_dir / "sub"
+    sub_dir.mkdir(parents=True)
+    (src_dir / "a.py").write_text("A = 1\n", encoding="utf-8")
+    (sub_dir / "b.py").write_text("B = 2\n", encoding="utf-8")
+
+    scadg = _AsyncYieldNoneSCADG("run_async_commit")
+    ws = WorkspaceTools(
+        tmp_path,
+        scadg,
+        owner_globs={
+            "spec_flat": ["src/*.py"],
+            "spec_deep": ["src/**/*.py"],
+        },
+        run_id="run_async_commit",
+    )
+
+    # read_file against async commit_delta yielding None must not crash and must commit EvidenceNode
+    ev, excerpt = ws.read_file("src/a.py")
+    await ws.flush_pending_commits()
+    assert excerpt == "A = 1"
+    assert any(node.id == ev.id for node in scadg.get_snapshot().evidence)
+
+    # Segment-aware glob: `src/*.py` allows `src/a.py` but MUST reject `src/sub/b.py`!
+    ws.stage_file_edit("spec_flat", "src/a.py", "A = 2\n")
+    with pytest.raises(PermissionError, match="not authorized"):
+        ws.stage_file_edit("spec_flat", "src/sub/b.py", "B = 99\n")
+
+    # Recursive `src/**/*.py` allows both shallow and nested files
+    ws.stage_file_edit("spec_deep", "src/a.py", "A = 3\n")
+    ws.stage_file_edit("spec_deep", "src/sub/b.py", "B = 3\n")
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_blocks_ssrf_redirects_and_caps_streamed_bytes() -> None:
+    """PR #6 Must-Fix #6: SSRF private/loopback/redirect blocking and 2 MiB stream cap."""
+    scadg = FakeSCADG("run_ssrf")
+    oversized_body = (
+        b"<html><body><p>" + (b"A" * (_MAX_RESPONSE_BYTES + 100_000)) + b"</p></body></html>"
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if url_str == "https://public.example.org/redirect-metadata":
+            return httpx.Response(
+                302,
+                headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+            )
+        if url_str == "https://public.example.org/redirect-loopback":
+            return httpx.Response(
+                301,
+                headers={"Location": "http://127.0.0.1:8080/admin"},
+            )
+        if url_str == "https://public.example.org/huge":
+            return httpx.Response(
+                200,
+                content=oversized_body,
+                headers={"content-type": "text/html"},
+            )
+        return httpx.Response(200, text="should never reach internal host")
+
+    web = WebTools(enabled=True, transport=httpx.MockTransport(_handler))
+
+    for blocked_url in (
+        "http://127.0.0.1/secret",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5/internal",
+        "http://192.168.1.1/router",
+        "http://[::1]/local",
+        "http://localhost:8765/api/runs",
+        "https://public.example.org/redirect-metadata",
+        "https://public.example.org/redirect-loopback",
+    ):
+        with pytest.raises(PermissionError, match="SSRF"):
+            await web.web_fetch(blocked_url, scadg)
+
+    # Oversized response is cleanly capped during streaming without error or unbounded buffering
+    ev_huge, text_huge = await web.web_fetch("https://public.example.org/huge", scadg)
+    assert ev_huge.source_type == EvidenceSourceType.WEB_FETCH
+    assert len(text_huge) <= 8000
+    assert text_huge.startswith("AAAA")
+
+
+@pytest.mark.asyncio
+async def test_sandbox_truncates_huge_stdout_in_evidence_node() -> None:
+    """PR #6 Should-Fix #3: truncate EvidenceNode.quote_or_stdout to protect SQLite snapshot size."""
+    scadg = FakeSCADG("run_trunc")
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    ev, res = await sbx.execute("print('X' * 50000)", scadg, "spec_1")
+    assert res.ok is True
+    assert len(ev.quote_or_stdout) <= _MAX_EVIDENCE_STDOUT_CHARS
+    assert ev.quote_or_stdout.endswith("... [truncated]")

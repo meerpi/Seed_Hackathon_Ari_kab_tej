@@ -33,6 +33,15 @@ from chain_of_command.graph.models import (
     StrictModel,
 )
 
+_INACTIVE_STATUSES: frozenset[NodeStatus] = frozenset(
+    {
+        NodeStatus.REJECTED,
+        NodeStatus.SUPERSEDED,
+        NodeStatus.STALE,
+        NodeStatus.DISPUTED,
+    }
+)
+
 _URL_RE = re.compile(r"https?://[^\s<>\"'\)\]\},;]+", re.IGNORECASE)
 _NODE_REF_RE = re.compile(r"\[?@[PEFACDK][A-Za-z0-9_\-]*\]?")
 
@@ -598,9 +607,20 @@ class NumericMatcher:
         if ext_unit and norm_target_unit and not _units_compatible(ext_unit, norm_target_unit):
             return False
 
-        # Compute half-ULP rounding tolerance in normalized scale
-        step = (10.0 ** (-extracted.precision_decimals)) * extracted.scale_factor
-        half_ulp = 0.5 * step + 1e-6 * max(1.0, abs(norm_target_val))
+        # Compute tight half-ULP display-rounding tolerance.
+        # Only apply half-ULP when precision_decimals >= 1, and cap scaled units (K/M/B/T)
+        # at <= 0.5% relative so coarse numbers like "$1B" never match "$600M".
+        base_eps = 1e-6 * max(1.0, abs(norm_target_val))
+        if extracted.precision_decimals >= 1:
+            raw_half_ulp = 0.5 * (10.0 ** (-extracted.precision_decimals)) * extracted.scale_factor
+            if extracted.scale_factor > 1.0:
+                rel_cap = 0.005 * abs(norm_target_val)
+                half_ulp = min(raw_half_ulp, rel_cap) + base_eps
+            else:
+                half_ulp = raw_half_ulp + base_eps
+        else:
+            half_ulp = base_eps
+
         tol = max(half_ulp, 0.015 * abs(norm_target_val)) if extracted.is_approximate else half_ulp
 
         if abs(ext_val - norm_target_val) <= tol:
@@ -611,8 +631,16 @@ class NumericMatcher:
             if abs(ext_val - (norm_target_val * 100.0)) <= tol:
                 return True
         if norm_target_unit == "%" and ext_unit in {"", "ratio", "fraction"}:
-            ratio_tol = 0.5 * (10.0 ** (-extracted.precision_decimals)) + 1e-6
-            if abs((ext_val * 100.0) - norm_target_val) <= max(ratio_tol * 100.0, 0.05):
+            ratio_half_ulp = (
+                0.5 * (10.0 ** (-extracted.precision_decimals)) * 100.0
+                if extracted.precision_decimals >= 1
+                else 0.0
+            )
+            ratio_tol = max(
+                ratio_half_ulp + 1e-4,
+                0.015 * abs(norm_target_val) if extracted.is_approximate else 0.0,
+            )
+            if abs((ext_val * 100.0) - norm_target_val) <= ratio_tol:
                 return True
 
         return False
@@ -825,7 +853,7 @@ class DeterministicGate:
         figure_by_id: dict[str, FigureNode] = {
             f.id: f
             for f in list(snapshot.figures) + list(delta.figures)
-            if f.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}
+            if f.status not in _INACTIVE_STATUSES
         }
         prompt_by_id = {p.id: p for p in list(snapshot.prompt_facts) + list(delta.prompt_facts)}
         ev_by_id = {e.id: e for e in list(snapshot.evidence) + list(delta.evidence)}
@@ -833,7 +861,7 @@ class DeterministicGate:
         # Index existing active snapshot figures by (entity, metric, time_scope)
         existing_index: dict[tuple[str, str, str], list[FigureNode]] = {}
         for f in snapshot.figures:
-            if f.status in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}:
+            if f.status in _INACTIVE_STATUSES:
                 continue
             key = (f.entity.strip().lower(), f.metric.strip().lower(), f.time_scope.strip().lower())
             existing_index.setdefault(key, []).append(f)
@@ -1042,9 +1070,9 @@ class DeterministicGate:
                             f"Replay of COMPUTED figure '{fig.id}' via {sid}",
                             DefectClass.UNSOURCED_FIGURE,
                         )
-                    elif ev.quote_or_stdout:
-                        out_qtys = self._matcher.extract_quantities(ev.quote_or_stdout)
-                        if out_qtys and not any(
+                    else:
+                        out_qtys = self._matcher.extract_quantities(ev.quote_or_stdout or "")
+                        if not out_qtys or not any(
                             self._matcher.values_match(oq, fig.value, fig.unit, fig.raw_text)
                             for oq in out_qtys
                         ):
@@ -1054,9 +1082,9 @@ class DeterministicGate:
                                     defect_class=DefectClass.UNSOURCED_FIGURE,
                                     concrete_evidence=(
                                         f"COMPUTED figure '{fig.id}' ({fig.raw_text}) does not match "
-                                        f"logged sandbox stdout in '{sid}': {ev.quote_or_stdout[:200]}"
+                                        f"logged sandbox stdout in '{sid}': {(ev.quote_or_stdout or '<empty>')[:200]}"
                                     ),
-                                    required_fix="Match the FIGURE value to the verified sandbox stdout.",
+                                    required_fix="Print the computed numeric value in sandbox stdout and match the FIGURE value to it.",
                                 )
                             )
                     break
@@ -1073,7 +1101,7 @@ class DeterministicGate:
         constraints = [
             c
             for c in list(snapshot.constraints) + list(delta.constraints)
-            if c.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}
+            if c.status not in _INACTIVE_STATUSES
         ]
         seen_constraints: set[str] = set()
         for con in constraints:
@@ -1109,7 +1137,7 @@ class DeterministicGate:
                 for node in ast.walk(expr_ast)
                 if isinstance(node, ast.Name) and node.id not in ignored_names
             }
-            required_keys = set(con.bound_keys) if con.bound_keys else referenced_names
+            required_keys = set(con.bound_keys) | referenced_names
             if not required_keys or not required_keys.issubset(bindings.keys()):
                 continue
 
@@ -1155,7 +1183,7 @@ class DeterministicGate:
                     )
                 else:
                     replayed_qtys = self._matcher.extract_quantities(res.stdout)
-                    if replayed_qtys and not any(
+                    if not replayed_qtys or not any(
                         self._matcher.values_match(rq, fig.value, fig.unit, fig.raw_text)
                         for rq in replayed_qtys
                     ):
@@ -1165,9 +1193,9 @@ class DeterministicGate:
                                 defect_class=DefectClass.UNSOURCED_FIGURE,
                                 concrete_evidence=(
                                     f"COMPUTED figure '{fig.id}' ({fig.raw_text}) does not match "
-                                    f"replayed sandbox stdout: {res.stdout.strip()[:200]}"
+                                    f"replayed sandbox stdout: {(res.stdout.strip() or '<empty>')[:200]}"
                                 ),
-                                required_fix="Update the FIGURE value to match the deterministic sandbox output.",
+                                required_fix="Print the computed numeric value in sandbox stdout and update the FIGURE to match.",
                             )
                         )
             elif not res.ok:
@@ -1208,12 +1236,12 @@ class DeterministicGate:
         active_figures = [
             f
             for f in list(snapshot.figures) + list(delta.figures)
-            if f.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}
+            if f.status not in _INACTIVE_STATUSES
         ]
         assumption_texts = [
             a.assumed_value_or_range
             for a in list(snapshot.assumptions) + list(delta.assumptions)
-            if a.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}
+            if a.status not in _INACTIVE_STATUSES
         ]
 
         # 1. Forged URL check across draft prose and delta claims/decisions
@@ -1267,7 +1295,7 @@ class DeterministicGate:
                 snapshot.decisions,
             )
             for n in coll
-            if n.status in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}
+            if n.status in _INACTIVE_STATUSES
         }
         for claim in delta.claims:
             if claim.epistemic_tier == EpistemicTier.PARAMETRIC_PROPOSED:
@@ -1343,15 +1371,11 @@ class DeterministicGate:
         """Post-Synthesis Deterministic Delta Gate checking final prose against Approved SCADG."""
         tickets: list[RejectionTicket] = []
         allowed_urls = self._collect_allowed_urls(snapshot)
-        active_figures = [
-            f
-            for f in snapshot.figures
-            if f.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}
-        ]
+        active_figures = [f for f in snapshot.figures if f.status not in _INACTIVE_STATUSES]
         assumption_texts = [
             a.assumed_value_or_range
             for a in snapshot.assumptions
-            if a.status not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED}
+            if a.status not in _INACTIVE_STATUSES
         ]
 
         for url in self._matcher.extract_urls(final_text):
