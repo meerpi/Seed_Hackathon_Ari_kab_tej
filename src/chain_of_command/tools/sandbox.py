@@ -1,0 +1,559 @@
+"""Hardened subprocess Python/SymPy/Z3 sandbox runner.
+
+Owned by Lane 2 (Kabir). Implements `SandboxProtocol` from `contracts.py`.
+
+NON-NEGOTIABLE INVARIANT:
+This module NEVER imports `sympy`, `z3`, `torch`, or `transformers` in the host process.
+Those libraries are lazy-imported strictly inside the isolated `python -I` child script
+ONLY when the user snippet references them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from chain_of_command.contracts import SCADGProtocol
+from chain_of_command.graph.models import (
+    EvidenceNode,
+    EvidenceSourceType,
+    GraphDelta,
+    SandboxResult,
+)
+
+_USES_Z3_RE = re.compile(r"\bz3\b")
+
+# Child script executed inside `sys.executable -I` with stripped `env={}`.
+# Uses dynamic `importlib.import_module` for lazy sympy/z3 loading before activating
+# the import blocker so `z3` can load `libz3` while user code cannot import `ctypes`.
+_CHILD_RUNNER_SCRIPT = r"""
+import contextlib
+import importlib
+import io
+import json
+import os
+import re
+import sys
+import time
+import traceback
+
+try:
+    import resource
+except ImportError:
+    resource = None
+
+BLOCKED_ROOTS = frozenset({
+    "socket",
+    "_socket",
+    "urllib",
+    "urllib3",
+    "http",
+    "httpx",
+    "requests",
+    "subprocess",
+    "_posixsubprocess",
+    "ctypes",
+    "_ctypes",
+    "pty",
+    "multiprocessing",
+    "webbrowser",
+    "ftplib",
+    "smtplib",
+    "telnetlib",
+    "xmlrpc",
+    "ssl",
+    "_ssl",
+})
+
+BLOCKED_FULLNAMES = frozenset({
+    "http.client",
+    "asyncio.subprocess",
+})
+
+
+class _SandboxImportBlocker:
+    def find_spec(self, fullname, path=None, target=None):
+        root = fullname.split(".", 1)[0]
+        if root in BLOCKED_ROOTS or fullname in BLOCKED_FULLNAMES:
+            raise PermissionError(f"Sandbox blocked import of '{fullname}'")
+        return None
+
+
+def _apply_rlimits(timeout_sec: int, vmem_limit_mb: int) -> None:
+    if resource is None:
+        return
+    if hasattr(resource, "RLIMIT_CPU"):
+        try:
+            soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+            target_cpu = max(1, int(timeout_sec) + 2)
+            if hard != resource.RLIM_INFINITY:
+                target_cpu = min(target_cpu, hard)
+            resource.setrlimit(resource.RLIMIT_CPU, (target_cpu, hard))
+        except (OSError, ValueError):
+            pass
+    if hasattr(resource, "RLIMIT_AS"):
+        try:
+            soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+            target_vmem = max(512, int(vmem_limit_mb)) * 1024 * 1024
+            if hard != resource.RLIM_INFINITY:
+                target_vmem = min(target_vmem, hard)
+            resource.setrlimit(resource.RLIMIT_AS, (target_vmem, hard))
+        except (OSError, ValueError):
+            pass
+
+
+def _install_security_barrier() -> None:
+    os.environ.clear()
+
+    def _blocked_os_call(*_args, **_kwargs):
+        raise PermissionError("Sandbox blocked OS process execution call")
+
+    for name in (
+        "system",
+        "popen",
+        "fork",
+        "forkpty",
+        "kill",
+        "killpg",
+        "startfile",
+    ):
+        if hasattr(os, name):
+            setattr(os, name, _blocked_os_call)
+
+    for attr in list(dir(os)):
+        if attr.startswith(("spawn", "exec", "posix_spawn")):
+            setattr(os, attr, _blocked_os_call)
+
+    for mod_name in list(sys.modules.keys()):
+        root = mod_name.split(".", 1)[0]
+        if root in BLOCKED_ROOTS or mod_name in BLOCKED_FULLNAMES:
+            sys.modules.pop(mod_name, None)
+
+    sys.meta_path.insert(0, _SandboxImportBlocker())
+
+
+def main() -> int:
+    payload_path = sys.argv[1]
+    result_path = sys.argv[2]
+
+    with open(payload_path, "r", encoding="utf-8") as fh:
+        payload = json.load(fh)
+
+    timeout_sec = int(payload["timeout_sec"])
+    vmem_limit_mb = int(payload["vmem_limit_mb"])
+    checks = payload["checks"]
+    workspace_dir = payload.get("workspace_dir")
+
+    _apply_rlimits(timeout_sec, vmem_limit_mb)
+
+    combined_source = "\n".join(checks.values())
+    preloaded = {}
+    if re.search(r"\bsympy\b", combined_source):
+        preloaded["sympy"] = importlib.import_module("sympy")
+    if re.search(r"\bz3\b", combined_source):
+        preloaded["z3"] = importlib.import_module("z3")
+
+    _install_security_barrier()
+
+    results = {}
+    for check_id, code in checks.items():
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        start = time.perf_counter()
+        ok = True
+        error = None
+        exec_globals = {"__name__": "__main__", **preloaded}
+        if workspace_dir:
+            exec_globals["WORKSPACE_DIR"] = workspace_dir
+        try:
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                compiled = compile(code, f"<sandbox:{check_id}>", "exec")
+                exec(compiled, exec_globals, exec_globals)
+        except BaseException as exc:
+            ok = False
+            error = f"{type(exc).__name__}: {exc}"
+            stderr_buf.write(traceback.format_exc())
+        duration_ms = (time.perf_counter() - start) * 1000.0
+        results[check_id] = {
+            "ok": ok,
+            "stdout": stdout_buf.getvalue(),
+            "stderr": stderr_buf.getvalue(),
+            "exit_code": 0 if ok else 1,
+            "duration_ms": round(duration_ms, 2),
+            "error": error,
+        }
+
+    with open(result_path, "w", encoding="utf-8") as fh:
+        json.dump(results, fh)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+
+def _read_process_rss_mb(pid: int) -> float:
+    """Read current resident set size (MB) of child process (Linux /proc, Windows API fallback)."""
+    proc_status = Path(f"/proc/{pid}/status")
+    if proc_status.exists():
+        try:
+            for line in proc_status.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return float(parts[1]) / 1024.0
+        except OSError:
+            return 0.0
+        return 0.0
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            process_query_limited = 0x1000
+            process_vm_read = 0x0010
+            handle = ctypes.windll.kernel32.OpenProcess(
+                process_query_limited | process_vm_read, False, pid
+            )
+            if not handle:
+                return 0.0
+            try:
+                counters = _PROCESS_MEMORY_COUNTERS()
+                counters.cb = ctypes.sizeof(counters)
+                if ctypes.windll.psapi.GetProcessMemoryInfo(
+                    handle, ctypes.byref(counters), counters.cb
+                ):
+                    return float(counters.WorkingSetSize) / (1024.0 * 1024.0)
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return 0.0
+    return 0.0
+
+
+def _copy_workspace_readonly(src: Path, dst: Path) -> None:
+    """Copy a workspace snapshot into scratch dir as read-only inputs."""
+    skip = {".git", ".venv", "__pycache__", ".pytest_cache"}
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in skip]
+        rel_dir = Path(dirpath).relative_to(src)
+        target_dir = dst / rel_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for fname in filenames:
+            src_file = Path(dirpath) / fname
+            dst_file = target_dir / fname
+            if src_file.is_file() and not src_file.is_symlink():
+                shutil.copy2(src_file, dst_file)
+                try:
+                    os.chmod(dst_file, 0o444)
+                except OSError:
+                    pass
+
+
+def _force_cleanup_dir(path: Path) -> None:
+    """Delete temp directory even when read-only workspace files were copied inside."""
+    if not path.exists():
+        return
+    for root, _dirs, files in os.walk(path):
+        for fname in files:
+            fpath = Path(root) / fname
+            try:
+                os.chmod(fpath, 0o666)
+            except OSError:
+                pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
+class PythonSandbox:
+    """Isolated `python -I` subprocess executor for Python, SymPy, and Z3 checks."""
+
+    def __init__(
+        self,
+        timeout_sec: int = 15,
+        rss_limit_mb: int = 256,
+        vmem_limit_mb: int = 1536,
+    ) -> None:
+        self.timeout_sec = timeout_sec
+        self.rss_limit_mb = rss_limit_mb
+        self.vmem_limit_mb = vmem_limit_mb
+        self._active_temp_dirs: set[Path] = set()
+
+    def cleanup_all(self) -> None:
+        """Best-effort cleanup of any active sandbox temp dirs (e.g., on cancellation)."""
+        for tmp in list(self._active_temp_dirs):
+            _force_cleanup_dir(tmp)
+            self._active_temp_dirs.discard(tmp)
+
+    async def _run_subprocess_checks(
+        self,
+        checks: dict[str, str],
+        *,
+        ro_workspace: Path | None = None,
+    ) -> dict[str, SandboxResult]:
+        if not checks:
+            return {}
+
+        scratch_dir = Path(tempfile.mkdtemp(prefix="coc_sbx_"))
+        self._active_temp_dirs.add(scratch_dir)
+        started = time.perf_counter()
+        proc: asyncio.subprocess.Process | None = None
+
+        try:
+            runner_path = scratch_dir / "_coc_runner.py"
+            payload_path = scratch_dir / "_coc_payload.json"
+            result_path = scratch_dir / "_coc_result.json"
+            runner_path.write_text(_CHILD_RUNNER_SCRIPT, encoding="utf-8")
+
+            ro_copy_dir: Path | None = None
+            if ro_workspace is not None and ro_workspace.exists():
+                ro_copy_dir = scratch_dir / "workspace"
+                _copy_workspace_readonly(ro_workspace.resolve(), ro_copy_dir)
+
+            payload_data: dict[str, Any] = {
+                "timeout_sec": self.timeout_sec,
+                "vmem_limit_mb": self.vmem_limit_mb,
+                "checks": checks,
+                "workspace_dir": str(ro_copy_dir) if ro_copy_dir is not None else None,
+            }
+            payload_path.write_text(json.dumps(payload_data), encoding="utf-8")
+
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-I",
+                str(runner_path),
+                str(payload_path),
+                str(result_path),
+                cwd=str(scratch_dir),
+                env={},
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+
+            peak_rss_mb = 0.0
+            rss_exceeded = False
+            stop_monitor = asyncio.Event()
+
+            async def _monitor_rss() -> None:
+                nonlocal peak_rss_mb, rss_exceeded
+                assert proc is not None
+                pid = proc.pid
+                while not stop_monitor.is_set() and proc.returncode is None:
+                    rss = _read_process_rss_mb(pid)
+                    if rss > peak_rss_mb:
+                        peak_rss_mb = rss
+                    if rss > self.rss_limit_mb:
+                        rss_exceeded = True
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        return
+                    await asyncio.sleep(0.05)
+
+            monitor_task = asyncio.create_task(_monitor_rss())
+            timed_out = False
+            raw_stdout = b""
+            raw_stderr = b""
+            try:
+                raw_stdout, raw_stderr = await asyncio.wait_for(
+                    proc.communicate(),
+                    timeout=float(self.timeout_sec),
+                )
+            except TimeoutError:
+                timed_out = True
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+            except asyncio.CancelledError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+                raise
+            finally:
+                stop_monitor.set()
+                await asyncio.gather(monitor_task, return_exceptions=True)
+
+            elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            stderr_text = raw_stderr.decode("utf-8", errors="replace")
+            stdout_text = raw_stdout.decode("utf-8", errors="replace")
+
+            if timed_out:
+                return {
+                    cid: SandboxResult(
+                        ok=False,
+                        stdout=stdout_text,
+                        stderr=stderr_text,
+                        exit_code=-1,
+                        duration_ms=elapsed_ms,
+                        peak_rss_mb=round(peak_rss_mb, 2),
+                        timed_out=True,
+                        error=f"Sandbox execution timed out after {self.timeout_sec}s",
+                    )
+                    for cid in checks
+                }
+
+            if rss_exceeded:
+                return {
+                    cid: SandboxResult(
+                        ok=False,
+                        stdout=stdout_text,
+                        stderr=stderr_text,
+                        exit_code=-9,
+                        duration_ms=elapsed_ms,
+                        peak_rss_mb=round(peak_rss_mb, 2),
+                        timed_out=False,
+                        error=(
+                            f"Sandbox RSS limit exceeded: {peak_rss_mb:.1f} MB > "
+                            f"{self.rss_limit_mb} MB"
+                        ),
+                    )
+                    for cid in checks
+                }
+
+            if result_path.exists():
+                parsed: dict[str, dict[str, Any]] = json.loads(
+                    result_path.read_text(encoding="utf-8")
+                )
+                out: dict[str, SandboxResult] = {}
+                for cid in checks:
+                    item = parsed.get(cid)
+                    if item is None:
+                        out[cid] = SandboxResult(
+                            ok=False,
+                            stderr=stderr_text,
+                            exit_code=proc.returncode or 1,
+                            duration_ms=elapsed_ms,
+                            peak_rss_mb=round(peak_rss_mb, 2),
+                            error="Sandbox check produced no result",
+                        )
+                    else:
+                        out[cid] = SandboxResult(
+                            ok=bool(item.get("ok", False)),
+                            stdout=str(item.get("stdout", "")),
+                            stderr=str(item.get("stderr", "")),
+                            exit_code=int(item.get("exit_code", 0 if item.get("ok") else 1)),
+                            duration_ms=float(item.get("duration_ms", elapsed_ms)),
+                            peak_rss_mb=round(peak_rss_mb, 2),
+                            timed_out=False,
+                            error=item.get("error"),
+                        )
+                return out
+
+            return {
+                cid: SandboxResult(
+                    ok=False,
+                    stdout=stdout_text,
+                    stderr=stderr_text,
+                    exit_code=proc.returncode if proc.returncode is not None else 1,
+                    duration_ms=elapsed_ms,
+                    peak_rss_mb=round(peak_rss_mb, 2),
+                    error=stderr_text.strip() or f"Sandbox exited with code {proc.returncode}",
+                )
+                for cid in checks
+            }
+        finally:
+            self._active_temp_dirs.discard(scratch_dir)
+            _force_cleanup_dir(scratch_dir)
+
+    async def execute(
+        self,
+        code: str,
+        scadg: SCADGProtocol,
+        agent_id: str,
+        ro_workspace: Path | None = None,
+    ) -> tuple[EvidenceNode, SandboxResult]:
+        """Run a Python/SymPy/Z3 snippet in an isolated subprocess and commit EvidenceNode."""
+        batch = await self._run_subprocess_checks({"main": code}, ro_workspace=ro_workspace)
+        result = batch["main"]
+
+        code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        source_type = (
+            EvidenceSourceType.Z3_SOLVER
+            if _USES_Z3_RE.search(code)
+            else EvidenceSourceType.PYTHON_SANDBOX
+        )
+        output_text = (
+            result.stdout if result.ok else (result.error or result.stderr or result.stdout)
+        )
+        node = EvidenceNode(
+            id=f"E_sbx_{uuid.uuid4().hex[:8]}",
+            source_type=source_type,
+            locator=f"sandbox://{source_type.value.lower()}/{code_hash[:12]}",
+            quote_or_stdout=output_text,
+            code=code,
+            code_hash=code_hash,
+            owner_agent=agent_id,
+            verified=result.ok,
+        )
+        await scadg.commit_delta(GraphDelta(agent_id=agent_id, task_id="sandbox", evidence=[node]))
+        return node, result
+
+    async def execute_batch(
+        self,
+        checks: dict[str, str],
+        scadg: SCADGProtocol,
+        agent_id: str,
+    ) -> dict[str, SandboxResult]:
+        """Run multiple verification checks in a SINGLE isolated subprocess spawn."""
+        if not checks:
+            return {}
+        results = await self._run_subprocess_checks(checks)
+
+        combined_code = "\n\n".join(f"# --- {k} ---\n{v}" for k, v in checks.items())
+        code_hash = hashlib.sha256(combined_code.encode("utf-8")).hexdigest()
+        summary_lines = [
+            f"{cid}: {'OK' if res.ok else 'FAIL'} | {(res.stdout.strip() or res.error or '')[:200]}"
+            for cid, res in results.items()
+        ]
+        source_type = (
+            EvidenceSourceType.Z3_SOLVER
+            if _USES_Z3_RE.search(combined_code)
+            else EvidenceSourceType.PYTHON_SANDBOX
+        )
+        node = EvidenceNode(
+            id=f"E_batch_{uuid.uuid4().hex[:8]}",
+            source_type=source_type,
+            locator=f"sandbox://batch/{code_hash[:12]}",
+            quote_or_stdout="\n".join(summary_lines),
+            code=combined_code,
+            code_hash=code_hash,
+            owner_agent=agent_id,
+            verified=all(res.ok for res in results.values()),
+        )
+        await scadg.commit_delta(
+            GraphDelta(agent_id=agent_id, task_id="sandbox_batch", evidence=[node])
+        )
+        return results
+
+
+__all__ = ["PythonSandbox"]

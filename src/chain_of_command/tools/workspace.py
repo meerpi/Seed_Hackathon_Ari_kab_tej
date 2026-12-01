@@ -1,0 +1,444 @@
+"""Path-jailed workspace read/search, ownership-locked staged editing, and atomic apply/rollback.
+
+Owned by Lane 2 (Kabir). Implements `WorkspaceToolsProtocol` from `contracts.py`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fnmatch
+import hashlib
+import os
+import re
+import shutil
+import tempfile
+import uuid
+from collections.abc import Coroutine
+from pathlib import Path
+from typing import Any, ClassVar
+
+from chain_of_command.contracts import RunStoreProtocol, SCADGProtocol
+from chain_of_command.graph.models import (
+    EvidenceNode,
+    EvidenceSourceType,
+    GraphDelta,
+    PatchBackup,
+    StagedPatch,
+)
+
+_SKIP_DIRS: frozenset[str] = frozenset(
+    {".git", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache"}
+)
+_WORKSPACE_LOCKS: dict[Path, asyncio.Lock] = {}
+
+
+def _get_canonical_lock(resolved_root: Path) -> asyncio.Lock:
+    lock = _WORKSPACE_LOCKS.get(resolved_root)
+    if lock is None:
+        lock = asyncio.Lock()
+        _WORKSPACE_LOCKS[resolved_root] = lock
+    return lock
+
+
+async def _resume_started_coro(first_yield: Any, coro: Coroutine[Any, Any, Any]) -> Any:
+    """Finish driving a coroutine that already yielded once."""
+    try:
+        sent = await first_yield
+        while True:
+            try:
+                nxt = coro.send(sent)
+            except StopIteration as stop:
+                return stop.value
+            try:
+                sent = await nxt
+            except BaseException as exc:
+                try:
+                    nxt = coro.throw(exc)
+                except StopIteration as stop:
+                    return stop.value
+                sent = await nxt
+    except BaseException:
+        coro.close()
+        raise
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    """Atomically write UTF-8 text via temp file in same directory + os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".coc_patch_", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+class WorkspaceTools:
+    """Path-jailed workspace reader and ownership-locked staged patch manager."""
+
+    _RUN_JAIL_ROOTS: ClassVar[dict[str, Path]] = {}
+
+    def __init__(
+        self,
+        jail_root: Path | None,
+        scadg: SCADGProtocol,
+        owner_globs: dict[str, list[str]] | None = None,
+        *,
+        run_id: str | None = None,
+        server_workspace_root: Path | None = None,
+        default_agent_id: str = "workspace",
+    ) -> None:
+        self._scadg = scadg
+        self._owner_globs = owner_globs
+        self._run_id = run_id or scadg.get_snapshot().run_id
+        self._default_agent_id = default_agent_id
+        self._staged: dict[str, StagedPatch] = {}
+        self._overlays: list[Path] = []
+        self._evidence_counter = 0
+        self._pending_commits: set[asyncio.Task[Any]] = set()
+
+        effective_root: Path | None = None
+        if server_workspace_root is not None:
+            resolved_server = server_workspace_root.resolve()
+            if jail_root is None:
+                effective_root = resolved_server
+            else:
+                resolved_req = jail_root.resolve()
+                if not self._is_within(resolved_req, resolved_server):
+                    raise PermissionError(
+                        f"Requested workspace_path '{jail_root}' escapes server workspace_root "
+                        f"'{server_workspace_root}'."
+                    )
+                effective_root = resolved_req
+        elif jail_root is not None:
+            effective_root = jail_root.resolve()
+
+        self._jail_root: Path | None = effective_root
+
+    @property
+    def jail_root(self) -> Path | None:
+        return self._jail_root
+
+    @property
+    def staged_patches(self) -> list[StagedPatch]:
+        return list(self._staged.values())
+
+    @staticmethod
+    def _is_within(candidate: Path, root: Path) -> bool:
+        try:
+            common = Path(os.path.commonpath([str(root), str(candidate)]))
+        except ValueError:
+            return False
+        return common == root and candidate.is_relative_to(root)
+
+    def _require_jail(self) -> Path:
+        if self._jail_root is None:
+            raise PermissionError(
+                "Workspace file tools are disabled because neither --workspace-root "
+                "nor workspace_path was configured for this run."
+            )
+        return self._jail_root
+
+    def _resolve_in_jail(self, raw_path: str, *, allow_missing: bool = False) -> tuple[Path, str]:
+        jail = self._require_jail()
+        if not raw_path or "\x00" in raw_path:
+            raise PermissionError(f"Invalid workspace path: {raw_path!r}")
+
+        path_obj = Path(raw_path)
+        candidate = path_obj if path_obj.is_absolute() else jail / path_obj
+
+        # Resolve symlinks and '..' segments BEFORE any disk read/write.
+        resolved = Path(os.path.realpath(str(candidate)))
+        if not self._is_within(resolved, jail):
+            raise PermissionError(f"Path '{raw_path}' escapes workspace jail '{jail}'.")
+
+        # Also check every existing intermediate component for symlink escape.
+        if not path_obj.is_absolute():
+            probe = jail
+            for part in path_obj.parts:
+                if part in ("", "."):
+                    continue
+                if part == "..":
+                    probe = probe.parent
+                    if not self._is_within(Path(os.path.realpath(str(probe))), jail):
+                        raise PermissionError(f"Path '{raw_path}' escapes workspace jail '{jail}'.")
+                    continue
+                probe = probe / part
+                if probe.is_symlink():
+                    link_target = Path(os.path.realpath(str(probe)))
+                    if not self._is_within(link_target, jail):
+                        raise PermissionError(
+                            f"Symlink component in '{raw_path}' points outside workspace jail."
+                        )
+
+        if not allow_missing and not resolved.exists():
+            raise FileNotFoundError(f"Workspace file not found: {raw_path}")
+
+        rel_posix = resolved.relative_to(jail).as_posix()
+        return resolved, rel_posix
+
+    def _commit_evidence_sync(self, node: EvidenceNode) -> None:
+        delta = GraphDelta(
+            agent_id=self._default_agent_id,
+            task_id="workspace",
+            evidence=[node],
+        )
+        coro = self._scadg.commit_delta(delta)
+        try:
+            first_yield = coro.send(None)
+        except StopIteration:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(_resume_started_coro(first_yield, coro))
+            self._pending_commits.add(task)
+            task.add_done_callback(self._pending_commits.discard)
+        except RuntimeError:
+            asyncio.run(_resume_started_coro(first_yield, coro))
+
+    async def flush_pending_commits(self) -> None:
+        """Await any background evidence commits scheduled from sync calls."""
+        if self._pending_commits:
+            await asyncio.gather(*list(self._pending_commits), return_exceptions=True)
+
+    def list_files(self) -> list[str]:
+        """List all regular files strictly inside the workspace jail as sorted POSIX paths."""
+        jail = self._require_jail()
+        results: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(jail, followlinks=False):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            base = Path(dirpath)
+            for fname in sorted(filenames):
+                full = base / fname
+                resolved = Path(os.path.realpath(str(full)))
+                if not self._is_within(resolved, jail):
+                    continue
+                if resolved.is_file():
+                    results.append(full.relative_to(jail).as_posix())
+        return sorted(results)
+
+    def read_file(
+        self,
+        path: str,
+        start_line: int = 1,
+        end_line: int = 200,
+    ) -> tuple[EvidenceNode, str]:
+        """Read a line range inside the jail and automatically commit a FILE EvidenceNode."""
+        resolved, rel_posix = self._resolve_in_jail(path, allow_missing=False)
+        if not resolved.is_file():
+            raise IsADirectoryError(f"Path is not a file: {path}")
+
+        raw_bytes = resolved.read_bytes()
+        sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+        text = raw_bytes.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+
+        start_idx = max(1, start_line)
+        end_idx = max(start_idx, end_line)
+        selected = lines[start_idx - 1 : end_idx]
+        actual_end = min(len(lines), end_idx) if lines else start_idx
+        excerpt = "\n".join(selected)
+
+        self._evidence_counter += 1
+        node = EvidenceNode(
+            id=f"E_file_{self._evidence_counter}_{sha256_hex[:8]}",
+            source_type=EvidenceSourceType.FILE,
+            locator=f"{rel_posix}:L{start_idx}-L{actual_end}",
+            quote_or_stdout=excerpt,
+            code_hash=sha256_hex,
+            owner_agent=self._default_agent_id,
+            verified=True,
+        )
+        self._commit_evidence_sync(node)
+        return node, excerpt
+
+    def search_files(self, pattern: str) -> list[str]:
+        """Search files strictly inside the workspace jail for regex or literal matches."""
+        jail = self._require_jail()
+        try:
+            regex = re.compile(pattern)
+        except re.error:
+            regex = re.compile(re.escape(pattern))
+
+        matches: list[str] = []
+        for rel_posix in self.list_files():
+            full = jail / rel_posix
+            try:
+                content = full.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for idx, line in enumerate(content.splitlines(), start=1):
+                if regex.search(line):
+                    matches.append(f"{rel_posix}:{idx}:{line.strip()}")
+                    if len(matches) >= 200:
+                        return matches
+        return matches
+
+    def _check_ownership(self, agent_id: str, rel_posix: str) -> None:
+        if self._owner_globs is None:
+            return
+        allowed_globs = self._owner_globs.get(agent_id, [])
+        if not any(fnmatch.fnmatch(rel_posix, pat) for pat in allowed_globs):
+            raise PermissionError(
+                f"Agent '{agent_id}' is not authorized to edit '{rel_posix}'. "
+                f"Allowed globs: {allowed_globs}"
+            )
+
+    def stage_file_edit(
+        self,
+        agent_id: str,
+        path: str,
+        new_content: str,
+    ) -> StagedPatch:
+        """Stage a file modification in memory without touching disk until apply_run_patches."""
+        resolved, rel_posix = self._resolve_in_jail(path, allow_missing=True)
+        self._check_ownership(agent_id, rel_posix)
+
+        original_sha256: str | None = None
+        if resolved.exists() and resolved.is_file():
+            original_sha256 = hashlib.sha256(resolved.read_bytes()).hexdigest()
+
+        patch = StagedPatch(
+            patch_id=f"patch_{uuid.uuid4().hex[:10]}",
+            run_id=self._run_id,
+            agent_id=agent_id,
+            relative_path=rel_posix,
+            new_content=new_content,
+            original_sha256=original_sha256,
+            applied=False,
+        )
+        self._staged[rel_posix] = patch
+        return patch
+
+    def overlay_dir(self, run_id: str) -> Path:
+        """Create a temporary workspace copy with staged patches for ``run_id`` applied."""
+        jail = self._require_jail()
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f"coc_overlay_{run_id}_"))
+        self._overlays.append(tmp_dir)
+
+        for rel_posix in self.list_files():
+            src = jail / rel_posix
+            dst = tmp_dir / rel_posix
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+        for rel_posix, patch in self._staged.items():
+            if patch.run_id == run_id:
+                dst = tmp_dir / rel_posix
+                _atomic_write_text(dst, patch.new_content)
+
+        return tmp_dir
+
+    def cleanup_overlays(self) -> None:
+        """Remove any temporary overlay directories created by this workspace tool instance."""
+        for overlay in self._overlays:
+            shutil.rmtree(overlay, ignore_errors=True)
+        self._overlays.clear()
+
+    async def apply_run_patches(
+        self,
+        run_id: str,
+        store: RunStoreProtocol,
+    ) -> list[str]:
+        """Atomically apply staged patches for ``run_id`` behind the canonical workspace mutex."""
+        jail = self._require_jail()
+        await self.flush_pending_commits()
+
+        patches = [p for p in self._staged.values() if p.run_id == run_id and not p.applied]
+        if not patches:
+            return []
+
+        lock = _get_canonical_lock(jail)
+        async with lock:
+            backups: list[PatchBackup] = []
+            resolved_targets: list[tuple[StagedPatch, Path]] = []
+
+            for patch in patches:
+                target, rel_posix = self._resolve_in_jail(patch.relative_path, allow_missing=True)
+                existed = target.exists() and target.is_file()
+                prev_content = target.read_text(encoding="utf-8") if existed else None
+                backups.append(
+                    PatchBackup(
+                        run_id=run_id,
+                        relative_path=rel_posix,
+                        existed_before=existed,
+                        previous_content=prev_content,
+                    )
+                )
+                resolved_targets.append((patch, target))
+
+            self._RUN_JAIL_ROOTS[run_id] = jail
+            store.save_patch_backups(backups)
+
+            applied_paths: list[str] = []
+            written_backups: list[PatchBackup] = []
+            try:
+                for (patch, target), backup in zip(resolved_targets, backups, strict=True):
+                    _atomic_write_text(target, patch.new_content)
+                    written_backups.append(backup)
+                    self._staged[patch.relative_path] = patch.model_copy(update={"applied": True})
+                    applied_paths.append(patch.relative_path)
+            except BaseException:
+                # Roll back any files already written in this batch.
+                for backup in reversed(written_backups):
+                    target = jail / backup.relative_path
+                    if backup.existed_before:
+                        _atomic_write_text(target, backup.previous_content or "")
+                    else:
+                        target.unlink(missing_ok=True)
+                raise
+
+            store.append_event(
+                run_id,
+                "patches_applied",
+                {"jail_root": str(jail), "paths": applied_paths},
+            )
+            return applied_paths
+
+    @classmethod
+    def rollback_run_patches(
+        cls,
+        run_id: str,
+        store: RunStoreProtocol,
+        jail_root: Path | None = None,
+    ) -> list[str]:
+        """Restore pre-edit backups from ``store`` so closed runs roll back cleanly."""
+        backups = store.load_patch_backups(run_id)
+        if not backups:
+            return []
+
+        resolved_jail = (
+            jail_root.resolve() if jail_root is not None else cls._RUN_JAIL_ROOTS.get(run_id)
+        )
+        if resolved_jail is None:
+            raise ValueError(
+                f"Cannot determine workspace jail root for rollback of run '{run_id}'. "
+                "Pass jail_root explicitly if rolling back after a process restart."
+            )
+
+        restored: list[str] = []
+        # Restore in reverse order so multi-write backups settle to the earliest pre-edit state.
+        for backup in reversed(backups):
+            target = Path(os.path.realpath(str(resolved_jail / backup.relative_path)))
+            if not cls._is_within(target, resolved_jail):
+                raise PermissionError(
+                    f"Backup path '{backup.relative_path}' escapes workspace jail '{resolved_jail}'."
+                )
+            if backup.existed_before:
+                _atomic_write_text(target, backup.previous_content or "")
+            else:
+                target.unlink(missing_ok=True)
+            restored.append(backup.relative_path)
+
+        store.append_event(
+            run_id,
+            "patches_rolled_back",
+            {"jail_root": str(resolved_jail), "paths": restored},
+        )
+        return restored
+
+
+__all__ = ["WorkspaceTools"]
