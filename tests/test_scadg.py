@@ -1,0 +1,505 @@
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from pathlib import Path
+
+from chain_of_command.contracts import RunStoreProtocol, SCADGProtocol
+from chain_of_command.graph.models import (
+    AssumptionNode,
+    ClaimNode,
+    DecisionNode,
+    EdgeType,
+    EpistemicTier,
+    FigureNode,
+    FigureOrigin,
+    GraphDelta,
+    GraphEdge,
+    GraphSnapshot,
+    MessageIntent,
+    NodeStatus,
+    PatchBackup,
+    PeerEnvelope,
+    RunState,
+    RunStatus,
+)
+from chain_of_command.graph.scadg import SCADGEngine
+from chain_of_command.graph.store import RunStore
+
+
+def _make_status(run_id: str = "run_1", state: RunState = RunState.RUNNING) -> RunStatus:
+    return RunStatus(
+        run_id=run_id,
+        run_type="team",
+        state=state,
+        profile="slm",
+        model="Qwen/Qwen3-8B",
+    )
+
+
+def test_protocols_satisfied(tmp_path: Path) -> None:
+    store = RunStore(tmp_path / "coc.db")
+    try:
+        engine = SCADGEngine("run_1", store=store)
+        assert isinstance(store, RunStoreProtocol)
+        assert isinstance(engine, SCADGProtocol)
+    finally:
+        store.close()
+
+
+async def test_occ_unit_normalized_collision_provenance_and_disjoint_automerge() -> None:
+    engine = SCADGEngine("run_occ")
+    v0 = engine.get_snapshot().version
+
+    # 1. Worker 1 commits $2.0M (PROMPT) and Worker 2 commits $3,500,000 (ASSUMPTION)
+    d1 = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        figures=[
+            FigureNode(
+                id="F1",
+                entity="Acme Corp",
+                metric="annual_budget",
+                value=2.0,
+                raw_text="$2.0M",
+                unit="USD_M",
+                time_scope="2026",
+                origin=FigureOrigin.PROMPT,
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    res1 = await engine.commit_delta(d1, expected_version=v0)
+    assert res1.accepted is True
+    assert res1.collisions == []
+
+    # Worker 2 started from the same v0 -> disjoint / colliding figure check, still commits cleanly
+    d2 = GraphDelta(
+        agent_id="spec_2",
+        task_id="T2",
+        figures=[
+            FigureNode(
+                id="F2",
+                entity="acme_corp",
+                metric="annual_budget",
+                value=3_500_000.0,
+                raw_text="$3,500,000",
+                unit="USD",
+                time_scope="2026",
+                origin=FigureOrigin.ASSUMPTION,
+                owner_agent="spec_2",
+            )
+        ],
+    )
+    res2 = await engine.commit_delta(d2, expected_version=v0)
+    assert res2.accepted is True
+    assert len(res2.collisions) == 1
+    col = res2.collisions[0]
+    assert col.equal_tier is False
+    assert col.winning_node_id == "F1"
+    assert col.losing_node_id == "F2"
+
+    snap = engine.get_snapshot()
+    figs = {f.id: f for f in snap.figures}
+    assert figs["F2"].status == NodeStatus.REJECTED
+    assert figs["F1"].status != NodeStatus.REJECTED
+    assert any(
+        e.edge_type == EdgeType.CONTRADICTS and {e.source_id, e.target_id} == {"F1", "F2"}
+        for e in snap.edges
+    )
+
+    # 2. Disjoint parallel deltas from stale expected_version auto-merge cleanly
+    stale_v = res1.new_version
+    res3 = await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_3",
+            task_id="T3",
+            figures=[
+                FigureNode(
+                    id="F3",
+                    entity="beta",
+                    metric="burn",
+                    value=100_000.0,
+                    raw_text="$100k/mo",
+                    unit="USD",
+                    time_scope="monthly",
+                    origin=FigureOrigin.COMPUTED,
+                    owner_agent="spec_3",
+                )
+            ],
+        ),
+        expected_version=stale_v,
+    )
+    assert res3.accepted is True
+
+    # Monthly * 12 == annual unifies without contradiction
+    res4 = await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_4",
+            task_id="T4",
+            figures=[
+                FigureNode(
+                    id="F4",
+                    entity="beta",
+                    metric="burn",
+                    value=1.2,
+                    raw_text="$1.2M/yr",
+                    unit="USD_M",
+                    time_scope="annual",
+                    origin=FigureOrigin.FILE,
+                    owner_agent="spec_4",
+                )
+            ],
+        ),
+        expected_version=stale_v,
+    )
+    assert res4.accepted is True
+    assert res4.collisions == []
+
+    # % <-> bps unification (50 bps == 0.5%)
+    await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_3",
+            task_id="T3",
+            figures=[
+                FigureNode(
+                    id="F5",
+                    entity="gamma",
+                    metric="fee",
+                    value=50.0,
+                    raw_text="50 bps",
+                    unit="bps",
+                    origin=FigureOrigin.PROMPT,
+                    owner_agent="spec_3",
+                )
+            ],
+        )
+    )
+    res_pct = await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_4",
+            task_id="T4",
+            figures=[
+                FigureNode(
+                    id="F6",
+                    entity="gamma",
+                    metric="fee",
+                    value=0.5,
+                    raw_text="0.5%",
+                    unit="%",
+                    origin=FigureOrigin.COMPUTED,
+                    owner_agent="spec_4",
+                )
+            ],
+        )
+    )
+    assert res_pct.accepted is True
+    assert res_pct.collisions == []
+
+    # Half-ULP display rounding (14.3% vs 14.285714%) unifies cleanly
+    await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_3",
+            task_id="T3",
+            figures=[
+                FigureNode(
+                    id="F7",
+                    entity="delta",
+                    metric="margin",
+                    value=14.285714,
+                    raw_text="14.285714%",
+                    unit="%",
+                    origin=FigureOrigin.COMPUTED,
+                    owner_agent="spec_3",
+                )
+            ],
+        )
+    )
+    res_round = await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_4",
+            task_id="T4",
+            figures=[
+                FigureNode(
+                    id="F8",
+                    entity="delta",
+                    metric="margin",
+                    value=14.3,
+                    raw_text="14.3%",
+                    unit="%",
+                    origin=FigureOrigin.COMPUTED,
+                    owner_agent="spec_4",
+                )
+            ],
+        )
+    )
+    assert res_round.collisions == []
+
+    # 3. Dependency mutated since expected_version -> OCC rejects
+    bad_dep = await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_5",
+            task_id="T5",
+            claims=[
+                ClaimNode(
+                    id="C_bad",
+                    text="Uses rejected F2",
+                    epistemic_tier=EpistemicTier.DERIVED,
+                    supported_by=["F2"],
+                    owner_agent="spec_5",
+                )
+            ],
+        ),
+        expected_version=v0,
+    )
+    assert bad_dep.accepted is False
+    assert bad_dep.conflict_reason is not None
+
+
+async def test_equal_tier_collision_leaves_both_open_for_adjudication() -> None:
+    engine = SCADGEngine("run_equal")
+    await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_1",
+            task_id="T1",
+            figures=[
+                FigureNode(
+                    id="F_a",
+                    entity="server",
+                    metric="latency_ms",
+                    value=20.0,
+                    raw_text="20ms",
+                    unit="ms",
+                    origin=FigureOrigin.ASSUMPTION,
+                    owner_agent="spec_1",
+                )
+            ],
+        )
+    )
+    res = await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_2",
+            task_id="T2",
+            figures=[
+                FigureNode(
+                    id="F_b",
+                    entity="server",
+                    metric="latency_ms",
+                    value=0.08,
+                    raw_text="0.08s",
+                    unit="s",
+                    origin=FigureOrigin.ASSUMPTION,
+                    owner_agent="spec_2",
+                )
+            ],
+        )
+    )
+    assert res.accepted is True
+    assert len(res.collisions) == 1
+    col = res.collisions[0]
+    assert col.equal_tier is True
+    assert col.winning_node_id is None
+    assert col.losing_node_id is None
+
+    figs = {f.id: f for f in engine.get_snapshot().figures}
+    assert figs["F_a"].status == NodeStatus.DISPUTED
+    assert figs["F_b"].status == NodeStatus.DISPUTED
+
+
+async def test_atms_transitive_invalidation_and_entity_lookup() -> None:
+    initial = GraphSnapshot(
+        run_id="run_atms",
+        version=1,
+        assumptions=[
+            AssumptionNode(
+                id="A1",
+                statement="Growth is 10%",
+                parameter_name="growth",
+                assumed_value_or_range="10%",
+                owner_agent="spec_1",
+                status=NodeStatus.REJECTED,
+            )
+        ],
+        claims=[
+            ClaimNode(
+                id="C1",
+                text="Revenue rises 10%",
+                epistemic_tier=EpistemicTier.DERIVED,
+                supported_by=["A1"],
+                owner_agent="spec_1",
+                status=NodeStatus.VERIFIED,
+            ),
+            ClaimNode(
+                id="C_other",
+                text="Headcount is 50",
+                epistemic_tier=EpistemicTier.PROMPT_FACT,
+                supported_by=[],
+                owner_agent="spec_2",
+                status=NodeStatus.VERIFIED,
+            ),
+        ],
+        decisions=[
+            DecisionNode(
+                id="D1",
+                action="Expand team",
+                rationale_ids=["C1"],
+                depends_on=["C1"],
+                owner_agent="spec_1",
+                status=NodeStatus.VERIFIED,
+            )
+        ],
+        edges=[
+            GraphEdge(source_id="C1", target_id="A1", edge_type=EdgeType.DEPENDS_ON),
+            GraphEdge(source_id="D1", target_id="C1", edge_type=EdgeType.DEPENDS_ON),
+        ],
+    )
+    engine = SCADGEngine("run_atms", snapshot=initial)
+    stale = await engine.invalidate_dependents(["A1"], "A1 superseded")
+    assert stale == ["C1", "D1"]
+
+    snap = engine.get_snapshot()
+    assert {c.id: c.status for c in snap.claims} == {
+        "C1": NodeStatus.STALE,
+        "C_other": NodeStatus.VERIFIED,
+    }
+    assert snap.decisions[0].status == NodeStatus.STALE
+
+    summary = await engine.lookup_entity_summary("spec_2")
+    assert summary is not None and "C_other" in summary
+    assert await engine.lookup_entity_summary("spec_missing") is None
+
+    # SUPERSEDES edge during commit_delta marks target SUPERSEDED and cascades STALE
+    sup_res = await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_2",
+            task_id="T2",
+            claims=[
+                ClaimNode(
+                    id="C_downstream",
+                    text="Depends on C_other",
+                    epistemic_tier=EpistemicTier.DERIVED,
+                    supported_by=["C_other"],
+                    owner_agent="spec_2",
+                    status=NodeStatus.VERIFIED,
+                )
+            ],
+        )
+    )
+    assert sup_res.accepted is True
+    sup_res2 = await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_2",
+            task_id="T2",
+            claims=[
+                ClaimNode(
+                    id="C_other_v2",
+                    text="Headcount is 55",
+                    epistemic_tier=EpistemicTier.PROMPT_FACT,
+                    owner_agent="spec_2",
+                    status=NodeStatus.VERIFIED,
+                )
+            ],
+            edges=[
+                GraphEdge(
+                    source_id="C_other_v2",
+                    target_id="C_other",
+                    edge_type=EdgeType.SUPERSEDES,
+                )
+            ],
+        )
+    )
+    assert "C_downstream" in sup_res2.stale_node_ids
+    snap_after = engine.get_snapshot()
+    statuses = {c.id: c.status for c in snap_after.claims}
+    assert statuses["C_other"] == NodeStatus.SUPERSEDED
+    assert statuses["C_downstream"] == NodeStatus.STALE
+
+
+async def test_run_store_wal_persistence_sse_and_concurrent_thread_writes(tmp_path: Path) -> None:
+    db_path = tmp_path / "coc.sqlite"
+    store = RunStore(db_path)
+    try:
+        # Verify SQLite PRAGMAs
+        with sqlite3.connect(db_path) as raw_conn:
+            mode = raw_conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            assert str(mode).lower() == "wal"
+
+        status = _make_status("run_wal", RunState.PLANNING)
+        store.create_run(status, "Analyze municipal budget")
+        status_running = status.model_copy(update={"state": RunState.RUNNING, "progress": 0.4})
+        store.update_run_status(status_running)
+
+        q = store.subscribe("run_wal")
+        snap = GraphSnapshot(
+            run_id="run_wal",
+            version=2,
+            claims=[
+                ClaimNode(
+                    id="C1",
+                    text="Verified claim",
+                    epistemic_tier=EpistemicTier.SOURCE_VERIFIED,
+                    owner_agent="spec_1",
+                    status=NodeStatus.VERIFIED,
+                )
+            ],
+        )
+        store.save_graph_snapshot(snap)
+        store.save_message(
+            PeerEnvelope(
+                msg_id="M1",
+                run_id="run_wal",
+                from_agent="spec_1",
+                to_agent="spec_2",
+                intent=MessageIntent.SHARE_EVIDENCE,
+                priority=4,
+                payload="Shared @E1",
+            )
+        )
+        store.save_patch_backups(
+            [
+                PatchBackup(
+                    run_id="run_wal",
+                    relative_path="src/app.py",
+                    existed_before=True,
+                    previous_content="print(1)\n",
+                )
+            ]
+        )
+
+        # Concurrent writes from worker threads via asyncio.to_thread (no SQLITE_BUSY_SNAPSHOT!)
+        await asyncio.gather(
+            *[
+                asyncio.to_thread(
+                    store.append_event,
+                    "run_wal",
+                    "node_committed",
+                    {"idx": i},
+                )
+                for i in range(20)
+            ]
+        )
+
+        received = []
+        while not q.empty():
+            received.append(q.get_nowait())
+        assert len(received) == 20
+        assert {ev["payload"]["idx"] for ev in received} == set(range(20))
+
+        store.flush_and_evict("run_wal")
+    finally:
+        store.close()
+
+    # Reload from fresh RunStore instance to prove full SQLite durability
+    reopened = RunStore(db_path)
+    try:
+        loaded_status = reopened.get_run_status("run_wal")
+        assert loaded_status is not None
+        assert loaded_status.state == RunState.RUNNING
+        assert len(reopened.list_runs()) == 1
+        assert reopened.load_graph_snapshot("run_wal") == snap
+        msgs = reopened.list_messages("run_wal")
+        assert len(msgs) == 1 and msgs[0].msg_id == "M1"
+        backups = reopened.load_patch_backups("run_wal")
+        assert len(backups) == 1 and backups[0].previous_content == "print(1)\n"
+    finally:
+        reopened.close()
