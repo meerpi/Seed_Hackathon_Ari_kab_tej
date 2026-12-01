@@ -314,3 +314,48 @@ async def test_web_tools_offline_default_and_opt_in_provenance() -> None:
     logged_ids = {node.id for node in snap.evidence}
     assert ev_search.id in logged_ids
     assert ev_fetch.id in logged_ids
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_file_patch_race_and_cross_restart_rollback(tmp_path: Path) -> None:
+    """Review Focus #3: two concurrent runs patching the EXACT same target file + restart rollback."""
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    shared = src_dir / "shared.py"
+    shared.write_text("VALUE = 0\n", encoding="utf-8")
+
+    store = FakeRunStore()
+    ws_a = WorkspaceTools(
+        tmp_path,
+        FakeSCADG("run_race_a"),
+        owner_globs={"spec_1": ["src/**/*.py"]},
+        run_id="run_race_a",
+    )
+    ws_b = WorkspaceTools(
+        tmp_path,
+        FakeSCADG("run_race_b"),
+        owner_globs={"spec_1": ["src/**/*.py"]},
+        run_id="run_race_b",
+    )
+
+    ws_a.stage_file_edit("spec_1", "src/shared.py", "VALUE = 1\n")
+    ws_b.stage_file_edit("spec_1", "src/shared.py", "VALUE = 2\n")
+
+    res_a, res_b = await asyncio.gather(
+        ws_a.apply_run_patches("run_race_a", store),
+        ws_b.apply_run_patches("run_race_b", store),
+    )
+    assert res_a == ["src/shared.py"]
+    assert res_b == ["src/shared.py"]
+
+    final_text = shared.read_text(encoding="utf-8")
+    assert final_text in {"VALUE = 1\n", "VALUE = 2\n"}
+
+    # Simulate process restart by clearing class-level root cache; rollback recovers from store events!
+    WorkspaceTools._RUN_JAIL_ROOTS.clear()
+    second_run = "run_race_b" if final_text == "VALUE = 2\n" else "run_race_a"
+    first_run = "run_race_a" if second_run == "run_race_b" else "run_race_b"
+
+    WorkspaceTools.rollback_run_patches(second_run, store)
+    WorkspaceTools.rollback_run_patches(first_run, store)
+    assert shared.read_text(encoding="utf-8") == "VALUE = 0\n"

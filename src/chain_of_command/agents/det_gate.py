@@ -141,19 +141,31 @@ _WORD_TENS: dict[str, int] = {
 
 _APPROX_PREFIX_RE = r"(?:(?:~|≈|approx\.?\s*|approximately\s+|roughly\s+|about\s+|around\s+))?"
 
-# Currency + number + optional scale: $1.2 million, $1,200,000, $40M, USD 40B, €500k
+# ISO dates: 2026-08-15 (CVE-YYYY-NNNN is already masked before extraction)
+_ISO_DATE_RE = re.compile(
+    r"\b(?P<y>(?:19|20)\d{2})-(?P<m>0[1-9]|1[0-2])-(?P<d>0[1-9]|[12]\d|3[01])\b"
+)
+
+# Ratios: 3:1, 4.5:2 (excluding HH:MM:SS timestamps)
+_RATIO_RE = re.compile(
+    r"(?<![A-Za-z\d:])\b(?P<a>\d+(?:\.\d+)?)\s*:\s*(?P<b>\d+(?:\.\d+)?)\b(?![\d:])"
+)
+
+# Currency + number + optional scale: $1.2 million, -$1,200,000, $40M, USD 40B, €500k
 _CURRENCY_NUM_RE = re.compile(
     _APPROX_PREFIX_RE
+    + r"(?:(?<![A-Za-z\d])(?P<neg>-)\s*)?"
     + r"(?:(?P<sym>[\$€£¥])\s*|(?P<code>USD|EUR|GBP|JPY|CAD|AUD|CHF|INR)\s+)"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
     + r"(?:\s*(?P<scale>thousand|million|billion|trillion|[KMBT]\b))?",
     re.IGNORECASE,
 )
 
-# Number + percent / scale / unit: 14%, 14.3%, 14 percent, 1.2M, 40 ms, 256 MB
+# Number + percent / scale / unit: 14%, -39%, 14.3%, 14 percent, 1.2M, 40 ms, 256 MB
 _NUM_UNIT_RE = re.compile(
     _APPROX_PREFIX_RE
     + r"(?<![A-Za-z\d\.])"
+    + r"(?P<neg>-)?"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
     + r"(?:"
     + r"\s*(?P<pct>%|percent\b|pct\b)"
@@ -180,10 +192,11 @@ _WORD_QUANTITY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Standalone empirical numbers (decimals, comma-grouped, or bare integers >= 2 digits or isolated)
+# Standalone empirical numbers (decimals, comma-grouped, or bare integers >= 2 digits)
 _STANDALONE_NUM_RE = re.compile(
     _APPROX_PREFIX_RE
     + r"(?<![A-Za-z\d\.\-/])"
+    + r"(?P<neg>-)?"
     + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d{2,})"
     + r"(?![A-Za-z\d\.\-/])",
     re.IGNORECASE,
@@ -390,13 +403,59 @@ class NumericMatcher:
             occupied.append((item.span_start, item.span_end))
             results.append(item)
 
-        # 1. Currency quantities ($1.2 million, $1,200,000, $40B, USD 40M)
+        # 0. ISO dates (YYYY-MM-DD) and explicit ratios (a:b)
+        for m in _ISO_DATE_RE.finditer(masked):
+            if _overlaps(m.start(), m.end()):
+                continue
+            raw = text[m.start() : m.end()].strip()
+            val = float(f"{m.group('y')}{m.group('m')}{m.group('d')}")
+            _record(
+                ExtractedQuantity(
+                    raw_text=raw,
+                    value=val,
+                    unit="date",
+                    normalized_value=val,
+                    normalized_unit="date",
+                    scale_factor=1.0,
+                    precision_decimals=0,
+                    is_approximate=False,
+                    span_start=m.start(),
+                    span_end=m.end(),
+                )
+            )
+
+        for m in _RATIO_RE.finditer(masked):
+            if _overlaps(m.start(), m.end()):
+                continue
+            a_val = float(m.group("a"))
+            b_val = float(m.group("b"))
+            if b_val == 0.0:
+                continue
+            raw = text[m.start() : m.end()].strip()
+            ratio_val = a_val / b_val
+            _record(
+                ExtractedQuantity(
+                    raw_text=raw,
+                    value=ratio_val,
+                    unit="ratio",
+                    normalized_value=ratio_val,
+                    normalized_unit="ratio",
+                    scale_factor=1.0,
+                    precision_decimals=4,
+                    is_approximate=False,
+                    span_start=m.start(),
+                    span_end=m.end(),
+                )
+            )
+
+        # 1. Currency quantities ($1.2 million, -$1,200,000, $40B, USD 40M)
         for m in _CURRENCY_NUM_RE.finditer(masked):
             if _overlaps(m.start(), m.end()):
                 continue
             raw = text[m.start() : m.end()].strip()
             num_str = m.group("num")
-            val = float(num_str.replace(",", ""))
+            sign = -1.0 if m.group("neg") else 1.0
+            val = sign * float(num_str.replace(",", ""))
             scale_raw = (m.group("scale") or "").strip().lower()
             scale = _SCALE_MAP.get(scale_raw, 1.0)
             sym = m.group("sym")
@@ -451,13 +510,14 @@ class NumericMatcher:
                 )
             )
 
-        # 3. Numeric + percent / scale / unit (14%, 14.3%, 1.2M, 40 ms)
+        # 3. Numeric + percent / scale / unit (14%, -39%, 14.3%, 1.2M, 40 ms)
         for m in _NUM_UNIT_RE.finditer(masked):
             if _overlaps(m.start(), m.end()):
                 continue
             raw = text[m.start() : m.end()].strip()
             num_str = m.group("num")
-            val = float(num_str.replace(",", ""))
+            sign = -1.0 if m.group("neg") else 1.0
+            val = sign * float(num_str.replace(",", ""))
             is_approx = bool(re.match(r"^(?:~|≈|approx|roughly|about|around)", raw, re.IGNORECASE))
             pct = m.group("pct")
             scale_word = (m.group("scale") or m.group("short_scale") or "").strip().lower()
@@ -497,7 +557,8 @@ class NumericMatcher:
                 continue
             raw = text[m.start() : m.end()].strip()
             num_str = m.group("num")
-            val = float(num_str.replace(",", ""))
+            sign = -1.0 if m.group("neg") else 1.0
+            val = sign * float(num_str.replace(",", ""))
             is_approx = bool(re.match(r"^(?:~|≈|approx|roughly|about|around)", raw, re.IGNORECASE))
             _record(
                 ExtractedQuantity(
@@ -525,6 +586,10 @@ class NumericMatcher:
         target_raw: str = "",
     ) -> bool:
         """Check whether an extracted prose quantity matches a registered figure within half-ULP rounding."""
+        if extracted.normalized_unit == "date" and target_raw:
+            if extracted.raw_text.strip() == target_raw.strip():
+                return True
+
         norm_target_val, norm_target_unit = normalize_value_and_unit(target_value, target_unit)
         ext_val = extracted.normalized_value
         ext_unit = extracted.normalized_unit
@@ -959,28 +1024,41 @@ class DeterministicGate:
 
         ev_by_id = {e.id: e for e in list(snapshot.evidence) + list(delta.evidence)}
 
-        # 1. COMPUTED figure replay checks
+        # 1. COMPUTED figure replay checks (and stdout verification when code is absent)
         for fig in delta.figures:
             if fig.origin != FigureOrigin.COMPUTED:
                 continue
             for sid in fig.source_ids:
                 ev = ev_by_id.get(sid)
-                if (
-                    ev
-                    and ev.code
-                    and ev.source_type
-                    in {
-                        EvidenceSourceType.PYTHON_SANDBOX,
-                        EvidenceSourceType.Z3_SOLVER,
-                    }
-                ):
-                    cid = f"replay_{fig.id}"
-                    checks[cid] = ev.code
-                    check_meta[cid] = (
-                        fig.id,
-                        f"Replay of COMPUTED figure '{fig.id}' via {sid}",
-                        DefectClass.UNSOURCED_FIGURE,
-                    )
+                if ev and ev.source_type in {
+                    EvidenceSourceType.PYTHON_SANDBOX,
+                    EvidenceSourceType.Z3_SOLVER,
+                }:
+                    if ev.code:
+                        cid = f"replay_{fig.id}"
+                        checks[cid] = ev.code
+                        check_meta[cid] = (
+                            fig.id,
+                            f"Replay of COMPUTED figure '{fig.id}' via {sid}",
+                            DefectClass.UNSOURCED_FIGURE,
+                        )
+                    elif ev.quote_or_stdout:
+                        out_qtys = self._matcher.extract_quantities(ev.quote_or_stdout)
+                        if out_qtys and not any(
+                            self._matcher.values_match(oq, fig.value, fig.unit, fig.raw_text)
+                            for oq in out_qtys
+                        ):
+                            tickets.append(
+                                self._make_ticket(
+                                    target_node_id=fig.id,
+                                    defect_class=DefectClass.UNSOURCED_FIGURE,
+                                    concrete_evidence=(
+                                        f"COMPUTED figure '{fig.id}' ({fig.raw_text}) does not match "
+                                        f"logged sandbox stdout in '{sid}': {ev.quote_or_stdout[:200]}"
+                                    ),
+                                    required_fix="Match the FIGURE value to the verified sandbox stdout.",
+                                )
+                            )
                     break
 
         # 2. Active CONSTRAINT evaluation checks
@@ -1015,18 +1093,31 @@ class DeterministicGate:
                 )
                 continue
 
+            ignored_names = {
+                "abs",
+                "min",
+                "max",
+                "round",
+                "sum",
+                "True",
+                "False",
+                "math",
+                "sympy",
+            }
             referenced_names = {
                 node.id
                 for node in ast.walk(expr_ast)
-                if isinstance(node, ast.Name)
-                and node.id not in {"abs", "min", "max", "round", "sum", "True", "False"}
+                if isinstance(node, ast.Name) and node.id not in ignored_names
             }
             required_keys = set(con.bound_keys) if con.bound_keys else referenced_names
             if not required_keys or not required_keys.issubset(bindings.keys()):
                 continue
 
             bound_subset = {k: bindings[k] for k in sorted(required_keys)}
-            assign_lines = [f"{k} = {repr(v)}" for k, v in bound_subset.items()]
+            preamble: list[str] = []
+            if "math" in con.expression_py:
+                preamble.append("import math")
+            assign_lines = preamble + [f"{k} = {repr(v)}" for k, v in bound_subset.items()]
             fail_msg = f"Constraint {con.id} ({con.expression_py}) failed with {bound_subset}"
             snippet = (
                 "\n".join(assign_lines)

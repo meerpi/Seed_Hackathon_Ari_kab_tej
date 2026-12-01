@@ -367,3 +367,91 @@ def test_numeric_matcher_extracts_urls_and_ignores_url_numbers() -> None:
     assert matcher.extract_urls(text) == ["https://example.org/2026/v3/report"]
     qtys = matcher.extract_quantities(text)
     assert [q.raw_text for q in qtys] == ["14%"]
+
+
+@pytest.mark.asyncio
+async def test_negative_figures_ratios_iso_dates_and_sympy_constraints() -> None:
+    snapshot = GraphSnapshot(
+        run_id="run_extra",
+        prompt_facts=[
+            PromptFactNode(
+                id="P1",
+                quote="Degradation was -39%, target ratio is 3:1, launch date 2026-08-15, budget $1,500.",
+            )
+        ],
+        constraints=[
+            ConstraintNode(
+                id="K_sympy",
+                description="SymPy check verifies budget headroom",
+                expression_py="sympy.simplify(budget - 1000) >= 0",
+                bound_keys=["budget"],
+            )
+        ],
+    )
+    delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        figures=[
+            FigureNode(
+                id="F_neg",
+                entity="system",
+                metric="delta_pct",
+                value=-39.0,
+                raw_text="-39%",
+                unit="%",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+            ),
+            FigureNode(
+                id="F_ratio",
+                entity="system",
+                metric="ratio",
+                value=3.0,
+                raw_text="3:1",
+                unit="ratio",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+            ),
+            FigureNode(
+                id="F_date",
+                entity="system",
+                metric="launch_date",
+                value=20260815.0,
+                raw_text="2026-08-15",
+                unit="date",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+            ),
+            FigureNode(
+                id="F_budget",
+                entity="system",
+                metric="budget",
+                value=1500.0,
+                raw_text="$1,500",
+                unit="USD",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+            ),
+        ],
+    )
+    gate = DeterministicGate(PythonSandbox(timeout_sec=15, rss_limit_mb=512, vmem_limit_mb=1536))
+    # All backed figures + passing SymPy constraint -> 0 tickets
+    tickets_ok = await gate.audit_submission(
+        snapshot,
+        delta,
+        "Measured -39% change, maintaining a 3:1 ratio on 2026-08-15 with $1,500 budget.",
+        "spec_1",
+    )
+    assert tickets_ok == [], f"Unexpected tickets: {tickets_ok}"
+
+    # Unbacked fabricated ISO date -> rejected
+    tickets_bad_date = await gate.audit_submission(
+        snapshot,
+        GraphDelta(agent_id="spec_1", task_id="T2"),
+        "The rollout finished on 2026-12-31.",
+        "spec_1",
+    )
+    assert any(
+        t.defect_class == DefectClass.UNSOURCED_FIGURE and "2026-12-31" in t.concrete_evidence
+        for t in tickets_bad_date
+    )

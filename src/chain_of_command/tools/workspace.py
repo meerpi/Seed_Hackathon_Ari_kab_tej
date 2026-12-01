@@ -239,7 +239,7 @@ class WorkspaceTools:
         start_idx = max(1, start_line)
         end_idx = max(start_idx, end_line)
         selected = lines[start_idx - 1 : end_idx]
-        actual_end = min(len(lines), end_idx) if lines else start_idx
+        actual_end = max(start_idx, min(len(lines), end_idx)) if selected else start_idx
         excerpt = "\n".join(selected)
 
         self._evidence_counter += 1
@@ -281,7 +281,12 @@ class WorkspaceTools:
         if self._owner_globs is None:
             return
         allowed_globs = self._owner_globs.get(agent_id, [])
-        if not any(fnmatch.fnmatch(rel_posix, pat) for pat in allowed_globs):
+        matched = any(
+            fnmatch.fnmatch(rel_posix, pat)
+            or ("**/" in pat and fnmatch.fnmatch(rel_posix, pat.replace("**/", "")))
+            for pat in allowed_globs
+        )
+        if not matched:
             raise PermissionError(
                 f"Agent '{agent_id}' is not authorized to edit '{rel_posix}'. "
                 f"Allowed globs: {allowed_globs}"
@@ -413,6 +418,27 @@ class WorkspaceTools:
         resolved_jail = (
             jail_root.resolve() if jail_root is not None else cls._RUN_JAIL_ROOTS.get(run_id)
         )
+        if resolved_jail is None:
+            # Cross-restart recovery: check store event log if exposed by RunStore
+            events: list[dict[str, Any]] = []
+            list_events_fn = getattr(store, "list_events", None)
+            if callable(list_events_fn):
+                raw_events = list_events_fn(run_id)
+                if isinstance(raw_events, list):
+                    events = raw_events
+            else:
+                raw_map = getattr(store, "events", None)
+                if isinstance(raw_map, dict):
+                    maybe_list = raw_map.get(run_id, [])
+                    if isinstance(maybe_list, list):
+                        events = maybe_list
+            for evt in reversed(events):
+                if isinstance(evt, dict) and evt.get("type") == "patches_applied":
+                    payload = evt.get("payload")
+                    if isinstance(payload, dict) and payload.get("jail_root"):
+                        resolved_jail = Path(str(payload["jail_root"])).resolve()
+                        break
+
         if resolved_jail is None:
             raise ValueError(
                 f"Cannot determine workspace jail root for rollback of run '{run_id}'. "

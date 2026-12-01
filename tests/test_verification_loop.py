@@ -456,3 +456,86 @@ def test_budget_governor_degraded_mode_at_80_percent_and_exhaustion() -> None:
     now_t[0] = 301.0
     assert gov_time.has_time_remaining() is False
     assert gov_time.exhausted() is True
+
+
+@pytest.mark.asyncio
+async def test_direct_evse_probe_branch_conditional_and_assumption_backoff() -> None:
+    # 1. Direct run_evse_probe call
+    claim = ClaimNode(
+        id="C_direct",
+        text="TCP uses a three-way handshake to establish connections.",
+        epistemic_tier=EpistemicTier.PARAMETRIC_PROPOSED,
+        owner_agent="spec_1",
+    )
+    llm_ok = FakeLLMClient(["TRUE.", "TRUE. Established protocol.", "YES."])
+    budget = BudgetGovernor(get_profile_settings("standard"))
+    auditors = BlindAuditors(llm_ok, _StubProjector(), FakeSandbox(), budget)
+    assert await auditors.run_evse_probe(claim) is True
+    assert len(llm_ok.calls) == 3
+
+    # 2. Unresolved equal-tier contradiction at r_max -> BRANCH_CONDITIONAL
+    controller = LoopController(r_max=1, c_max=2)
+    snap = GraphSnapshot(run_id="run_branch", version=1)
+    c_t1 = RejectionTicket(
+        ticket_id="c1",
+        target_node_id="D1",
+        defect_class=DefectClass.CONTRADICTION,
+        auditor_name="contradiction_auditor",
+        concrete_evidence="D1 and D2 propose mutually exclusive rollout timings.",
+        required_fix="Reconcile rollout order or branch conditionally.",
+    )
+    c_t2 = RejectionTicket(
+        ticket_id="c2",
+        target_node_id="D2",
+        defect_class=DefectClass.CONTRADICTION,
+        auditor_name="contradiction_auditor",
+        concrete_evidence="D2 conflicts with D1 budget allocation.",
+        required_fix="Reconcile allocation or branch conditionally.",
+    )
+    first = controller.evaluate_rework("T_branch", [c_t1, c_t2], snap)
+    assert first.action == LoopActionType.REWORK
+    second = controller.evaluate_rework("T_branch", [c_t1], snap.model_copy(update={"version": 2}))
+    assert second.action == LoopActionType.BRANCH_CONDITIONAL
+
+    # 3. 1-shot LLM Conformal Back-Off succeeding with PROMOTE_ASSUMPTION_WITH_THRESHOLD + sandbox
+    scadg = FakeSCADG("run_assume")
+    llm_assume = FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "actions": [
+                        {
+                            "node_id": "C_est",
+                            "strategy": "PROMOTE_ASSUMPTION_WITH_THRESHOLD",
+                            "revised_text": "Assuming peak load stays near 500 req/s.",
+                            "parameter_name": "peak_rps",
+                            "assumed_value_or_range": "500 req/s",
+                            "sensitivity_threshold": "flips above 800 req/s",
+                            "python_check": "print('threshold > 800 req/s')",
+                        }
+                    ]
+                }
+            )
+        ]
+    )
+    ticket_est = RejectionTicket(
+        ticket_id="te1",
+        target_node_id="C_est",
+        defect_class=DefectClass.UNSOURCED_FIGURE,
+        auditor_name="det_gate",
+        concrete_evidence="Unsourced figure 500 req/s in C_est.",
+        required_fix="Promote to EXPLICIT_ASSUMPTION with sensitivity threshold.",
+    )
+    backed = await controller.apply_conformal_backoff(
+        scadg,
+        llm_assume,
+        DeterministicGate(FakeSandbox()),
+        PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536),
+        [ticket_est],
+    )
+    assert backed == ["C_est"]
+    assert len(llm_assume.calls) == 1
+    assert any(
+        a.id == "A_backoff_C_est" and "800 req/s" in a.sensitivity_threshold
+        for a in scadg.get_snapshot().assumptions
+    )
