@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from chain_of_command.config import (
     detect_profile,
     resolve_config,
@@ -104,3 +106,37 @@ def test_profile_parameter_tables_and_offline_defaults() -> None:
     assert std.profile.concurrency == 6
     assert std.profile.enable_voting is False
     assert std.profile.evse_top_k == 8
+
+
+def test_byok_provider_switch_never_leaks_other_provider_env_key_and_profile_validation() -> None:
+    env = {
+        "COC_LLM_PROVIDER": "openai",
+        "OPENAI_API_KEY": "sk-openai-secret",
+        "ANTHROPIC_API_KEY": "sk-anthropic-secret",
+        "COC_LLM_API_KEY": "coc-global-key",
+    }
+    # Switching to external vllm tunnel without explicit api_key must NOT leak OpenAI/global key
+    vllm_cfg = resolve_config(
+        env=env,
+        tool_args={"provider": "vllm", "base_url": "https://demo.trycloudflare.com/v1"},
+    )
+    assert vllm_cfg.endpoint.provider == "vllm"
+    assert vllm_cfg.endpoint.api_key is None
+
+    # Switching to anthropic without explicit key uses ANTHROPIC_API_KEY (not OPENAI_API_KEY)
+    ant_cfg = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "openai",
+            "OPENAI_API_KEY": "sk-openai-secret",
+            "ANTHROPIC_API_KEY": "sk-ant",
+        },
+        tool_args={"provider": "anthropic", "model": "claude-sonnet-4-5"},
+    )
+    assert ant_cfg.endpoint.api_key == "sk-ant"
+
+    # Hyphenated profile normalizes; invalid profile raises ValueError instead of raw KeyError
+    hyphen_cfg = resolve_config(env={"COC_PROFILE": "low-mem"})
+    assert hyphen_cfg.profile.name == "low_mem"
+
+    with pytest.raises(ValueError, match="Unknown profile"):
+        resolve_config(env={"COC_PROFILE": "typo_profile"})

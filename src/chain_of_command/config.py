@@ -197,8 +197,13 @@ def _infer_provider_from_env(env_map: Mapping[str, Any]) -> ProviderName:
     return "openai"
 
 
-def _pick_env_api_key(env_map: Mapping[str, Any], provider: str) -> str | None:
-    if env_map.get("COC_LLM_API_KEY"):
+def _pick_env_api_key(
+    env_map: Mapping[str, Any],
+    provider: str,
+    *,
+    allow_global_coc_key: bool = True,
+) -> str | None:
+    if allow_global_coc_key and env_map.get("COC_LLM_API_KEY"):
         return str(env_map["COC_LLM_API_KEY"])
     provider_key_map = {
         "openai": "OPENAI_API_KEY",
@@ -251,7 +256,7 @@ def resolve_config(
         "provider": inferred_provider,
         "model": env_map.get("COC_LLM_MODEL") or "gpt-4.1-mini",
         "base_url": env_map.get("COC_LLM_BASE_URL") or env_map.get("OLLAMA_HOST"),
-        "api_key": _pick_env_api_key(env_map, inferred_provider),
+        "api_key": None,
         "profile": env_map.get("COC_PROFILE"),
         "enable_web_search": _parse_bool(env_map.get("COC_ENABLE_WEB_SEARCH")),
         "web_search_provider": env_map.get("COC_WEB_SEARCH_PROVIDER") or "duckduckgo",
@@ -260,24 +265,40 @@ def resolve_config(
     }
 
     for layer in (stored, tool_args, request_meta):
-        merged.update(_normalize_layer(layer))
+        norm = _normalize_layer(layer)
+        # Clear any lower-layer api_key when a higher layer switches provider without supplying one.
+        if (
+            "provider" in norm
+            and str(norm["provider"]).lower() != str(merged["provider"]).lower()
+            and "api_key" not in norm
+        ):
+            merged["api_key"] = None
+        merged.update(norm)
 
-    # Re-resolve provider-specific env API key if provider changed without explicit key
+    final_provider = str(merged["provider"]).lower()
     if merged.get("api_key") is None:
-        merged["api_key"] = _pick_env_api_key(env_map, str(merged["provider"]))
+        merged["api_key"] = _pick_env_api_key(
+            env_map,
+            final_provider,
+            allow_global_coc_key=(final_provider == inferred_provider),
+        )
 
     endpoint = ModelEndpointConfig(
-        provider=str(merged["provider"]).lower(),  # type: ignore[arg-type] # reason: validated by Pydantic
+        provider=final_provider,  # type: ignore[arg-type] # reason: validated by Pydantic
         model=str(merged["model"]),
         api_key=str(merged["api_key"]) if merged.get("api_key") is not None else None,
         base_url=str(merged["base_url"]) if merged.get("base_url") is not None else None,
     )
 
-    profile_name: ProfileName = (
-        str(merged["profile"]).lower()  # type: ignore[assignment] # reason: validated by table lookup
-        if merged.get("profile")
-        else detect_profile(endpoint.base_url, endpoint.model, provider=endpoint.provider)
-    )
+    if merged.get("profile"):
+        raw_profile = str(merged["profile"]).strip().lower().replace("-", "_")
+        if raw_profile not in _PROFILE_TABLE:
+            raise ValueError(
+                f"Unknown profile {merged['profile']!r}; expected one of {tuple(_PROFILE_TABLE)}"
+            )
+        profile_name: ProfileName = raw_profile  # type: ignore[assignment] # reason: validated against _PROFILE_TABLE
+    else:
+        profile_name = detect_profile(endpoint.base_url, endpoint.model, provider=endpoint.provider)
     profile = get_profile_settings(profile_name)
 
     enable_web_search = _parse_bool(merged.get("enable_web_search"))
