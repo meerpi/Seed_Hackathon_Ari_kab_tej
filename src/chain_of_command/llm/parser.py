@@ -222,36 +222,51 @@ def repair_json_text(raw: str) -> str:
 
 def _extract_balanced_objects(text: str) -> list[str]:
     objs: list[str] = []
-    depth = 0
-    start: int | None = None
-    in_quote: str | None = None
-    escaped = False
+    n = len(text)
+    pos = 0
 
-    for idx, ch in enumerate(text):
-        if depth == 0:
-            if ch == "{":
-                start = idx
-                depth = 1
-            continue
+    while pos < n:
+        depth = 0
+        start: int | None = None
+        in_quote: str | None = None
+        escaped = False
+        idx = pos
 
-        if in_quote is not None:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == in_quote:
-                in_quote = None
-            continue
+        while idx < n:
+            ch = text[idx]
+            if depth == 0:
+                if ch == "{":
+                    start = idx
+                    depth = 1
+                idx += 1
+                continue
 
-        if ch in {'"', "'"}:
-            in_quote = ch
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0 and start is not None:
-                objs.append(text[start : idx + 1])
-                start = None
+            if in_quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = None
+                idx += 1
+                continue
+
+            if ch in {'"', "'"}:
+                in_quote = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0 and start is not None:
+                    objs.append(text[start : idx + 1])
+                    start = None
+            idx += 1
+
+        if depth > 0 and start is not None:
+            # Stray unclosed '{' in prose; advance past it so trailing JSON objects still parse.
+            pos = start + 1
+        else:
+            break
     return objs
 
 
@@ -288,12 +303,16 @@ def extract_thought_and_payload(response: LLMResponse) -> ParsedOutput:
         explicit_blocks.append(block)
 
     if explicit_blocks:
-        # Try from last to first, but stop if the final block itself looks truncated so we don't
-        # fall back onto an earlier example block when the real final output got cut off.
+        # Try from last to first; if an unclosed ===JSON=== block has trailing prose, extract
+        # balanced objects within it first, while still failing on truncated JSON.
         last_block = explicit_blocks[-1]
         payload, err = _parse_json_dict(last_block)
         if payload is not None:
             return ParsedOutput(reasoning=reasoning, thinking=thinking, payload=payload)
+        for obj in reversed(_extract_balanced_objects(last_block)):
+            obj_payload, _ = _parse_json_dict(obj)
+            if obj_payload is not None:
+                return ParsedOutput(reasoning=reasoning, thinking=thinking, payload=obj_payload)
         if last_block.count("{") > last_block.count("}") or last_block.count(
             "["
         ) > last_block.count("]"):
@@ -412,7 +431,12 @@ def scan_thought_hesitation(
             for node_id, text, claim_nums, claim_words in eligible:
                 if node_id in flags_by_node:
                     continue
-                if (c_nums & claim_nums) or (c_words & claim_words):
+                word_hits = len(c_words & claim_words)
+                if (
+                    (c_nums & claim_nums)
+                    or word_hits >= 2
+                    or (not claim_nums and word_hits == 1 and len(claim_words) <= 2)
+                ):
                     flags_by_node[node_id] = HesitationFlag(
                         node_id=node_id,
                         claim_text=text,

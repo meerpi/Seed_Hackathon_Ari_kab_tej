@@ -574,3 +574,107 @@ def test_voting_edge_cases_and_fenced_ballot_canonicalization() -> None:
         k=2,
     )
     assert winner == '{"a":1,"b":2}'
+
+
+async def test_audit_fixes_anthropic_haiku_cache_limit_vllm_reasoning_and_ollama_json_repair() -> (
+    None
+):
+    anthropic_payloads: list[dict[str, Any]] = []
+
+    def ant_handler(request: httpx.Request) -> httpx.Response:
+        anthropic_payloads.append(json.loads(request.content.decode()))
+        return httpx.Response(
+            200,
+            json={
+                "model": "claude-3-5-haiku-latest",
+                "content": [{"type": "text", "text": '{"ok": true}'}],
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        )
+
+    ant_client = LLMClient(
+        ModelEndpointConfig(provider="anthropic", model="claude-3-5-haiku-latest", api_key="k"),
+        transport=_mock_transport(ant_handler),
+    )
+    # Default call on non-thinking Haiku with >4 system blocks must NOT force thinking or >4 cache_control blocks
+    sys_msgs = [{"role": "system", "content": f"sys {i}"} for i in range(6)]
+    await ant_client.complete([*sys_msgs, {"role": "user", "content": "hi"}], temperature=0.2)
+    assert "thinking" not in anthropic_payloads[0]
+    assert anthropic_payloads[0]["temperature"] == 0.2
+    cached_blocks = [b for b in anthropic_payloads[0]["system"] if "cache_control" in b]
+    assert len(cached_blocks) == 1 and cached_blocks[0]["text"] == "sys 5"
+
+    # Newer vLLM exposes `message.reasoning` instead of `reasoning_content`
+    vllm_client = LLMClient(
+        ModelEndpointConfig(
+            provider="vllm", model="Qwen/Qwen3-8B", base_url="http://vllm.local/v1"
+        ),
+        transport=_mock_transport(
+            lambda _: httpx.Response(
+                200,
+                json={
+                    "model": "Qwen/Qwen3-8B",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "reasoning": "New vLLM field",
+                                "content": "ok",
+                            }
+                        }
+                    ],
+                },
+            )
+        ),
+    )
+    v_resp = await vllm_client.complete([{"role": "user", "content": "hi"}])
+    assert v_resp.thinking == "New vLLM field"
+
+    # Ollama repair path sets native `"format": "json"` on /api/chat
+    ollama_payloads: list[dict[str, Any]] = []
+
+    def ol_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        ollama_payloads.append(body)
+        if len(ollama_payloads) == 1:
+            return httpx.Response(200, json={"message": {"content": "no json yet"}})
+        return httpx.Response(200, json={"message": {"content": '{"fixed": true}'}})
+
+    ol_client = LLMClient(
+        ModelEndpointConfig(provider="ollama", model="qwen3:8b", base_url="http://127.0.0.1:11434"),
+        transport=_mock_transport(ol_handler),
+    )
+    _, parsed = await ol_client.complete_json_with_repair([{"role": "user", "content": "hi"}])
+    assert parsed.payload == {"fixed": True}
+    assert "format" not in ollama_payloads[0]
+    assert ollama_payloads[1]["format"] == "json"
+    assert ollama_payloads[1]["think"] is False
+
+
+def test_audit_fixes_parser_trailing_prose_stray_brace_and_hesitation_precision() -> None:
+    # #5: Unclosed ===JSON=== block followed by trailing prose must still parse
+    resp_trailing = LLMResponse(
+        text='===JSON===\n{"answer": 42}\nHope that helps! Note: see section {1}.'
+    )
+    parsed_trailing = extract_thought_and_payload(resp_trailing)
+    assert parsed_trailing.parse_error is None
+    assert parsed_trailing.payload == {"answer": 42}
+
+    # #6: Stray unmatched `{` in prose before raw JSON object must not swallow valid JSON
+    resp_stray = LLMResponse(text='Set {x in domain\n{"answer": 7}')
+    parsed_stray = extract_thought_and_payload(resp_stray)
+    assert parsed_stray.parse_error is None
+    assert parsed_stray.payload == {"answer": 7}
+
+    # #10: Generic single word ("server") in speculative sentence must NOT flag grounded COMPUTED numeric claim
+    thinking = "I'm guessing server latency is roughly 50ms. Next let's verify server cost."
+    claims = [
+        ClaimNode(
+            id="C_cost",
+            text="Total server cost is $500.",
+            epistemic_tier=EpistemicTier.COMPUTED,
+            supported_by=["E1"],
+            owner_agent="spec_1",
+        )
+    ]
+    assert scan_thought_hesitation(thinking, claims) == []

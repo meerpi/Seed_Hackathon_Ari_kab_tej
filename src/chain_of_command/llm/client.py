@@ -23,6 +23,7 @@ _DEFAULT_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
 }
 _REASONING_MODEL_RE = re.compile(r"(?:^|/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)", re.IGNORECASE)
+_ANTHROPIC_NON_THINKING_RE = re.compile(r"claude-3-(?:haiku|opus|5-)", re.IGNORECASE)
 _RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 
@@ -154,22 +155,20 @@ class LLMClient:
                 temperature=temperature,
                 max_tokens=max_tokens,
                 thinking_mode=thinking_mode,
+                json_mode=json_mode,
             )
-            data = await self._post_with_retry(url, headers, payload)
-            return self._parse_ollama_response(data)
-
-        if provider == "anthropic":
+            parser = self._parse_ollama_response
+        elif provider == "anthropic":
             url, headers, payload = self._build_anthropic_request(
                 messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 thinking_mode=thinking_mode,
                 thinking_budget=thinking_budget,
+                json_mode=json_mode,
             )
-            data = await self._post_with_retry(url, headers, payload)
-            return self._parse_anthropic_response(data)
-
-        if provider == "gemini":
+            parser = self._parse_anthropic_response
+        elif provider == "gemini":
             url, headers, payload = self._build_gemini_request(
                 messages,
                 temperature=temperature,
@@ -178,19 +177,20 @@ class LLMClient:
                 thinking_budget=thinking_budget,
                 json_mode=json_mode,
             )
-            data = await self._post_with_retry(url, headers, payload)
-            return self._parse_gemini_response(data)
+            parser = self._parse_gemini_response
+        else:
+            url, headers, payload = self._build_openai_compat_request(
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                expect_logprobs=expect_logprobs,
+                thinking_mode=thinking_mode,
+                json_mode=json_mode,
+            )
+            parser = self._parse_openai_compat_response
 
-        url, headers, payload = self._build_openai_compat_request(
-            messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            expect_logprobs=expect_logprobs,
-            thinking_mode=thinking_mode,
-            json_mode=json_mode,
-        )
         data = await self._post_with_retry(url, headers, payload)
-        return self._parse_openai_compat_response(data)
+        return parser(data)
 
     async def _post_with_retry(
         self,
@@ -268,7 +268,7 @@ class LLMClient:
         first = choices[0] if choices else {}
         message = first.get("message") or {}
         raw_content = message.get("content") or ""
-        reasoning_content = message.get("reasoning_content")
+        reasoning_content = message.get("reasoning_content") or message.get("reasoning")
         thinking, cleaned_text = split_thinking(str(raw_content), reasoning_content)
 
         logprobs_content = None
@@ -294,6 +294,7 @@ class LLMClient:
         temperature: float,
         max_tokens: int,
         thinking_mode: ThinkingMode,
+        json_mode: bool = False,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         base = self._base_url()
         for suffix in ("/v1/chat/completions", "/v1", "/api/chat"):
@@ -313,6 +314,8 @@ class LLMClient:
         }
         if thinking_mode == "off":
             payload["think"] = False
+        if json_mode:
+            payload["format"] = "json"
         return url, headers, payload
 
     def _parse_ollama_response(self, data: Mapping[str, Any]) -> LLMResponse:
@@ -336,6 +339,7 @@ class LLMClient:
         max_tokens: int,
         thinking_mode: ThinkingMode,
         thinking_budget: int | None,
+        json_mode: bool = False,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         base = self._base_url()
         if base.endswith("/v1/messages"):
@@ -356,17 +360,18 @@ class LLMClient:
         chat_messages: list[dict[str, str]] = []
         for msg in messages:
             if msg.get("role") == "system":
-                system_blocks.append(
-                    {
-                        "type": "text",
-                        "text": msg.get("content", ""),
-                        "cache_control": {"type": "ephemeral"},
-                    }
-                )
+                system_blocks.append({"type": "text", "text": msg.get("content", "")})
             else:
                 chat_messages.append(
                     {"role": msg.get("role", "user"), "content": msg.get("content", "")}
                 )
+        if json_mode:
+            system_blocks.append({"type": "text", "text": "Output ONLY a valid JSON object."})
+        if system_blocks:
+            # Anthropic caps cache_control breakpoints at 4; marking the last block caches the whole prefix.
+            system_blocks[-1]["cache_control"] = {"type": "ephemeral"}
+        if not chat_messages:
+            chat_messages.append({"role": "user", "content": "Proceed."})
 
         payload: dict[str, Any] = {
             "model": self.endpoint.model,
@@ -377,7 +382,12 @@ class LLMClient:
         if system_blocks:
             payload["system"] = system_blocks
 
-        if thinking_mode != "off" and thinking_budget != 0:
+        supports_thinking = not _ANTHROPIC_NON_THINKING_RE.search(self.endpoint.model)
+        if (
+            thinking_mode != "off"
+            and thinking_budget != 0
+            and (thinking_budget is not None or supports_thinking)
+        ):
             budget = thinking_budget if thinking_budget is not None else 1024
             payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
             payload["temperature"] = (
