@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -432,3 +433,144 @@ def test_maker_red_flagging_and_first_to_ahead_by_k() -> None:
     assert json.loads(winner) == {"a": 1, "b": 2}
     with pytest.raises(ValueError):
         first_to_ahead_by_k(["a"], k=0)
+
+
+async def test_real_tcp_http_server_retries_and_fail_fast() -> None:
+    seen_requests: list[tuple[str, str, dict[str, Any]]] = []
+    call_count = 0
+
+    async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal call_count
+        call_count += 1
+        head_raw = await reader.readuntil(b"\r\n\r\n")
+        lines = head_raw.decode("utf-8").split("\r\n")
+        method, path, _ = lines[0].split(" ", 2)
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        length = int(headers.get("content-length", "0"))
+        body = json.loads((await reader.readexactly(length)).decode("utf-8")) if length else {}
+        seen_requests.append((method, path, body))
+
+        if call_count == 1:
+            resp_bytes = b'{"error": "temporary"}'
+            status = "503 Service Unavailable"
+        elif path == "/fail401/chat/completions":
+            resp_bytes = b'{"error": "unauthorized"}'
+            status = "401 Unauthorized"
+        else:
+            resp_bytes = json.dumps(
+                {
+                    "model": "Qwen/Qwen3-8B",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "reasoning_content": "TCP check.",
+                                "content": "{'status': 'ok',}",
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 6},
+                }
+            ).encode("utf-8")
+            status = "200 OK"
+
+        writer.write(
+            f"HTTP/1.1 {status}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(resp_bytes)}\r\n"
+            f"Connection: close\r\n\r\n".encode("ascii")
+            + resp_bytes
+        )
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        # 1) Real TCP roundtrip: 503 retries once -> 200 -> deterministic JSON repair skips extra LLM call
+        async with LLMClient(
+            ModelEndpointConfig(
+                provider="sglang",
+                model="Qwen/Qwen3-8B",
+                base_url=f"http://127.0.0.1:{port}/v1",
+                api_key="tok",
+            ),
+            retry_delay=0.01,
+        ) as client:
+            resp, parsed = await client.complete_json_with_repair(
+                [{"role": "user", "content": "ping"}],
+                thinking_mode="off",
+            )
+            assert len(seen_requests) == 2
+            assert seen_requests[1][1] == "/v1/chat/completions"
+            assert seen_requests[1][2]["chat_template_kwargs"] == {"enable_thinking": False}
+            assert resp.thinking == "TCP check."
+            assert parsed.payload == {"status": "ok"}
+
+        # 2) 401 fails fast on first attempt (no retry)
+        async with LLMClient(
+            ModelEndpointConfig(
+                provider="openai",
+                model="gpt-4.1",
+                base_url=f"http://127.0.0.1:{port}/fail401",
+                api_key="bad",
+            ),
+            retry_delay=0.01,
+        ) as bad_client:
+            before = call_count
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                await bad_client.complete([{"role": "user", "content": "hi"}], expect_logprobs=True)
+            assert exc_info.value.response.status_code == 401
+            assert call_count == before + 1
+            assert seen_requests[-1][2]["logprobs"] is True
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+def test_parser_handles_apostrophes_non_json_braces_and_scaled_decimal_hesitation() -> None:
+    prose = LLMResponse(
+        text='Here\'s what I found:\n{"ok": true}\nSide note: {not valid json at all}'
+    )
+    parsed = extract_thought_and_payload(prose)
+    assert parsed.parse_error is None
+    assert parsed.payload == {"ok": True}
+
+    thinking = "I'm guessing roughly 99.9% uptime and probably around $1.2M total cost."
+    claims = [
+        {"id": "C1", "text": "Service SLA reaches 99.9%.", "epistemic_tier": "DERIVED"},
+        {"id": "C2", "text": "Total cost is $1,200,000.", "epistemic_tier": "COMPUTED"},
+    ]
+    flags = scan_thought_hesitation(
+        thinking,
+        claims,
+        logprobs=[
+            {"token": "99.9", "logprob": -0.5, "top_logprobs": {"99.9": -0.5, "99.5": -0.7}},
+        ],
+    )
+    assert {f.node_id for f in flags} == {"C1", "C2"}
+
+
+def test_voting_edge_cases_and_fenced_ballot_canonicalization() -> None:
+    assert is_red_flagged(LLMResponse(text="   "), max_expected_tokens=50) == (True, "empty_output")
+    # output_tokens=0 falls back to len(text)//4 (>2.5 * 10 = 25 tokens -> >=104 chars)
+    flagged, reason = is_red_flagged(
+        LLMResponse(text='{"x": "' + "a" * 110 + '"}', output_tokens=0),
+        max_expected_tokens=10,
+    )
+    assert flagged is True and reason is not None and reason.startswith("excess_length")
+    assert is_red_flagged(
+        LLMResponse(text="I don't know the exact value."),
+        max_expected_tokens=50,
+        require_valid_payload=False,
+    ) == (True, "refusal")
+
+    winner = first_to_ahead_by_k(
+        ['```json\n{"b": 2, "a": 1.0}\n```', '{"a": 1, "b": 2.0}'],
+        k=2,
+    )
+    assert winner == '{"a":1,"b":2}'

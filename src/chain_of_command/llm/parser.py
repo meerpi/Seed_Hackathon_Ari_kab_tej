@@ -41,7 +41,9 @@ _HESITATION_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-_NUMBER_RE = re.compile(r"(?<!\w)(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?!\w)")
+_NUMBER_RE = re.compile(
+    r"(?<!\w)(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:(?=[kKmMbB](?!\w))|(?!\w))([kKmMbB])?"
+)
 _WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{3,}")
 _STOPWORDS = frozenset(
     {
@@ -226,6 +228,12 @@ def _extract_balanced_objects(text: str) -> list[str]:
     escaped = False
 
     for idx, ch in enumerate(text):
+        if depth == 0:
+            if ch == "{":
+                start = idx
+                depth = 1
+            continue
+
         if in_quote is not None:
             if escaped:
                 escaped = False
@@ -238,10 +246,8 @@ def _extract_balanced_objects(text: str) -> list[str]:
         if ch in {'"', "'"}:
             in_quote = ch
         elif ch == "{":
-            if depth == 0:
-                start = idx
             depth += 1
-        elif ch == "}" and depth > 0:
+        elif ch == "}":
             depth -= 1
             if depth == 0 and start is not None:
                 objs.append(text[start : idx + 1])
@@ -300,11 +306,16 @@ def extract_thought_and_payload(response: LLMResponse) -> ParsedOutput:
                 return ParsedOutput(reasoning=reasoning, thinking=thinking, payload=payload)
         return ParsedOutput(reasoning=reasoning, thinking=thinking, payload=None, parse_error=err)
 
+    last_obj_err: str | None = None
     for obj in reversed(_extract_balanced_objects(reasoning)):
         payload, err = _parse_json_dict(obj)
         if payload is not None:
             return ParsedOutput(reasoning=reasoning, thinking=thinking, payload=payload)
-        return ParsedOutput(reasoning=reasoning, thinking=thinking, payload=None, parse_error=err)
+        last_obj_err = last_obj_err or err
+    if last_obj_err is not None:
+        return ParsedOutput(
+            reasoning=reasoning, thinking=thinking, payload=None, parse_error=last_obj_err
+        )
 
     return ParsedOutput(
         reasoning=reasoning,
@@ -314,15 +325,25 @@ def extract_thought_and_payload(response: LLMResponse) -> ParsedOutput:
     )
 
 
+_SCALE_MULT = {"k": 1_000.0, "m": 1_000_000.0, "b": 1_000_000_000.0}
+
+
 def _norm_numbers(text: str) -> set[str]:
     nums: set[str] = set()
-    for raw in _NUMBER_RE.findall(text):
-        cleaned = raw.replace(",", "")
+    for match in _NUMBER_RE.finditer(text):
+        raw_num = match.group(0)
+        suffix = match.group(1)
+        if suffix:
+            raw_num = raw_num[:-1]
+        cleaned = raw_num.replace(",", "")
         try:
             val = float(cleaned)
         except ValueError:
             continue
         nums.add(str(int(val)) if val.is_integer() else f"{val:g}")
+        if suffix:
+            scaled = val * _SCALE_MULT[suffix.lower()]
+            nums.add(str(int(scaled)) if scaled.is_integer() else f"{scaled:g}")
     return nums
 
 
@@ -379,7 +400,7 @@ def scan_thought_hesitation(
     flags_by_node: dict[str, HesitationFlag] = {}
 
     if thinking and thinking.strip():
-        for clause in re.split(r"[.!?\n]+", thinking):
+        for clause in re.split(r"(?<=[.!?])\s+|\n+", thinking):
             snippet = clause.strip()
             if not snippet:
                 continue
