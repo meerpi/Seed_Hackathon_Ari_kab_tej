@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Mapping
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -70,11 +72,20 @@ def _gemini_thinking_config(
 def _parse_retry_after(header_value: str | None) -> float | None:
     if not header_value:
         return None
+    raw = header_value.strip()
     try:
-        delay = float(header_value.strip())
+        delay = float(raw)
+        return max(0.0, min(delay, 30.0))
     except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delay = (dt - datetime.now(UTC)).total_seconds()
+        return max(0.0, min(delay, 30.0))
+    except (TypeError, ValueError, OverflowError):
         return None
-    return max(0.0, min(delay, 5.0))
 
 
 def _join_thinking(*parts: str | None) -> str | None:

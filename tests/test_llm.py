@@ -867,3 +867,23 @@ async def test_audit3_repair_system_only_user_first_gemini_models_url_apostrophe
         ],
     )
     assert [f.node_id for f in unit_flags] == ["C_lat"]
+
+
+def test_parser_linear_on_unclosed_braces_and_retry_after_window() -> None:
+    import time
+
+    from chain_of_command.llm.client import _parse_retry_after
+
+    pathological = ("{unclosed " * 2500) + '{"ok": true}'
+    t0 = time.perf_counter()
+    parsed = extract_thought_and_payload(LLMResponse(text=pathological))
+    elapsed = time.perf_counter() - t0
+    assert parsed.payload == {"ok": True}
+    assert elapsed < 0.2
+
+    # Single-quoted JSON inside prose still parses cleanly alongside nested brace inside quotes
+    sq = extract_thought_and_payload(LLMResponse(text="Note: don't fail {'a': '}', 'b': 2}"))
+    assert sq.payload == {"a": "}", "b": 2}
+
+    assert _parse_retry_after("18") == 18.0
+    assert _parse_retry_after("120") == 30.0

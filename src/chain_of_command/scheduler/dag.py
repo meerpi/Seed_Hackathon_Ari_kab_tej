@@ -62,7 +62,7 @@ def _delta_node_ids(delta: GraphDelta) -> list[str]:
     return ids
 
 
-def _stale_owners(snapshot: GraphSnapshot) -> set[str]:
+def _owners_with_status(snapshot: GraphSnapshot, target_status: NodeStatus) -> set[str]:
     owners: set[str] = set()
     for coll in (
         snapshot.figures,
@@ -72,7 +72,7 @@ def _stale_owners(snapshot: GraphSnapshot) -> set[str]:
         snapshot.constraints,
     ):
         for node in coll:
-            if node.status == NodeStatus.STALE and node.owner_agent:
+            if node.status == target_status and node.owner_agent:
                 owners.add(node.owner_agent)
     return owners
 
@@ -178,14 +178,22 @@ class DAGScheduler:
                     self._profile.suffix_budget_tokens,
                 )
 
+                staged_raw = getattr(self._ws, "staged_patches", None)
+                agent_staged_before = (
+                    [
+                        p.model_copy(deep=True)
+                        for p in staged_raw
+                        if getattr(p, "agent_id", None) == task.assigned_agent
+                    ]
+                    if isinstance(staged_raw, list)
+                    else []
+                )
+
                 spec_res: SpecialistResult = await self._specialist.execute_task(
                     task,
                     static_prefix,
                     brief,
                 )
-                staged = getattr(self._ws, "staged_patches", None)
-                if isinstance(staged, list):
-                    await self._scadg.sync_patches(staged)
 
                 commit_res = await self._scadg.commit_delta(
                     spec_res.delta,
@@ -194,9 +202,16 @@ class DAGScheduler:
                 if not commit_res.accepted:
                     occ_retries += 1
                     if occ_retries <= 2 and not self._budget.exhausted():
+                        restore_fn = getattr(self._ws, "restore_agent_staged_patches", None)
+                        if callable(restore_fn):
+                            restore_fn(task.assigned_agent, agent_staged_before)
                         continue
                     # Fall back to un-versioned merge on final OCC retry
                     commit_res = await self._scadg.commit_delta(spec_res.delta)
+
+                staged = getattr(self._ws, "staged_patches", None)
+                if isinstance(staged, list):
+                    await self._scadg.sync_patches(staged)
 
                 stale_triggered_nodes.extend(commit_res.stale_node_ids)
                 if commit_res.collisions:
@@ -384,8 +399,9 @@ class DAGScheduler:
                     if cross_tickets:
                         await self._scadg.record_rejections(cross_tickets)
 
-                # Detect ATMS STALE invalidations or cross-wave conflicts hitting completed tasks
-                stale_agents = _stale_owners(snap_wave)
+                # Detect ATMS STALE/DISPUTED invalidations or cross-wave conflicts hitting completed tasks
+                stale_agents = _owners_with_status(snap_wave, NodeStatus.STALE)
+                disputed_agents = _owners_with_status(snap_wave, NodeStatus.DISPUTED)
                 owners_map = _owner_map(snap_wave)
                 conflict_agents = {
                     owners_map[tk.target_node_id]
@@ -396,7 +412,11 @@ class DAGScheduler:
                     t
                     for t in tasks
                     if t.status in {TaskStatus.VERIFIED, TaskStatus.BACKED_OFF}
-                    and (t.assigned_agent in stale_agents or t.assigned_agent in conflict_agents)
+                    and (
+                        t.assigned_agent in stale_agents
+                        or t.assigned_agent in disputed_agents
+                        or t.assigned_agent in conflict_agents
+                    )
                 ]
 
                 if affected_tasks:
@@ -413,14 +433,26 @@ class DAGScheduler:
                             "atms_invalidation",
                             {"affected_tasks": affected_ids, "wave": wave_idx},
                         )
-                    elif cross_tickets:
-                        await self._loop.apply_conformal_backoff(
-                            self._scadg,
-                            self._llm,
-                            self._det_gate,
-                            self._sandbox,
-                            cross_tickets,
-                        )
+                    else:
+                        if cross_tickets:
+                            await self._loop.apply_conformal_backoff(
+                                self._scadg,
+                                self._llm,
+                                self._det_gate,
+                                self._sandbox,
+                                cross_tickets,
+                            )
+                        disputed_tasks = [
+                            t
+                            for t in affected_tasks
+                            if t.assigned_agent in disputed_agents
+                            and t.status == TaskStatus.VERIFIED
+                        ]
+                        if disputed_tasks:
+                            for t in disputed_tasks:
+                                t.status = TaskStatus.BACKED_OFF
+                                self._bus.mark_exited(t.assigned_agent)
+                            await self._sync_state(tasks)
                 elif cross_tickets:
                     await self._loop.apply_conformal_backoff(
                         self._scadg,

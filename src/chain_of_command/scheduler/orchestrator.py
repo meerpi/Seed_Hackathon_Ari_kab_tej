@@ -130,6 +130,7 @@ class RunOrchestrator:
             )
         )
         active_ws = intake_ws
+        main_failed = False
 
         try:
             projector = PromptProjector(EPISTEMIC_CONSTITUTION, META_SKILLS)
@@ -293,6 +294,7 @@ class RunOrchestrator:
                 degraded_mode=budget.is_degraded_mode(),
             )
         except asyncio.CancelledError:
+            main_failed = True
             self._store.update_run_status(
                 status.model_copy(
                     update={
@@ -306,6 +308,7 @@ class RunOrchestrator:
             self._store.append_event(rid, "run_cancelled", {"run_id": rid})
             raise
         except Exception as exc:
+            main_failed = True
             self._store.update_run_status(
                 status.model_copy(
                     update={
@@ -319,12 +322,22 @@ class RunOrchestrator:
             self._store.append_event(rid, "run_failed", {"error": f"{type(exc).__name__}: {exc}"})
             raise
         finally:
-            await active_ws.flush_pending_commits()
+            cleanup_exc: BaseException | None = None
+            try:
+                await active_ws.flush_pending_commits()
+            except BaseException as exc:
+                cleanup_exc = exc
             active_ws.cleanup_overlays()
             sandbox.cleanup_all()
             if owns_llm and isinstance(llm, LLMClient):
-                await llm.aclose()
+                try:
+                    await llm.aclose()
+                except BaseException as exc:
+                    if cleanup_exc is None:
+                        cleanup_exc = exc
             self._store.flush_and_evict(rid)
+            if cleanup_exc is not None and not main_failed:
+                raise cleanup_exc
 
 
 __all__ = ["RunOrchestrator"]

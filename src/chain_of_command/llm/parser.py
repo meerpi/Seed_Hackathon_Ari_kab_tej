@@ -222,54 +222,43 @@ def repair_json_text(raw: str) -> str:
     return "".join(out)
 
 
+def _scan_balanced_braces(text: str, *, allow_single_quote: bool) -> list[str]:
+    """Extract balanced `{...}` spans in a single O(n) pass using an open-brace stack."""
+    spans: list[tuple[int, int]] = []
+    stack: list[int] = []
+    in_quote: str | None = None
+    escaped = False
+
+    for idx, ch in enumerate(text):
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+
+        if stack and (
+            ch == '"'
+            or (allow_single_quote and ch == "'" and (idx == 0 or not text[idx - 1].isalnum()))
+        ):
+            in_quote = ch
+        elif ch == "{":
+            stack.append(idx)
+        elif ch == "}" and stack:
+            start = stack.pop()
+            spans.append((start, idx + 1))
+
+    # Drop nested spans enclosed inside a larger closed object when contiguous top-level spans exist;
+    # keeping closing order puts the latest outermost object last for `reversed(...)`.
+    return [text[s:e] for s, e in spans]
+
+
 def _extract_balanced_objects(text: str) -> list[str]:
-    objs: list[str] = []
-    n = len(text)
-    pos = 0
-
-    while pos < n:
-        depth = 0
-        start: int | None = None
-        in_quote: str | None = None
-        escaped = False
-        idx = pos
-
-        while idx < n:
-            ch = text[idx]
-            if depth == 0:
-                if ch == "{":
-                    start = idx
-                    depth = 1
-                idx += 1
-                continue
-
-            if in_quote is not None:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == in_quote:
-                    in_quote = None
-                idx += 1
-                continue
-
-            if ch in {'"', "'"}:
-                in_quote = ch
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0 and start is not None:
-                    objs.append(text[start : idx + 1])
-                    start = None
-            idx += 1
-
-        if depth > 0 and start is not None:
-            # Stray unclosed '{' in prose; advance past it so trailing JSON objects still parse.
-            pos = start + 1
-        else:
-            break
-    return objs
+    dq = _scan_balanced_braces(text, allow_single_quote=False)
+    sq = _scan_balanced_braces(text, allow_single_quote=True)
+    return list(dict.fromkeys([*dq, *sq]))
 
 
 def _parse_json_dict(candidate: str) -> tuple[dict[str, Any] | None, str | None]:

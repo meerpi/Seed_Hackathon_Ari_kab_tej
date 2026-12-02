@@ -864,3 +864,182 @@ async def test_specialist_at_prefix_ref_coercion_and_monotonic_evidence_occ(
         expected_version=v0,
     )
     assert res.accepted is True
+
+
+@pytest.mark.asyncio
+async def test_audit_fixes_finally_cleanup_and_disputed_wave_barrier(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cleanup runs even if flush_pending_commits raises, and DISPUTED nodes mark VERIFIED tasks BACKED_OFF when budget exhausted."""
+    from chain_of_command.tools.workspace import WorkspaceTools
+
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    (ws_dir / "a.txt").write_text("x=1\n", encoding="utf-8")
+
+    cleaned_sandbox = False
+    cleaned_overlays = False
+
+    orig_sbx_clean = __import__(
+        "chain_of_command.tools.sandbox", fromlist=["PythonSandbox"]
+    ).PythonSandbox.cleanup_all
+    orig_ws_clean = WorkspaceTools.cleanup_overlays
+
+    def _spy_sbx(self: Any) -> None:
+        nonlocal cleaned_sandbox
+        cleaned_sandbox = True
+        orig_sbx_clean(self)
+
+    def _spy_ws(self: Any) -> None:
+        nonlocal cleaned_overlays
+        cleaned_overlays = True
+        orig_ws_clean(self)
+
+    async def _boom_flush(self: Any) -> None:
+        raise RuntimeError("background sqlite write boom")
+
+    monkeypatch.setattr("chain_of_command.tools.sandbox.PythonSandbox.cleanup_all", _spy_sbx)
+    monkeypatch.setattr(WorkspaceTools, "cleanup_overlays", _spy_ws)
+    monkeypatch.setattr(WorkspaceTools, "flush_pending_commits", _boom_flush)
+
+    cfg = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "openai",
+            "OPENAI_API_KEY": "sk-test",
+            "COC_DATA_DIR": str(tmp_path / "coc_fin"),
+        }
+    )
+    store = RunStore(tmp_path / "fin.db")
+
+    def _ok_resp(msgs: list[dict[str, str]], _tmode: ThinkingMode, _idx: int) -> str:
+        user_txt = "\n".join(m["content"] for m in msgs if m["role"] == "user")
+        if "Lead Architect" in user_txt:
+            return json.dumps(
+                {
+                    "decomposable": False,
+                    "rationale": "Single.",
+                    "prompt_facts": [{"id": "P1", "quote": "Do work."}],
+                    "tasks": [{"task_id": "T1", "title": "Do", "objective": "Do"}],
+                }
+            )
+        if "context-blind" in "\n".join(m["content"] for m in msgs if m["role"] == "system"):
+            return json.dumps({"tickets": []})
+        if "APPROVED SCADG SYNTHESIS OUTLINE" in user_txt:
+            return "All clear."
+        return json.dumps({"draft_text": "All clear.", "delta": {}})
+
+    orch = RunOrchestrator(cfg, store, llm_client=_RoutingScriptLLM(_ok_resp))
+    try:
+        with pytest.raises(RuntimeError, match="background sqlite write boom"):
+            await orch.run("Do work.", run_id="run_fin_err", workspace_path=ws_dir)
+        assert cleaned_sandbox is True
+        assert cleaned_overlays is True
+    finally:
+        store.close()
+
+    monkeypatch.undo()
+
+    # DISPUTED collision between sibling tasks under tight cascade/budget stops VERIFIED leak
+    store2 = RunStore(tmp_path / "disp.db")
+    cfg_tight = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "openai",
+            "OPENAI_API_KEY": "sk-test",
+            "COC_PROFILE": "low_mem",
+            "COC_DATA_DIR": str(tmp_path / "coc_disp"),
+        }
+    )
+    cfg_tight = cfg_tight.model_copy(
+        update={
+            "c_max": 0,
+            "profile": cfg_tight.profile.model_copy(update={"concurrency": 2}),
+        }
+    )
+
+    async def _disp_resp(msgs: list[dict[str, str]], _tmode: ThinkingMode, _idx: int) -> str:
+        user_txt = "\n".join(m["content"] for m in msgs if m["role"] == "user")
+        if "Lead Architect" in user_txt:
+            return json.dumps(
+                {
+                    "decomposable": True,
+                    "rationale": "Two equal-tier claims",
+                    "prompt_facts": [{"id": "P1", "quote": "Check metric $100 vs $200."}],
+                    "tasks": [
+                        {
+                            "task_id": "T1",
+                            "title": "Claim 1",
+                            "objective": "Emit F1",
+                            "meta_skill": "constraint_verifier",
+                        },
+                        {
+                            "task_id": "T2",
+                            "title": "Claim 2",
+                            "objective": "Emit F2 colliding with F1",
+                            "meta_skill": "constraint_verifier",
+                        },
+                    ],
+                }
+            )
+        if "context-blind" in "\n".join(m["content"] for m in msgs if m["role"] == "system"):
+            return json.dumps({"tickets": []})
+        if "APPROVED SCADG SYNTHESIS OUTLINE" in user_txt:
+            return "Disputed metric reported transparently."
+        if "TASK T1:" in user_txt:
+            return json.dumps(
+                {
+                    "draft_text": "Metric equals $100 (@P1).",
+                    "delta": {
+                        "figures": [
+                            {
+                                "id": "F1",
+                                "entity": "e",
+                                "metric": "m",
+                                "value": 100.0,
+                                "raw_text": "$100",
+                                "unit": "USD",
+                                "origin": "PROMPT",
+                                "source_ids": ["P1"],
+                            }
+                        ]
+                    },
+                }
+            )
+        # Wait until T1 reaches VERIFIED before T2 submits conflicting F2 (turning F1 DISPUTED).
+        for _ in range(50):
+            snap = store2.load_graph_snapshot("run_disp_1")
+            if snap and any(
+                t.task_id == "T1" and t.status == TaskStatus.VERIFIED for t in snap.tasks
+            ):
+                break
+            await asyncio.sleep(0.01)
+        return json.dumps(
+            {
+                "draft_text": "Metric equals $200 (@P1).",
+                "delta": {
+                    "figures": [
+                        {
+                            "id": "F2",
+                            "entity": "e",
+                            "metric": "m",
+                            "value": 200.0,
+                            "raw_text": "$200",
+                            "unit": "USD",
+                            "origin": "PROMPT",
+                            "source_ids": ["P1"],
+                        }
+                    ]
+                },
+            }
+        )
+
+    orch2 = RunOrchestrator(
+        cfg_tight,
+        store2,
+        llm_client=_RoutingScriptLLM(_disp_resp),  # type: ignore[arg-type] # reason: test async responder
+    )
+    try:
+        res2 = await orch2.run("Check metric.", run_id="run_disp_1")
+        assert all(t.status == TaskStatus.BACKED_OFF for t in res2.snapshot.tasks)
+    finally:
+        store2.close()
