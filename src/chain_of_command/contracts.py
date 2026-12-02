@@ -199,6 +199,7 @@ class SandboxProtocol(Protocol):
         checks: dict[str, str],
         scadg: SCADGProtocol,
         agent_id: str,
+        ro_workspace: Path | None = None,
     ) -> dict[str, SandboxResult]: ...
 
 

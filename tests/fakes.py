@@ -287,6 +287,7 @@ class FakeSandbox:
         checks: dict[str, str],
         scadg: Any,
         agent_id: str,
+        ro_workspace: Path | None = None,
     ) -> dict[str, SandboxResult]:
         return {
             key: SandboxResult(ok=True, stdout="True", duration_ms=1.0, peak_rss_mb=8.0)

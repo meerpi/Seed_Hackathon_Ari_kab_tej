@@ -183,7 +183,7 @@ class RunOrchestrator:
                 max_pair_exchanges=self._config.max_pair_exchanges,
                 enable_query_peer=self._config.profile.enable_query_peer,
             )
-            det_gate = DeterministicGate(sandbox)
+            det_gate = DeterministicGate(sandbox, workspace=active_ws)
             auditors = BlindAuditors(llm, projector, sandbox, budget, scadg=scadg)
             loop_controller = LoopController(
                 r_max=self._config.r_max,

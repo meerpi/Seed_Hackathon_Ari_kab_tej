@@ -1043,3 +1043,145 @@ async def test_audit_fixes_finally_cleanup_and_disputed_wave_barrier(
         assert all(t.status == TaskStatus.BACKED_OFF for t in res2.snapshot.tasks)
     finally:
         store2.close()
+
+
+@pytest.mark.asyncio
+async def test_dag_occ_retry_discards_aborted_attempt_staged_patch(tmp_path: Path) -> None:
+    """Finding #5 + #11: staged edits from an aborted OCC retry must NOT remain in staged_patches."""
+    from chain_of_command.graph.models import (
+        ClaimNode,
+        EpistemicTier,
+        ExecutionPlan,
+        FigureNode,
+        FigureOrigin,
+        GraphDelta,
+        NodeStatus,
+        PromptFactNode,
+        TaskNode,
+    )
+    from chain_of_command.graph.scadg import SCADGEngine
+    from chain_of_command.tools.workspace import WorkspaceTools
+
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    (ws_dir / "note.txt").write_text("init\n", encoding="utf-8")
+
+    cfg = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "openai",
+            "OPENAI_API_KEY": "sk-test",
+            "COC_DATA_DIR": str(tmp_path / "coc_occ_patch"),
+        }
+    )
+    store = RunStore(tmp_path / "occ_patch.db")
+    scadg = SCADGEngine("run_occ_patch", store=store)
+    p1 = PromptFactNode(id="P1", quote="Note rule.")
+    f_init = FigureNode(
+        id="F_init",
+        entity="e",
+        metric="m",
+        value=10.0,
+        raw_text="10",
+        unit="",
+        origin=FigureOrigin.PROMPT,
+        source_ids=["P1"],
+        owner_agent="spec_0",
+    )
+    await scadg.commit_delta(
+        GraphDelta(agent_id="lead", task_id="intake", prompt_facts=[p1], figures=[f_init])
+    )
+    task = TaskNode(
+        task_id="T_occ",
+        title="OCC Patch Task",
+        objective="Mutate then retry cleanly",
+        meta_skill="constraint_verifier",
+        assigned_agent="spec_1",
+        owner_globs=["note.txt"],
+    )
+    await scadg.sync_tasks([task])
+
+    ws = WorkspaceTools(ws_dir, scadg, owner_globs={"spec_1": ["note.txt"]}, run_id="run_occ_patch")
+    attempts = 0
+
+    class _OCCSpecialist:
+        async def execute_task(self, t: TaskNode, _sp: str, _b: str) -> Any:
+            nonlocal attempts
+            from chain_of_command.agents.specialist import SpecialistResult
+
+            attempts += 1
+            if attempts == 1:
+                # Stage a spurious patch, AND mark F_init STALE so OCC rejects this attempt!
+                ws.stage_file_edit(t.assigned_agent, "note.txt", "BAD_ATTEMPT\n")
+                await scadg.set_node_statuses({"F_init": NodeStatus.STALE})
+                return SpecialistResult(
+                    task_id=t.task_id,
+                    agent_id=t.assigned_agent,
+                    draft_text="First try.",
+                    delta=GraphDelta(
+                        agent_id=t.assigned_agent,
+                        task_id=t.task_id,
+                        claims=[
+                            ClaimNode(
+                                id="C_aborted",
+                                text="Depends on mutated F_init.",
+                                epistemic_tier=EpistemicTier.DERIVED,
+                                supported_by=["F_init"],
+                                owner_agent=t.assigned_agent,
+                            )
+                        ],
+                    ),
+                )
+            # Second attempt skips staging any file edit cleanly -> spurious BAD_ATTEMPT patch must be gone!
+            return SpecialistResult(
+                task_id=t.task_id,
+                agent_id=t.assigned_agent,
+                draft_text="Retry succeeded without editing file.",
+                delta=GraphDelta(agent_id=t.assigned_agent, task_id=t.task_id),
+            )
+
+    from chain_of_command.agents.auditors import BlindAuditors
+    from chain_of_command.agents.constitution import EPISTEMIC_CONSTITUTION, META_SKILLS
+    from chain_of_command.agents.det_gate import DeterministicGate
+    from chain_of_command.graph.projector import PromptProjector
+    from chain_of_command.messaging.bus import MessageBus
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from chain_of_command.scheduler.dag import DAGScheduler
+    from chain_of_command.scheduler.loop_control import LoopController
+    from chain_of_command.tools.sandbox import PythonSandbox
+
+    try:
+        projector = PromptProjector(EPISTEMIC_CONSTITUTION, META_SKILLS)
+        budget = BudgetGovernor(cfg.profile)
+        sbx = PythonSandbox()
+        bus = MessageBus("run_occ_patch", store, scadg=scadg)
+        bus.register("spec_1")
+        sched = DAGScheduler(
+            scadg=scadg,
+            store=store,
+            bus=bus,
+            specialist_runner=_OCCSpecialist(),  # type: ignore[arg-type] # reason: focused unit spy
+            det_gate=DeterministicGate(sbx, workspace=ws),
+            auditors=BlindAuditors(
+                _RoutingScriptLLM(lambda *_: '{"tickets": []}'), projector, sbx, budget, scadg=scadg
+            ),
+            loop_controller=LoopController(r_max=2, c_max=2, budget=budget),
+            projector=projector,
+            budget=budget,
+            llm=_RoutingScriptLLM(lambda *_: "{}"),
+            sandbox=sbx,
+            workspace=ws,
+            profile=cfg.profile,
+            run_id="run_occ_patch",
+        )
+        plan = ExecutionPlan(
+            run_id="run_occ_patch",
+            decomposable=False,
+            decomposability_rationale="Single.",
+            tasks=[task],
+            prompt_facts=[p1],
+        )
+        await sched.run(plan, "[STATIC PREFIX]")
+        assert attempts == 2
+        assert ws.staged_patches == []
+    finally:
+        store.close()

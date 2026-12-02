@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from chain_of_command.agents.det_gate import NumericMatcher
+from chain_of_command.agents.det_gate import NumericMatcher, strip_unbacked_tokens
 from chain_of_command.config import ProfileSettings
 from chain_of_command.contracts import (
     BudgetGovernorProtocol,
@@ -18,17 +18,6 @@ _AGENT_SCRUB_RE = re.compile(
     r"\b(?:spec|specialist|worker|agent)[_\-\s]?\d+\b|\[REDACTED_OWNER\]",
     re.IGNORECASE,
 )
-
-
-def _deterministic_strip_defects(text: str, matcher: NumericMatcher) -> str:
-    cleaned = text
-    for url in matcher.extract_urls(cleaned):
-        cleaned = cleaned.replace(url, "[unverified-url-removed]")
-    for qty in reversed(matcher.extract_quantities(cleaned)):
-        cleaned = (
-            cleaned[: qty.span_start] + "[unverified-figure-removed]" + cleaned[qty.span_end :]
-        )
-    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
 
 
 def _scrub_agent_identities(text: str, snapshot: GraphSnapshot) -> str:
@@ -134,7 +123,7 @@ class Synthesizer:
                 for tok in sorted(bad_tokens, key=len, reverse=True):
                     answer = answer.replace(tok, "[removed]")
             else:
-                answer = _deterministic_strip_defects(answer, self._matcher)
+                answer = strip_unbacked_tokens(answer, self._matcher)
             tickets = await self._det_gate.audit_synthesis_prose(snapshot, answer)
 
         if blind_output:
