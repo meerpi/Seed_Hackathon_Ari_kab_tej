@@ -43,10 +43,12 @@ def _get_canonical_lock(resolved_root: Path) -> asyncio.Lock:
 
 
 async def _await_yielded(value: Any) -> Any:
-    """Safely await a coroutine yield value, including bare None from asyncio.sleep(0)."""
+    """Safely await a coroutine yield value, including bare None and Futures from asyncio.to_thread."""
     if value is None:
         await asyncio.sleep(0)
         return None
+    if isinstance(value, asyncio.Future):
+        value._asyncio_future_blocking = False  # type: ignore[attr-defined] # reason: clear CPython Future blocking flag before re-awaiting yielded coroutine Future
     return await value
 
 

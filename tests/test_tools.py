@@ -525,3 +525,29 @@ async def test_audit_hardening_sandbox_escapes_web_cgnat_searxng_and_workspace_e
     ws.read_file("doc.txt")
     with pytest.raises(RuntimeError, match="sqlite disk full"):
         await ws.flush_pending_commits()
+
+
+@pytest.mark.asyncio
+async def test_workspace_read_file_commits_to_sqlite_backed_scadg_without_future_error(
+    tmp_path: Path,
+) -> None:
+    """Real SCADGEngine(store=RunStore) yields asyncio.Future via to_thread during commit_delta."""
+    from chain_of_command.graph.scadg import SCADGEngine
+    from chain_of_command.graph.store import RunStore
+
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    (ws_dir / "costs.txt").write_text("base=75000\n", encoding="utf-8")
+
+    store = RunStore(tmp_path / "ws_future.db")
+    try:
+        scadg = SCADGEngine("run_ws_future", store=store)
+        ws = WorkspaceTools(ws_dir, scadg)
+        ev, excerpt = ws.read_file("costs.txt")
+        await ws.flush_pending_commits()
+        assert excerpt == "base=75000"
+        loaded = store.load_graph_snapshot("run_ws_future")
+        assert loaded is not None
+        assert any(node.id == ev.id for node in loaded.evidence)
+    finally:
+        store.close()
