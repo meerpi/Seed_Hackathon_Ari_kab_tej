@@ -26,6 +26,9 @@ from chain_of_command.graph.models import (
     GraphSnapshot,
     NodeStatus,
     PromptFactNode,
+    RejectionTicket,
+    StagedPatch,
+    TaskNode,
 )
 
 _ORIGIN_PRIORITY: dict[FigureOrigin, int] = {
@@ -305,6 +308,85 @@ class SCADGEngine:
             snap_copy = self._snapshot.model_copy(deep=True)
             await asyncio.to_thread(self._store.save_graph_snapshot, snap_copy)
 
+    async def sync_tasks(self, tasks: list[TaskNode]) -> None:
+        """Update DAG task statuses in the active snapshot and persist."""
+        async with self._lock:
+            self._snapshot.tasks = [t.model_copy(deep=True) for t in tasks]
+            await self._persist_snapshot()
+
+    async def record_rejections(self, tickets: list[RejectionTicket]) -> None:
+        """Append unique rejection tickets to snapshot audit history and persist."""
+        if not tickets:
+            return
+        async with self._lock:
+            seen = {t.ticket_id for t in self._snapshot.rejections}
+            added = False
+            for t in tickets:
+                if t.ticket_id not in seen:
+                    self._snapshot.rejections.append(t.model_copy(deep=True))
+                    seen.add(t.ticket_id)
+                    added = True
+            if added:
+                await self._persist_snapshot()
+
+    async def sync_patches(self, patches: list[StagedPatch]) -> None:
+        """Synchronize staged/applied workspace patches into snapshot and persist."""
+        async with self._lock:
+            self._snapshot.patches = [p.model_copy(deep=True) for p in patches]
+            await self._persist_snapshot()
+
+    async def set_node_statuses(
+        self,
+        updates: dict[str, NodeStatus],
+        *,
+        parametric_verified_ids: set[str] | None = None,
+    ) -> list[str]:
+        """Update statuses (and optional EVSE tier promotions) cleanly with ATMS semantics."""
+        if not updates and not parametric_verified_ids:
+            return []
+        async with self._lock:
+            pv_ids = parametric_verified_ids or set()
+            next_version = self._snapshot.version + 1
+            mutated_roots: list[str] = []
+            changed_any = False
+
+            for node in iter_snapshot_nodes(self._snapshot):
+                nid = getattr(node, "id", None)
+                if not isinstance(nid, str):
+                    continue
+                old_snap = node.model_copy(deep=True) if hasattr(node, "model_copy") else None
+                target_status = updates.get(nid)
+                if (
+                    target_status is not None
+                    and hasattr(node, "status")
+                    and node.status != target_status
+                ):
+                    node.status = target_status
+                    changed_any = True
+                if (
+                    nid in pv_ids
+                    and isinstance(node, ClaimNode)
+                    and node.epistemic_tier == EpistemicTier.PARAMETRIC_PROPOSED
+                ):
+                    node.epistemic_tier = EpistemicTier.PARAMETRIC_VERIFIED
+                    changed_any = True
+                if old_snap is not None and old_snap != node:
+                    if not _is_benign_promotion(old_snap, node):
+                        mutated_roots.append(nid)
+                        self._node_versions[nid] = next_version
+
+            stale_ids: list[str] = []
+            if changed_any:
+                self._snapshot.version = next_version
+                if mutated_roots:
+                    stale_ids = self._invalidate_bfs(
+                        mutated_roots,
+                        reason="Upstream node rejected or downgraded",
+                        bump_version=False,
+                    )
+                await self._persist_snapshot()
+            return stale_ids
+
     async def commit_delta(
         self,
         delta: GraphDelta,
@@ -318,6 +400,10 @@ class SCADGEngine:
             if expected_version is not None and expected_version < curr_version:
                 for dep_id in self._collect_external_dependencies(delta, incoming_ids):
                     node = self._find_node(dep_id)
+                    if isinstance(node, EvidenceNode):
+                        # EvidenceNodes are append-only (`allow_update=False`, status=None); citing newly
+                        # executed tool evidence created during this specialist turn is monotonic, not a conflict.
+                        continue
                     dep_ver = self._node_versions.get(dep_id, 0)
                     status = getattr(node, "status", None) if node is not None else None
                     if dep_ver > expected_version or status in {

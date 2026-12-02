@@ -1,0 +1,330 @@
+"""Top-level multi-agent runtime coordinator implementing `OrchestratorProtocol`."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+from chain_of_command.agents.auditors import BlindAuditors
+from chain_of_command.agents.constitution import EPISTEMIC_CONSTITUTION, META_SKILLS
+from chain_of_command.agents.det_gate import DeterministicGate
+from chain_of_command.agents.lead import LeadArchitect
+from chain_of_command.agents.specialist import SpecialistRunner
+from chain_of_command.agents.synthesizer import Synthesizer
+from chain_of_command.config import RuntimeConfig
+from chain_of_command.contracts import (
+    LLMClientProtocol,
+    ProgressCallback,
+    RunStoreProtocol,
+    WebToolsProtocol,
+)
+from chain_of_command.graph.models import GraphDelta, RunResult, RunState, RunStatus
+from chain_of_command.graph.projector import PromptProjector
+from chain_of_command.graph.scadg import SCADGEngine
+from chain_of_command.llm.client import LLMClient
+from chain_of_command.messaging.bus import MessageBus
+from chain_of_command.scheduler.budget import BudgetGovernor
+from chain_of_command.scheduler.dag import DAGScheduler
+from chain_of_command.scheduler.loop_control import LoopController
+from chain_of_command.tools.sandbox import PythonSandbox
+from chain_of_command.tools.web_search import WebTools
+from chain_of_command.tools.workspace import WorkspaceTools
+
+
+async def _emit_progress(cb: ProgressCallback | None, progress: float, phase: str) -> None:
+    if cb is None:
+        return
+    res = cb(progress, phase)
+    if asyncio.iscoroutine(res):
+        await res
+
+
+class RunOrchestrator:
+    """Top-level per-run lifecycle coordinator satisfying frozen `OrchestratorProtocol`."""
+
+    def __init__(
+        self,
+        config: RuntimeConfig,
+        store: RunStoreProtocol,
+        *,
+        llm_client: LLMClientProtocol | None = None,
+        web_tools: WebToolsProtocol | None = None,
+    ) -> None:
+        self._config = config
+        self._store = store
+        self._injected_llm = llm_client
+        self._injected_web = web_tools
+
+    async def run(
+        self,
+        prompt: str,
+        *,
+        run_id: str | None = None,
+        workspace_path: Path | None = None,
+        apply_patches: bool = True,
+        blind_output: bool = True,
+        progress_cb: ProgressCallback | None = None,
+    ) -> RunResult:
+        """Execute the full Chain of Command pipeline for `prompt` cleanly under `run_id`."""
+        rid = run_id or f"run_{uuid.uuid4().hex[:12]}"
+        scadg = SCADGEngine(rid, store=self._store)
+
+        # Validate workspace path jail upfront before inserting RunStore rows.
+        intake_ws = WorkspaceTools(
+            jail_root=workspace_path,
+            scadg=scadg,
+            owner_globs=None,
+            run_id=rid,
+            server_workspace_root=self._config.workspace_root,
+            default_agent_id="lead",
+        )
+        workspace_listing: list[str] | None = (
+            intake_ws.list_files() if intake_ws.jail_root is not None else None
+        )
+
+        started_at = datetime.now(UTC)
+        status = RunStatus(
+            run_id=rid,
+            run_type="team",
+            state=RunState.PLANNING,
+            profile=self._config.profile.name,
+            model=self._config.endpoint.model,
+            progress=0.05,
+            phase="planning",
+            started_at=started_at,
+        )
+        if self._store.get_run_status(rid) is None:
+            self._store.create_run(status, prompt)
+        else:
+            self._store.update_run_status(status)
+        self._store.append_event(
+            rid,
+            "run_started",
+            {
+                "run_type": "team",
+                "model": self._config.endpoint.model,
+                "profile": self._config.profile.name,
+            },
+        )
+        await _emit_progress(progress_cb, 0.05, "planning")
+
+        sandbox = PythonSandbox.from_profile(
+            self._config.profile,
+            timeout_sec=self._config.sandbox_timeout_sec,
+        )
+        owns_llm = self._injected_llm is None
+        llm: LLMClientProtocol = (
+            self._injected_llm
+            if self._injected_llm is not None
+            else LLMClient(self._config.endpoint)
+        )
+        web: WebToolsProtocol = (
+            self._injected_web
+            if self._injected_web is not None
+            else WebTools(
+                enabled=self._config.enable_web_search,
+                provider=self._config.web_search_provider,
+                agent_id="team_web",
+            )
+        )
+        active_ws = intake_ws
+
+        try:
+            projector = PromptProjector(EPISTEMIC_CONSTITUTION, META_SKILLS)
+            budget = BudgetGovernor(self._config.profile)
+            lead = LeadArchitect(llm, projector, budget, self._config.profile)
+
+            plan, static_prefix = await lead.plan_run(
+                prompt,
+                run_id=rid,
+                workspace_listing=workspace_listing,
+            )
+            await scadg.commit_delta(
+                GraphDelta(
+                    agent_id="lead",
+                    task_id="intake",
+                    prompt_facts=plan.prompt_facts,
+                    constraints=plan.constraints,
+                )
+            )
+            await scadg.sync_tasks(plan.tasks)
+            self._store.append_event(
+                rid,
+                "plan_compiled",
+                {
+                    "decomposable": plan.decomposable,
+                    "task_count": len(plan.tasks),
+                    "invariants": len(plan.global_invariants),
+                },
+            )
+
+            any_globs = any(bool(t.owner_globs) for t in plan.tasks)
+            owner_globs = (
+                {t.assigned_agent: list(t.owner_globs) for t in plan.tasks} if any_globs else None
+            )
+            active_ws = WorkspaceTools(
+                jail_root=intake_ws.jail_root,
+                scadg=scadg,
+                owner_globs=owner_globs,
+                run_id=rid,
+                server_workspace_root=self._config.workspace_root,
+                default_agent_id="team",
+            )
+
+            bus = MessageBus(
+                rid,
+                self._store,
+                scadg=scadg,
+                query_timeout_sec=self._config.query_timeout_sec,
+                max_hops=self._config.max_hops,
+                max_pair_exchanges=self._config.max_pair_exchanges,
+                enable_query_peer=self._config.profile.enable_query_peer,
+            )
+            det_gate = DeterministicGate(sandbox)
+            auditors = BlindAuditors(llm, projector, sandbox, budget, scadg=scadg)
+            loop_controller = LoopController(
+                r_max=self._config.r_max,
+                c_max=self._config.c_max,
+                budget=budget,
+            )
+            specialist = SpecialistRunner(
+                llm=llm,
+                scadg=scadg,
+                bus=bus,
+                workspace=active_ws,
+                sandbox=sandbox,
+                web=web,
+                budget=budget,
+                profile=self._config.profile,
+                run_id=rid,
+                workspace_enabled=active_ws.jail_root is not None,
+                web_enabled=self._config.enable_web_search,
+            )
+
+            status = status.model_copy(
+                update={"state": RunState.RUNNING, "progress": 0.15, "phase": "executing_dag"}
+            )
+            self._store.update_run_status(status)
+            await _emit_progress(progress_cb, 0.15, "executing_dag")
+
+            scheduler = DAGScheduler(
+                scadg=scadg,
+                store=self._store,
+                bus=bus,
+                specialist_runner=specialist,
+                det_gate=det_gate,
+                auditors=auditors,
+                loop_controller=loop_controller,
+                projector=projector,
+                budget=budget,
+                llm=llm,
+                sandbox=sandbox,
+                workspace=active_ws,
+                profile=self._config.profile,
+                run_id=rid,
+            )
+            await scheduler.run(plan, static_prefix, progress_cb=progress_cb)
+
+            applied_patches: list[str] = []
+            if apply_patches and active_ws.staged_patches:
+                applied_patches = await active_ws.apply_run_patches(rid, self._store)
+                await scadg.sync_patches(active_ws.staged_patches)
+                await _emit_progress(progress_cb, 0.82, "patches_applied")
+
+            status = status.model_copy(
+                update={
+                    "state": RunState.SYNTHESIZING,
+                    "progress": 0.85,
+                    "phase": "synthesizing",
+                    "llm_calls": budget.calls_used,
+                    "input_tokens": budget.tokens_in,
+                    "output_tokens": budget.tokens_out,
+                }
+            )
+            self._store.update_run_status(status)
+            await _emit_progress(progress_cb, 0.85, "synthesizing")
+
+            synthesizer = Synthesizer(llm, projector, det_gate, budget, self._config.profile)
+            final_snap = scadg.get_snapshot()
+            final_answer, _post_tickets = await synthesizer.compile_final_answer(
+                static_prefix,
+                final_snap,
+                blind_output=blind_output,
+            )
+            self._store.append_event(
+                rid,
+                "synthesis_completed",
+                {"final_answer": final_answer, "length": len(final_answer)},
+            )
+
+            final_status = status.model_copy(
+                update={
+                    "state": RunState.COMPLETED,
+                    "progress": 1.0,
+                    "phase": "completed",
+                    "llm_calls": budget.calls_used,
+                    "input_tokens": budget.tokens_in,
+                    "output_tokens": budget.tokens_out,
+                    "finished_at": datetime.now(UTC),
+                }
+            )
+            self._store.update_run_status(final_status)
+            self._store.append_event(
+                rid,
+                "run_completed",
+                {
+                    "run_type": "team",
+                    "prompt": prompt,
+                    "final_answer": final_answer,
+                    "applied_patches": applied_patches,
+                    "degraded_mode": budget.is_degraded_mode(),
+                },
+            )
+            await _emit_progress(progress_cb, 1.0, "completed")
+            return RunResult(
+                run_id=rid,
+                status=final_status,
+                final_answer=final_answer,
+                snapshot=scadg.get_snapshot(),
+                applied_patches=applied_patches,
+                blind_output=blind_output,
+                degraded_mode=budget.is_degraded_mode(),
+            )
+        except asyncio.CancelledError:
+            self._store.update_run_status(
+                status.model_copy(
+                    update={
+                        "state": RunState.CANCELLED,
+                        "phase": "cancelled",
+                        "finished_at": datetime.now(UTC),
+                        "error": "Run cancelled",
+                    }
+                )
+            )
+            self._store.append_event(rid, "run_cancelled", {"run_id": rid})
+            raise
+        except Exception as exc:
+            self._store.update_run_status(
+                status.model_copy(
+                    update={
+                        "state": RunState.FAILED,
+                        "phase": "failed",
+                        "finished_at": datetime.now(UTC),
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+            )
+            self._store.append_event(rid, "run_failed", {"error": f"{type(exc).__name__}: {exc}"})
+            raise
+        finally:
+            await active_ws.flush_pending_commits()
+            active_ws.cleanup_overlays()
+            sandbox.cleanup_all()
+            if owns_llm and isinstance(llm, LLMClient):
+                await llm.aclose()
+            self._store.flush_and_evict(rid)
+
+
+__all__ = ["RunOrchestrator"]
