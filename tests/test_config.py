@@ -169,6 +169,13 @@ def test_provider_switch_clears_base_url_picks_provider_model_and_validates_bool
     assert ant_env.endpoint.model != "gpt-4.1-mini"
     assert ant_env.endpoint.model.startswith("claude-")
 
+    # Gemini defaults to active free-tier successor (not deprecated gemini-2.5-flash) and detects standard profile
+    gem_env = resolve_config(env={"GEMINI_API_KEY": "k"})
+    assert gem_env.endpoint.provider == "gemini"
+    assert gem_env.endpoint.model == "gemini-3.5-flash-lite"
+    assert gem_env.profile.name == "standard"
+    assert detect_profile(None, "gemini-4-hydrogen", provider="gemini") == "standard"
+
     # OLLAMA_HOST in ambient shell must not leak into explicit openai provider
     oa_env = resolve_config(
         env={"COC_LLM_PROVIDER": "openai", "OLLAMA_HOST": "http://127.0.0.1:11434"}

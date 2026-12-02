@@ -30,7 +30,7 @@ _LOCAL_HOST_HINTS = ("127.0.0.1", "localhost", "0.0.0.0", "[::1]", ":11434")
 _DEFAULT_MODELS: dict[str, str] = {
     "openai": "gpt-4.1-mini",
     "anthropic": "claude-sonnet-4-5",
-    "gemini": "gemini-2.5-flash",
+    "gemini": "gemini-3.5-flash-lite",
     "openrouter": "openai/gpt-4.1-mini",
     "ollama": "qwen2.5:7b-instruct",
     "vllm": "Qwen/Qwen2.5-7B-Instruct",

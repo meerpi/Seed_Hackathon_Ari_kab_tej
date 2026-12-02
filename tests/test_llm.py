@@ -819,6 +819,35 @@ async def test_audit3_repair_system_only_user_first_gemini_models_url_apostrophe
         "includeThoughts": True,
     }
 
+    # Gemini 3.x/4 models must emit thinkingLevel instead of deprecated thinkingBudget
+    gem34_cases: list[tuple[str, Any, int | None, dict[str, Any]]] = [
+        ("gemini-3.5-flash-lite", "off", None, {"thinkingLevel": "minimal"}),
+        ("gemini-3.5-flash-lite", "default", None, {"includeThoughts": True}),
+        ("gemini-4-hydrogen", "off", None, {"thinkingLevel": "low"}),
+        ("gemini-4-hydrogen", "low", None, {"thinkingLevel": "low", "includeThoughts": True}),
+        ("gemini-4-hydrogen", "default", 9000, {"thinkingLevel": "high", "includeThoughts": True}),
+        ("gemini-3.8-flash", "default", None, {"includeThoughts": True}),
+    ]
+    for gem_model, t_mode, t_budget, expected_cfg in gem34_cases:
+        seen_bodies: list[dict[str, Any]] = []
+        async with LLMClient(
+            ModelEndpointConfig(provider="gemini", model=gem_model, api_key="k"),
+            transport=_mock_transport(
+                lambda r, store=seen_bodies: (
+                    store.append(json.loads(r.content.decode())),
+                    httpx.Response(
+                        200, json={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+                    ),
+                )[1]
+            ),
+        ) as g34:
+            await g34.complete(
+                [{"role": "user", "content": "hi"}],
+                thinking_mode=t_mode,
+                thinking_budget=t_budget,
+            )
+        assert seen_bodies[0]["generationConfig"]["thinkingConfig"] == expected_cfg
+
     # 2. repair_json_text must clean \' inside double-quoted JSON strings
     raw_escaped = r'{"text": "don\'t fail on escaped apostrophes"}'
     assert json.loads(repair_json_text(raw_escaped)) == {

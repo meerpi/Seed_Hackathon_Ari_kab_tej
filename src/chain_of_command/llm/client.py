@@ -24,7 +24,47 @@ _DEFAULT_URLS: dict[str, str] = {
 }
 _REASONING_MODEL_RE = re.compile(r"(?:^|/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)", re.IGNORECASE)
 _ANTHROPIC_NON_THINKING_RE = re.compile(r"claude-3-(?:haiku|opus|5-)", re.IGNORECASE)
+_GEMINI_LEVEL_MODEL_RE = re.compile(
+    r"gemini-(?:3|4)(?:[.\-]|$)|(?:flash|pro)-latest|gemini-omni",
+    re.IGNORECASE,
+)
 _RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def _gemini_thinking_config(
+    model: str,
+    *,
+    thinking_mode: ThinkingMode,
+    thinking_budget: int | None,
+) -> dict[str, Any] | None:
+    """Build generationConfig.thinkingConfig respecting 2.5 (budget) vs 3.x/4 (level)."""
+    lowered = model.strip().lower()
+    if "-tts" in lowered:
+        return None
+    if _GEMINI_LEVEL_MODEL_RE.search(lowered):
+        off_level = "minimal" if "flash-lite" in lowered else "low"
+        if thinking_mode == "off" or thinking_budget == 0:
+            return {"thinkingLevel": off_level}
+        if thinking_budget is not None:
+            level = (
+                "low"
+                if thinking_budget <= 2048
+                else ("medium" if thinking_budget <= 8192 else "high")
+            )
+            return {"thinkingLevel": level, "includeThoughts": True}
+        if thinking_mode == "low":
+            return {"thinkingLevel": "low", "includeThoughts": True}
+        return {"includeThoughts": True}
+
+    if thinking_mode == "off" or thinking_budget == 0:
+        return {"thinkingBudget": 0}
+    if thinking_budget is not None:
+        return {"thinkingBudget": thinking_budget, "includeThoughts": True}
+    if thinking_mode == "low":
+        return {"thinkingBudget": 1024, "includeThoughts": True}
+    if any(tag in lowered for tag in ("2.5", "thinking")):
+        return {"includeThoughts": True}
+    return None
 
 
 def _parse_retry_after(header_value: str | None) -> float | None:
@@ -483,17 +523,13 @@ class LLMClient:
         }
         if json_mode:
             gen_config["responseMimeType"] = "application/json"
-        if thinking_mode == "off" or thinking_budget == 0:
-            gen_config["thinkingConfig"] = {"thinkingBudget": 0}
-        elif thinking_budget is not None:
-            gen_config["thinkingConfig"] = {
-                "thinkingBudget": thinking_budget,
-                "includeThoughts": True,
-            }
-        elif thinking_mode == "low":
-            gen_config["thinkingConfig"] = {"thinkingBudget": 1024, "includeThoughts": True}
-        elif any(tag in self.endpoint.model.lower() for tag in ("2.5", "3.", "-3-", "thinking")):
-            gen_config["thinkingConfig"] = {"includeThoughts": True}
+        thinking_cfg = _gemini_thinking_config(
+            self.endpoint.model,
+            thinking_mode=thinking_mode,
+            thinking_budget=thinking_budget,
+        )
+        if thinking_cfg is not None:
+            gen_config["thinkingConfig"] = thinking_cfg
 
         payload: dict[str, Any] = {
             "contents": contents,
