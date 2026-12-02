@@ -413,3 +413,46 @@ def test_compile_synthesis_outline_approved_only_and_owner_free() -> None:
     assert "conditional_on" in outline.lower() or "CONDITIONAL_ON" in outline
     assert "https://example.org/spec" in outline
     assert "https://docs.example.org/ref" in outline
+
+
+def test_audit3_oversized_section_item_does_not_drop_subsequent_sections() -> None:
+    projector = PromptProjector(EPISTEMIC_CONSTITUTION, META_SKILLS)
+    snapshot = GraphSnapshot(
+        run_id="run_skip_overflow",
+        constraints=[
+            ConstraintNode(
+                id="K_huge",
+                description="Very verbose invariant " + ("x" * 2600),
+                expression_py="x > 0",
+            )
+        ],
+        claims=[
+            ClaimNode(
+                id="C_kept",
+                text="Verified compact claim survives.",
+                epistemic_tier=EpistemicTier.SOURCE_VERIFIED,
+                supported_by=["E1"],
+                owner_agent="spec_other",
+                status=NodeStatus.VERIFIED,
+            )
+        ],
+        evidence=[
+            EvidenceNode(
+                id="E1",
+                source_type=EvidenceSourceType.FILE,
+                locator="data.csv:1",
+                quote_or_stdout="ok",
+            )
+        ],
+    )
+    task = TaskNode(
+        task_id="T_fit",
+        title="Verify claims",
+        objective="Check verified claim.",
+        meta_skill="quantitative_modeler",
+        assigned_agent="spec_1",
+    )
+    brief = projector.compile_worker_brief(snapshot, task, suffix_budget_tokens=700)
+    assert projector.estimate_tokens(brief) <= 700
+    assert "C_kept" in brief
+    assert "E1" in brief

@@ -21,6 +21,7 @@ from chain_of_command.graph.models import (
     PromptFactNode,
     TaskNode,
 )
+from chain_of_command.graph.scadg import iter_snapshot_nodes
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'\)\]\},;]+", re.IGNORECASE)
 _INACTIVE_BRIEF_STATUSES = frozenset({NodeStatus.REJECTED, NodeStatus.SUPERSEDED, NodeStatus.STALE})
@@ -113,19 +114,19 @@ def _fit_within_chars(header: str, sections: list[tuple[str, list[str]]], max_ch
             continue
         sec_head = f"\n\n{title}:"
         if used + len(sec_head) + 2 > max_chars:
-            break
+            continue
         sec_lines = [sec_head]
         sec_len = len(sec_head)
         added_item = False
         for item in items:
             line = f"\n- {item}"
             if used + sec_len + len(line) > max_chars:
-                break
+                continue
             sec_lines.append(line)
             sec_len += len(line)
             added_item = True
         if not added_item:
-            break
+            continue
         chunks.extend(sec_lines)
         used += sec_len
     return "".join(chunks)
@@ -303,18 +304,7 @@ class PromptProjector:
         target_node_ids: list[str],
     ) -> str:
         """Build MARCH context-blind audit slice with zero worker identities or task prose."""
-        node_map: dict[str, Any] = {}
-        for coll in (
-            snapshot.prompt_facts,
-            snapshot.evidence,
-            snapshot.figures,
-            snapshot.assumptions,
-            snapshot.claims,
-            snapshot.decisions,
-            snapshot.constraints,
-        ):
-            for item in coll:
-                node_map[item.id] = item
+        node_map: dict[str, Any] = {item.id: item for item in iter_snapshot_nodes(snapshot)}
 
         target_set = set(target_node_ids)
         # Expand upstream citations transitively so audits see exact supporting spans.

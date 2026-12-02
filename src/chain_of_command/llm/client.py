@@ -385,8 +385,8 @@ class LLMClient:
         if system_blocks:
             # Anthropic caps cache_control breakpoints at 4; marking the last block caches the whole prefix.
             system_blocks[-1]["cache_control"] = {"type": "ephemeral"}
-        if not chat_messages:
-            chat_messages.append({"role": "user", "content": "Proceed."})
+        if not chat_messages or chat_messages[0]["role"] != "user":
+            chat_messages.insert(0, {"role": "user", "content": "Proceed."})
 
         payload: dict[str, Any] = {
             "model": self.endpoint.model,
@@ -450,11 +450,12 @@ class LLMClient:
         json_mode: bool,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         base = self._base_url()
-        url = (
-            base
-            if base.endswith(":generateContent")
-            else f"{base}/models/{self.endpoint.model}:generateContent"
-        )
+        if base.endswith(":generateContent"):
+            url = base
+        elif base.endswith("/models"):
+            url = f"{base}/{self.endpoint.model}:generateContent"
+        else:
+            url = f"{base}/models/{self.endpoint.model}:generateContent"
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.endpoint.api_key:
             headers["x-goog-api-key"] = self.endpoint.api_key
@@ -467,14 +468,14 @@ class LLMClient:
             if role == "system":
                 system_parts.append({"text": content})
             else:
-                contents.append(
-                    {
-                        "role": "model" if role == "assistant" else "user",
-                        "parts": [{"text": content}],
-                    }
-                )
-        if not contents:
-            contents.append({"role": "user", "parts": [{"text": "Proceed."}]})
+                gem_role = "model" if role == "assistant" else "user"
+                part_text = content or "(empty)"
+                if contents and contents[-1]["role"] == gem_role:
+                    contents[-1]["parts"].append({"text": part_text})
+                else:
+                    contents.append({"role": gem_role, "parts": [{"text": part_text}]})
+        if not contents or contents[0]["role"] != "user":
+            contents.insert(0, {"role": "user", "parts": [{"text": "Proceed."}]})
 
         gen_config: dict[str, Any] = {
             "temperature": temperature,
@@ -482,12 +483,17 @@ class LLMClient:
         }
         if json_mode:
             gen_config["responseMimeType"] = "application/json"
-        if thinking_mode == "off":
+        if thinking_mode == "off" or thinking_budget == 0:
             gen_config["thinkingConfig"] = {"thinkingBudget": 0}
         elif thinking_budget is not None:
-            gen_config["thinkingConfig"] = {"thinkingBudget": thinking_budget}
+            gen_config["thinkingConfig"] = {
+                "thinkingBudget": thinking_budget,
+                "includeThoughts": True,
+            }
         elif thinking_mode == "low":
-            gen_config["thinkingConfig"] = {"thinkingBudget": 1024}
+            gen_config["thinkingConfig"] = {"thinkingBudget": 1024, "includeThoughts": True}
+        elif any(tag in self.endpoint.model.lower() for tag in ("2.5", "3.", "-3-", "thinking")):
+            gen_config["thinkingConfig"] = {"includeThoughts": True}
 
         payload: dict[str, Any] = {
             "contents": contents,

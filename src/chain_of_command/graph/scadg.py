@@ -140,6 +140,49 @@ _DECIMAL_RE = re.compile(r"\.(\d+)")
 _RATE_SUFFIX_RE = re.compile(r"(/|\s+per\s+)(mo|month|yr|year)$", re.IGNORECASE)
 
 
+def iter_snapshot_nodes(container: GraphSnapshot | GraphDelta) -> list[Any]:
+    """Return all nodes across the 7 SCADG collections of a snapshot or delta."""
+    nodes: list[Any] = []
+    for coll in (
+        container.prompt_facts,
+        container.evidence,
+        container.figures,
+        container.assumptions,
+        container.claims,
+        container.decisions,
+        container.constraints,
+    ):
+        nodes.extend(coll)
+    return nodes
+
+
+def _is_benign_promotion(old_item: Any, new_item: Any) -> bool:
+    """Return True when an update only promotes verification status/tier without altering content."""
+    if type(old_item) is not type(new_item):
+        return False
+    old_status = getattr(old_item, "status", None)
+    new_status = getattr(new_item, "status", None)
+    if new_status == NodeStatus.VERIFIED:
+        allowed_from = {NodeStatus.PROPOSED, NodeStatus.DISPUTED, NodeStatus.VERIFIED}
+    elif new_status == NodeStatus.BACKED_OFF:
+        allowed_from = {NodeStatus.PROPOSED, NodeStatus.DISPUTED}
+    else:
+        return False
+    if old_status not in allowed_from:
+        return False
+    if isinstance(old_item, ClaimNode) and isinstance(new_item, ClaimNode):
+        if old_item.epistemic_tier != new_item.epistemic_tier:
+            if not (
+                old_item.epistemic_tier == EpistemicTier.PARAMETRIC_PROPOSED
+                and new_item.epistemic_tier == EpistemicTier.PARAMETRIC_VERIFIED
+            ):
+                return False
+        return old_item.model_dump(exclude={"status", "epistemic_tier"}) == new_item.model_dump(
+            exclude={"status", "epistemic_tier"}
+        )
+    return old_item.model_dump(exclude={"status"}) == new_item.model_dump(exclude={"status"})
+
+
 def _slug(text: str) -> str:
     return "_".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split())
 
@@ -247,17 +290,8 @@ class SCADGEngine:
     def _rebuild_indices(self) -> None:
         self._nodes_by_id.clear()
         self._figures_by_key.clear()
-        for coll in (
-            self._snapshot.prompt_facts,
-            self._snapshot.evidence,
-            self._snapshot.figures,
-            self._snapshot.assumptions,
-            self._snapshot.claims,
-            self._snapshot.decisions,
-            self._snapshot.constraints,
-        ):
-            for item in coll:
-                self._nodes_by_id[item.id] = item
+        for item in iter_snapshot_nodes(self._snapshot):
+            self._nodes_by_id[item.id] = item
         for fig in self._snapshot.figures:
             key, *_ = normalize_figure(fig)
             self._figures_by_key[key].append(fig)
@@ -466,18 +500,7 @@ class SCADGEngine:
             return "\n".join(lines) if lines else None
 
     def _collect_delta_ids(self, delta: GraphDelta) -> set[str]:
-        ids: set[str] = set()
-        for coll in (
-            delta.prompt_facts,
-            delta.evidence,
-            delta.figures,
-            delta.assumptions,
-            delta.claims,
-            delta.decisions,
-            delta.constraints,
-        ):
-            ids.update(item.id for item in coll)
-        return ids
+        return {item.id for item in iter_snapshot_nodes(delta)}
 
     def _collect_external_dependencies(self, delta: GraphDelta, incoming_ids: set[str]) -> set[str]:
         deps: set[str] = set()
@@ -515,8 +538,8 @@ class SCADGEngine:
                 pos = idx_by_id[item.id]
                 old_item = target_list[pos]
                 if old_item != item:
+                    benign = _is_benign_promotion(old_item, item)
                     target_list[pos] = item
-                    updated_ids.append(item.id)
                     self._nodes_by_id[item.id] = item
                     if is_figure:
                         old_key, *_ = normalize_figure(old_item)
@@ -531,7 +554,9 @@ class SCADGEngine:
                                 f for f in self._figures_by_key[old_key] if f.id != item.id
                             ]
                             self._figures_by_key[new_key].append(item)
-                    self._node_versions[item.id] = new_version
+                    if not benign:
+                        updated_ids.append(item.id)
+                        self._node_versions[item.id] = new_version
                 committed.append(item.id)
             else:
                 target_list.append(item)

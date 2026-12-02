@@ -42,7 +42,7 @@ _HESITATION_RE = re.compile(
     re.IGNORECASE,
 )
 _NUMBER_RE = re.compile(
-    r"(?<!\w)(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:(?=[kKmMbB](?!\w))|(?!\w))([kKmMbB])?"
+    r"(?<!\w)(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:([kKmMbB])(?![a-zA-Z0-9_])|(?=[a-zA-Z]+(?![0-9_])|\W|$))"
 )
 _WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{3,}")
 _STOPWORDS = frozenset(
@@ -183,10 +183,12 @@ def repair_json_text(raw: str) -> str:
             continue
 
         if escaped:
-            if in_quote in {"'", "’"} and ch == "'":
+            if ch == "'":
                 out.append("'")
-            else:
+            elif ch in {'"', "\\", "/", "b", "f", "n", "r", "t", "u"}:
                 out.append("\\" + ch)
+            else:
+                out.append("\\\\" + ch)
             escaped = False
             i += 1
             continue

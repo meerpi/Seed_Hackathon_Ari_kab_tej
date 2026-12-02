@@ -248,6 +248,11 @@ class MessageBus:
             await asyncio.to_thread(self._persist_envelope_sync, answer)
             if not pending[1].done():
                 pending[1].set_result(answer)
+                return
+            # Waiter timed out or exited during persistence; deliver to mailbox without re-persisting.
+            queue = self._queues.get(answer.to_agent)
+            if queue is not None and answer.to_agent not in self._exited:
+                await queue.put((answer.priority, next(self._seq), answer))
             return
         await self.send(answer)
 

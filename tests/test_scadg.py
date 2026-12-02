@@ -766,3 +766,101 @@ async def test_audit2_scadg_usd_m_unit_noop_version_edge_dedup_and_store_sse_que
         assert q.full()
     finally:
         store.close()
+
+
+async def test_audit3_benign_promotion_preserves_dependents_while_content_change_stales() -> None:
+    engine = SCADGEngine("run_promo")
+    await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_1",
+            task_id="T1",
+            figures=[
+                FigureNode(
+                    id="F1",
+                    entity="ops",
+                    metric="cost",
+                    value=100.0,
+                    raw_text="$100",
+                    unit="USD",
+                    origin=FigureOrigin.FILE,
+                    owner_agent="spec_1",
+                    status=NodeStatus.PROPOSED,
+                )
+            ],
+            claims=[
+                ClaimNode(
+                    id="C_param",
+                    text="Default retry limit is 3.",
+                    epistemic_tier=EpistemicTier.PARAMETRIC_PROPOSED,
+                    owner_agent="spec_1",
+                    status=NodeStatus.PROPOSED,
+                ),
+                ClaimNode(
+                    id="C1",
+                    text="Total cost is $100 with 3 retries.",
+                    epistemic_tier=EpistemicTier.DERIVED,
+                    supported_by=["F1", "C_param"],
+                    owner_agent="spec_2",
+                    status=NodeStatus.PROPOSED,
+                ),
+            ],
+        )
+    )
+
+    # Promoting status PROPOSED -> VERIFIED and PARAMETRIC_PROPOSED -> PARAMETRIC_VERIFIED
+    # must NOT stale downstream C1.
+    promo_res = await engine.commit_delta(
+        GraphDelta(
+            agent_id="auditors",
+            task_id="T1",
+            figures=[
+                FigureNode(
+                    id="F1",
+                    entity="ops",
+                    metric="cost",
+                    value=100.0,
+                    raw_text="$100",
+                    unit="USD",
+                    origin=FigureOrigin.FILE,
+                    owner_agent="spec_1",
+                    status=NodeStatus.VERIFIED,
+                )
+            ],
+            claims=[
+                ClaimNode(
+                    id="C_param",
+                    text="Default retry limit is 3.",
+                    epistemic_tier=EpistemicTier.PARAMETRIC_VERIFIED,
+                    owner_agent="spec_1",
+                    status=NodeStatus.VERIFIED,
+                )
+            ],
+        )
+    )
+    assert promo_res.stale_node_ids == []
+    claims = {c.id: c for c in engine.get_snapshot().claims}
+    assert claims["C1"].status == NodeStatus.PROPOSED
+    assert claims["C_param"].epistemic_tier == EpistemicTier.PARAMETRIC_VERIFIED
+
+    # Changing F1's actual numeric value (even at status=VERIFIED) MUST still trigger ATMS STALE on C1.
+    rev_res = await engine.commit_delta(
+        GraphDelta(
+            agent_id="spec_1",
+            task_id="T1",
+            figures=[
+                FigureNode(
+                    id="F1",
+                    entity="ops",
+                    metric="cost",
+                    value=250.0,
+                    raw_text="$250",
+                    unit="USD",
+                    origin=FigureOrigin.FILE,
+                    owner_agent="spec_1",
+                    status=NodeStatus.VERIFIED,
+                )
+            ],
+        )
+    )
+    assert rev_res.stale_node_ids == ["C1"]
+    assert {c.id: c.status for c in engine.get_snapshot().claims}["C1"] == NodeStatus.STALE

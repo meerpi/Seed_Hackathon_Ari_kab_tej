@@ -748,3 +748,93 @@ async def test_audit2_client_anthropic_alternation_empty_repair_gemini_system_on
     resp = await oa.complete([{"role": "user", "content": "hi"}])
     assert resp.text == "ok"
     assert attempts == 2
+
+
+async def test_audit3_repair_system_only_user_first_gemini_models_url_apostrophe_and_units() -> (
+    None
+):
+    from chain_of_command.llm.parser import repair_json_text
+
+    # 1. Anthropic & Gemini repair on system-only calls must prepend user turn before assistant/model
+    for prov, model in [("anthropic", "claude-sonnet-4-5"), ("gemini", "gemini-2.5-flash")]:
+        payloads: list[dict[str, Any]] = []
+        urls: list[str] = []
+
+        def _handler(
+            request: httpx.Request,
+            *,
+            p: str = prov,
+            seen_urls: list[str] = urls,
+            seen_payloads: list[dict[str, Any]] = payloads,
+        ) -> httpx.Response:
+            seen_urls.append(str(request.url))
+            seen_payloads.append(json.loads(request.content.decode()))
+            first = len(seen_payloads) == 1
+            txt = "not json" if first else '{"ok": true}'
+            if p == "anthropic":
+                return httpx.Response(200, json={"content": [{"type": "text", "text": txt}]})
+            return httpx.Response(
+                200, json={"candidates": [{"content": {"parts": [{"text": txt}]}}]}
+            )
+
+        kwargs: dict[str, Any] = {"provider": prov, "model": model, "api_key": "k"}
+        if prov == "gemini":
+            kwargs["base_url"] = "https://generativelanguage.googleapis.com/v1beta/models"
+        async with LLMClient(
+            ModelEndpointConfig(**kwargs), transport=_mock_transport(_handler)
+        ) as client:
+            _, parsed = await client.complete_json_with_repair(
+                [{"role": "system", "content": "Return JSON."}],
+                thinking_mode="off",
+            )
+        assert parsed.payload == {"ok": True}
+        if prov == "anthropic":
+            roles = [m["role"] for m in payloads[1]["messages"]]
+            assert roles[0] == "user"
+            assert roles == ["user", "assistant", "user"]
+        else:
+            roles = [c["role"] for c in payloads[1]["contents"]]
+            assert roles[0] == "user"
+            assert roles == ["user", "model", "user"]
+            assert "/models/models/" not in urls[0]
+            assert urls[0].endswith("/v1beta/models/gemini-2.5-flash:generateContent")
+
+    # Gemini low thinking sets includeThoughts so live thought traces populate LLMResponse.thinking
+    gem_think_bodies: list[dict[str, Any]] = []
+    gem_think = LLMClient(
+        ModelEndpointConfig(provider="gemini", model="gemini-2.5-flash", api_key="k"),
+        transport=_mock_transport(
+            lambda r: (
+                gem_think_bodies.append(json.loads(r.content.decode())),
+                httpx.Response(
+                    200, json={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
+                ),
+            )[1]
+        ),
+    )
+    await gem_think.complete([{"role": "user", "content": "hi"}], thinking_mode="low")
+    await gem_think.aclose()
+    assert gem_think_bodies[0]["generationConfig"]["thinkingConfig"] == {
+        "thinkingBudget": 1024,
+        "includeThoughts": True,
+    }
+
+    # 2. repair_json_text must clean \' inside double-quoted JSON strings
+    raw_escaped = r'{"text": "don\'t fail on escaped apostrophes"}'
+    assert json.loads(repair_json_text(raw_escaped)) == {
+        "text": "don't fail on escaped apostrophes"
+    }
+
+    # 3. scan_thought_hesitation must catch numbers with attached units (e.g. 40ms, 30s)
+    unit_flags = scan_thought_hesitation(
+        "Wait, I'm guessing latency is around 40ms with a 30s timeout.",
+        [
+            ClaimNode(
+                id="C_lat",
+                text="Latency 40ms.",
+                epistemic_tier=EpistemicTier.COMPUTED,
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    assert [f.node_id for f in unit_flags] == ["C_lat"]

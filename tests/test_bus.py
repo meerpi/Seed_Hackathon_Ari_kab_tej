@@ -260,5 +260,29 @@ async def test_deadlock_cycle_detection_staggered_exit_scadg_fastpath_and_low_me
         bus_unreg.unregister("u2")
         assert await t_wait is None
         assert time.monotonic() - t5 < 0.1
+
+        # Delayed reply finishing persistence right as waiter times out must deliver to mailbox once
+        bus_race = MessageBus("run_race", store, query_timeout_sec=0.03)
+        bus_race.register("r1")
+        bus_race.register("r2")
+        orig_persist = bus_race._persist_envelope_sync
+
+        def _slow_persist(env: PeerEnvelope) -> None:
+            if env.intent == MessageIntent.ANSWER_PEER:
+                time.sleep(0.10)
+            orig_persist(env)
+
+        bus_race._persist_envelope_sync = _slow_persist  # type: ignore[method-assign] # reason: deterministic timeout race simulation
+        q_task = asyncio.create_task(bus_race.query_peer("r1", "r2", "Slow race?"))
+        req_r = await bus_race.receive("r2", timeout=0.1)
+        assert req_r is not None
+        await bus_race.reply(req_r, "Recovered late answer")
+        assert await q_task is None
+        mailbox_msg = await bus_race.receive("r1", timeout=0.05)
+        assert mailbox_msg is not None and mailbox_msg.payload == "Recovered late answer"
+        persisted_answers = [
+            m for m in store.list_messages("run_race") if m.intent == MessageIntent.ANSWER_PEER
+        ]
+        assert len(persisted_answers) == 1
     finally:
         store.close()
