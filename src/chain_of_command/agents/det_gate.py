@@ -17,7 +17,7 @@ from chain_of_command.agents.constitution import (
     is_standard_constant_value,
     is_universal_unit_constant,
 )
-from chain_of_command.contracts import SandboxProtocol
+from chain_of_command.contracts import SandboxProtocol, WorkspaceToolsProtocol
 from chain_of_command.graph.models import (
     CommitResult,
     DefectClass,
@@ -681,6 +681,19 @@ def scan_thought_hesitation(
     return _scan_claims_hesitation(thinking, delta.claims, logprobs=logprobs)
 
 
+def strip_unbacked_tokens(text: str, matcher: NumericMatcher | None = None) -> str:
+    """Deterministically redact empirical figures and URLs from unverified prose."""
+    active_matcher = matcher or NumericMatcher()
+    cleaned = text
+    for url in active_matcher.extract_urls(cleaned):
+        cleaned = cleaned.replace(url, "[unverified-url-removed]")
+    for qty in reversed(active_matcher.extract_quantities(cleaned)):
+        cleaned = (
+            cleaned[: qty.span_start] + "[unverified-figure-removed]" + cleaned[qty.span_end :]
+        )
+    return re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+
 class DeterministicGate:
     """Stage 3A deterministic verification gate (0 LLM calls, 0% rubber-stamping)."""
 
@@ -688,9 +701,12 @@ class DeterministicGate:
         self,
         sandbox: SandboxProtocol,
         matcher: NumericMatcher | None = None,
+        *,
+        workspace: WorkspaceToolsProtocol | None = None,
     ) -> None:
         self._sandbox = sandbox
         self._matcher = matcher or NumericMatcher()
+        self._workspace = workspace
 
     @staticmethod
     def _make_ticket(
@@ -1383,4 +1399,5 @@ __all__ = [
     "NumericMatcher",
     "normalize_value_and_unit",
     "scan_thought_hesitation",
+    "strip_unbacked_tokens",
 ]

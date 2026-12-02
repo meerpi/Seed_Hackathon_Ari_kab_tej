@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from chain_of_command.agents.det_gate import NumericMatcher
+from chain_of_command.agents.det_gate import NumericMatcher, strip_unbacked_tokens
 from chain_of_command.contracts import (
     BudgetGovernorProtocol,
     DeterministicGateProtocol,
@@ -106,19 +106,6 @@ def validate_ticket_contract(ticket: RejectionTicket) -> bool:
     if _STYLE_ONLY_RE.search(evidence) and not _CONCRETE_SIGNAL_RE.search(evidence):
         return False
     return True
-
-
-def _strip_unbacked_tokens(text: str, matcher: NumericMatcher) -> str:
-    """Deterministically strip empirical figures and URLs from text for safe fallback back-off."""
-    cleaned = text
-    for url in matcher.extract_urls(cleaned):
-        cleaned = cleaned.replace(url, "[unverified-url-removed]")
-    # Strip quantities from right to left so spans stay valid
-    for qty in reversed(matcher.extract_quantities(cleaned)):
-        cleaned = (
-            cleaned[: qty.span_start] + "[unverified-figure-removed]" + cleaned[qty.span_end :]
-        )
-    return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
 class LoopController:
@@ -505,7 +492,7 @@ class LoopController:
 
             if all_contra:
                 safe_text = (
-                    _strip_unbacked_tokens(orig_claim.text, matcher)
+                    strip_unbacked_tokens(orig_claim.text, matcher)
                     if orig_claim
                     else f"Conditional position for {nid} pending conflict resolution."
                 )
@@ -530,7 +517,7 @@ class LoopController:
                     )
             else:
                 stripped = (
-                    _strip_unbacked_tokens(orig_claim.text, matcher)
+                    strip_unbacked_tokens(orig_claim.text, matcher)
                     if orig_claim
                     else f"Unverified assertion for {nid} downgraded to knowledge gap."
                 )

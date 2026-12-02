@@ -364,6 +364,17 @@ class WorkspaceTools:
         self._staged[rel_posix] = patch
         return patch
 
+    def restore_agent_staged_patches(
+        self,
+        agent_id: str,
+        prior_patches: list[StagedPatch],
+    ) -> None:
+        """Roll back an agent's uncommitted edits from a discarded OCC retry without touching siblings."""
+        for rel_path in [k for k, v in self._staged.items() if v.agent_id == agent_id]:
+            self._staged.pop(rel_path, None)
+        for patch in prior_patches:
+            self._staged[patch.relative_path] = patch.model_copy(deep=True)
+
     def overlay_dir(self, run_id: str) -> Path:
         """Create a temporary workspace copy with staged patches for ``run_id`` applied."""
         jail = self._require_jail()
@@ -393,6 +404,8 @@ class WorkspaceTools:
         self,
         run_id: str,
         store: RunStoreProtocol,
+        *,
+        strict_cas: bool = False,
     ) -> list[str]:
         """Atomically apply staged patches for ``run_id`` behind the canonical workspace mutex."""
         jail = self._require_jail()
@@ -409,8 +422,33 @@ class WorkspaceTools:
 
             for patch in patches:
                 target, rel_posix = self._resolve_in_jail(patch.relative_path, allow_missing=True)
+                if target.exists() and not target.is_file():
+                    raise IsADirectoryError(f"Patch target is not a regular file: '{rel_posix}'.")
                 existed = target.exists() and target.is_file()
-                prev_content = target.read_text(encoding="utf-8") if existed else None
+                if existed:
+                    raw_bytes = target.read_bytes()
+                    if strict_cas:
+                        disk_sha = hashlib.sha256(raw_bytes).hexdigest()
+                        if patch.original_sha256 is None:
+                            raise RuntimeError(
+                                f"Workspace conflict: '{rel_posix}' was created on disk since patch was staged."
+                            )
+                        if disk_sha != patch.original_sha256:
+                            raise RuntimeError(
+                                f"Workspace conflict: '{rel_posix}' was modified on disk since patch was staged."
+                            )
+                    try:
+                        prev_content: str | None = raw_bytes.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise ValueError(
+                            f"Cannot safely backup/patch non-UTF-8 file '{rel_posix}'."
+                        ) from exc
+                else:
+                    if strict_cas and patch.original_sha256 is not None:
+                        raise RuntimeError(
+                            f"Workspace conflict: '{rel_posix}' was deleted on disk since patch was staged."
+                        )
+                    prev_content = None
                 backups.append(
                     PatchBackup(
                         run_id=run_id,

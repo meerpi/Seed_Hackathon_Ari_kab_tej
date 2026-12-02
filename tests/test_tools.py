@@ -551,3 +551,89 @@ async def test_workspace_read_file_commits_to_sqlite_backed_scadg_without_future
         assert any(node.id == ev.id for node in loaded.evidence)
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_audit_fixes_patch_hash_guard_sandbox_fs_jail_and_dns_pinning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover #1 (sha256 & UTF-8 patch guard), #2 (host open/listdir jail), #5, #6, #7."""
+    from chain_of_command.tools import sandbox as sbx_mod
+
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    (ws_dir / "app.py").write_text("v=1\n", encoding="utf-8")
+    (ws_dir / "other.py").write_text("o=1\n", encoding="utf-8")
+    (ws_dir / "bin.dat").write_bytes(b"\xff\xfe\x00\x01")
+    secret_file = tmp_path / "host_secret.txt"
+    secret_file.write_text("TOP_SECRET_VALUE", encoding="utf-8")
+
+    scadg = FakeSCADG("run_audit_tools")
+    ws = WorkspaceTools(ws_dir, scadg, run_id="run_audit_tools")
+
+    # #5 helper: restore_agent_staged_patches rolls back only spec_1 while keeping spec_2 intact
+    snap_s1 = [p for p in ws.staged_patches if p.agent_id == "spec_1"]
+    ws.stage_file_edit("spec_2", "other.py", "o=2\n")
+    ws.stage_file_edit("spec_1", "app.py", "v=2\n")
+    ws.restore_agent_staged_patches("spec_1", snap_s1)
+    assert [p.relative_path for p in ws.staged_patches] == ["other.py"]
+
+    # #1a: Disk modification after staging rejects apply_run_patches under strict_cas=True
+    store = FakeRunStore()
+    ws_conflict = WorkspaceTools(ws_dir, scadg, run_id="run_hash_conflict")
+    ws_conflict.stage_file_edit("spec_1", "app.py", "v=3\n")
+    (ws_dir / "app.py").write_text("external_edit=99\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="modified on disk"):
+        await ws_conflict.apply_run_patches("run_hash_conflict", store, strict_cas=True)
+    assert (ws_dir / "app.py").read_text(encoding="utf-8") == "external_edit=99\n"
+
+    # #1b: Non-UTF-8 file raises ValueError cleanly before touching disk
+    ws_bin = WorkspaceTools(ws_dir, scadg, run_id="run_bin")
+    ws_bin.stage_file_edit("spec_1", "bin.dat", "text")
+    with pytest.raises(ValueError, match="non-UTF-8"):
+        await ws_bin.apply_run_patches("run_bin", store)
+
+    # #2 & #7: Sandbox blocks host open/listdir outside WORKSPACE_DIR and skips copy when unused
+    copy_calls = 0
+    orig_copy = sbx_mod._copy_workspace_readonly
+
+    def _spy_copy(src: Path, dst: Path) -> None:
+        nonlocal copy_calls
+        copy_calls += 1
+        orig_copy(src, dst)
+
+    monkeypatch.setattr(sbx_mod, "_copy_workspace_readonly", _spy_copy)
+    sbx = PythonSandbox(timeout_sec=15, rss_limit_mb=512, vmem_limit_mb=1536)
+
+    _, res_math = await sbx.execute("print(6 * 7)", scadg, "spec_1", ro_workspace=ws_dir)
+    assert res_math.ok is True and res_math.stdout.strip() == "42"
+    assert copy_calls == 0
+
+    _, res_secret = await sbx.execute(
+        f"print(open({str(secret_file)!r}).read())",
+        scadg,
+        "spec_1",
+        ro_workspace=ws_dir,
+    )
+    assert res_secret.ok is False and "PermissionError" in (res_secret.error or "")
+
+    _, res_ws_read = await sbx.execute(
+        "print(open(WORKSPACE_DIR + '/app.py').read().strip())",
+        scadg,
+        "spec_1",
+        ro_workspace=ws_dir,
+    )
+    assert res_ws_read.ok is True and res_ws_read.stdout.strip() == "external_edit=99"
+    assert copy_calls == 1
+
+    # #6: DNS pinning preserves Host and TLS sni_hostname for IPv4 & IPv6 targets
+    u4, h4, ext4 = WebTools._pin_url_to_ip("https://example.com:8443/a?b=1", "93.184.216.34")
+    assert u4 == "https://93.184.216.34:8443/a?b=1"
+    assert h4 == {"Host": "example.com:8443"}
+    assert ext4 == {"sni_hostname": "example.com"}
+
+    u6, h6, ext6 = WebTools._pin_url_to_ip("https://example.com/v6", "2606:2800:220:1::")
+    assert u6 == "https://[2606:2800:220:1::]/v6"
+    assert h6 == {"Host": "example.com"}
+    assert ext6 == {"sni_hostname": "example.com"}

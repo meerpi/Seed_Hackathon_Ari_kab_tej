@@ -106,6 +106,30 @@ BLOCKED_AUDIT_EVENTS = frozenset({
 })
 
 
+_REALPATH = os.path.realpath
+_ABSPATH = os.path.abspath
+_COMMONPATH = os.path.commonpath
+_WRITE_OPEN_FLAGS = (
+    getattr(os, "O_WRONLY", 1)
+    | getattr(os, "O_RDWR", 2)
+    | getattr(os, "O_CREAT", 64)
+    | getattr(os, "O_APPEND", 1024)
+    | getattr(os, "O_TRUNC", 512)
+)
+_SCRATCH_REAL = ""
+_WS_REAL = None
+_ALLOWED_READ_ROOTS = ()
+
+
+def _under_root(path_val, root):
+    if not root:
+        return False
+    try:
+        return _COMMONPATH([path_val, root]) == root
+    except ValueError:
+        return False
+
+
 class _SandboxImportBlocker:
     def find_spec(self, fullname, path=None, target=None):
         root = fullname.split(".", 1)[0]
@@ -122,6 +146,24 @@ def _sandbox_audit_hook(event, args):
             raise PermissionError(f"Sandbox blocked import of '{name}'")
     elif event in BLOCKED_AUDIT_EVENTS or event.startswith("socket."):
         raise PermissionError(f"Sandbox blocked operation '{event}'")
+    elif event == "os.chdir":
+        raise PermissionError("Sandbox blocked os.chdir outside scratch dir")
+    elif event in ("os.listdir", "os.scandir") and args and isinstance(args[0], (str, bytes)):
+        target = _REALPATH(_ABSPATH(os.fsdecode(args[0])))
+        if not any(_under_root(target, root) for root in _ALLOWED_READ_ROOTS):
+            raise PermissionError(f"Sandbox blocked directory read outside allowed roots: '{target}'")
+    elif event == "open" and args and isinstance(args[0], (str, bytes)):
+        target = _REALPATH(_ABSPATH(os.fsdecode(args[0])))
+        mode = args[1] if len(args) > 1 else None
+        flags = args[2] if len(args) > 2 else 0
+        is_write = (
+            isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+"))
+        ) or bool(int(flags or 0) & _WRITE_OPEN_FLAGS)
+        if is_write:
+            if not _under_root(target, _SCRATCH_REAL) or _under_root(target, _WS_REAL):
+                raise PermissionError(f"Sandbox blocked file write outside scratch dir: '{target}'")
+        elif not any(_under_root(target, root) for root in _ALLOWED_READ_ROOTS):
+            raise PermissionError(f"Sandbox blocked file read outside allowed roots: '{target}'")
 
 
 def _apply_rlimits(timeout_sec: int, vmem_limit_mb: int) -> None:
@@ -211,6 +253,27 @@ def main() -> int:
         preloaded["sympy"] = importlib.import_module("sympy")
     if re.search(r"\bz3\b", combined_source):
         preloaded["z3"] = importlib.import_module("z3")
+
+    global _SCRATCH_REAL, _WS_REAL, _ALLOWED_READ_ROOTS
+    _SCRATCH_REAL = _REALPATH(os.getcwd())
+    _WS_REAL = _REALPATH(workspace_dir) if workspace_dir else None
+    read_roots = []
+    for candidate in (
+        _SCRATCH_REAL,
+        _WS_REAL,
+        sys.prefix,
+        sys.base_prefix,
+        sys.exec_prefix,
+        sys.base_exec_prefix,
+    ):
+        if candidate:
+            try:
+                rc = _REALPATH(candidate)
+                if rc not in read_roots:
+                    read_roots.append(rc)
+            except OSError:
+                pass
+    _ALLOWED_READ_ROOTS = tuple(read_roots)
 
     _install_security_barrier()
     real_stdout = sys.stdout
@@ -404,7 +467,8 @@ class PythonSandbox:
             runner_path.write_text(_CHILD_RUNNER_SCRIPT, encoding="utf-8")
 
             ro_copy_dir: Path | None = None
-            if ro_workspace is not None and ro_workspace.exists():
+            uses_workspace = any("WORKSPACE_DIR" in code for code in checks.values())
+            if uses_workspace and ro_workspace is not None and ro_workspace.exists():
                 ro_copy_dir = scratch_dir / "workspace"
                 await asyncio.to_thread(
                     _copy_workspace_readonly, ro_workspace.resolve(), ro_copy_dir
@@ -605,11 +669,12 @@ class PythonSandbox:
         checks: dict[str, str],
         scadg: SCADGProtocol,
         agent_id: str,
+        ro_workspace: Path | None = None,
     ) -> dict[str, SandboxResult]:
         """Run multiple verification checks in a SINGLE isolated subprocess spawn."""
         if not checks:
             return {}
-        results = await self._run_subprocess_checks(checks)
+        results = await self._run_subprocess_checks(checks, ro_workspace=ro_workspace)
 
         combined_code = "\n\n".join(f"# --- {k} ---\n{v}" for k, v in checks.items())
         code_hash = hashlib.sha256(combined_code.encode("utf-8")).hexdigest()

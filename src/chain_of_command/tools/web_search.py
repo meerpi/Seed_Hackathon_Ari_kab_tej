@@ -181,8 +181,8 @@ class WebTools:
             headers={"User-Agent": "chain-of-command/0.1 (+offline-first-opt-in)"},
         )
 
-    async def _validate_public_url(self, url: str) -> None:
-        """Reject non-http(s) URLs and any loopback, private, link-local, or metadata SSRF targets."""
+    async def _validate_public_url(self, url: str) -> str | None:
+        """Validate scheme/host/IP and return a pinned global IP when live DNS resolves one."""
         parsed = urlparse(url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
             raise ValueError(f"Invalid URL for web_fetch: {url!r}")
@@ -203,7 +203,7 @@ class WebTools:
                 raise PermissionError(
                     f"SSRF blocked: target IP '{host}' is loopback/private/link-local."
                 )
-            return
+            return None
 
         # Shorthand numeric IPv4 encodings (e.g., 127.1, 2130706433, 0x7f000001)
         try:
@@ -213,7 +213,7 @@ class WebTools:
                 raise PermissionError(
                     f"SSRF blocked: shorthand target IP '{host}' resolves to '{shorthand_ip}'."
                 )
-            return
+            return str(shorthand_ip)
         except OSError:
             pass
 
@@ -229,13 +229,52 @@ class WebTools:
                 )
             except OSError as exc:
                 raise PermissionError(f"Failed to resolve host '{host}': {exc}") from exc
+            first_ip: str | None = None
             for _family, _type, _proto, _canon, sockaddr in infos:
                 resolved_str = str(sockaddr[0])
-                resolved_ip = ipaddress.ip_address(resolved_str)
+                resolved_ip = ipaddress.ip_address(resolved_str.split("%", 1)[0])
                 if _is_blocked_ip(resolved_ip):
                     raise PermissionError(
                         f"SSRF blocked: hostname '{host}' resolved to private/loopback IP '{resolved_ip}'."
                     )
+                if first_ip is None:
+                    first_ip = resolved_str
+            return first_ip
+        return None
+
+    @staticmethod
+    def _pin_url_to_ip(
+        url: str,
+        pinned_ip: str | None,
+    ) -> tuple[str, dict[str, str], dict[str, Any]]:
+        if not pinned_ip:
+            return url, {}, {}
+        parsed = urlparse(url)
+        clean_ip = pinned_ip.split("%", 1)[0]
+        ip_host = f"[{clean_ip}]" if ":" in clean_ip else clean_ip
+        netloc_pinned = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
+        pinned_url = parsed._replace(netloc=netloc_pinned).geturl()
+        headers = {"Host": parsed.netloc}
+        extensions: dict[str, Any] = (
+            {"sni_hostname": parsed.hostname}
+            if parsed.scheme == "https" and parsed.hostname
+            else {}
+        )
+        return pinned_url, headers, extensions
+
+    @staticmethod
+    async def _read_stream_text(resp: httpx.Response) -> tuple[str, str]:
+        content_type = resp.headers.get("content-type", "").lower()
+        encoding = resp.encoding or "utf-8"
+        buf = bytearray()
+        async for chunk in resp.aiter_bytes():
+            remaining = _MAX_RESPONSE_BYTES - len(buf)
+            if remaining <= 0:
+                break
+            buf.extend(chunk[:remaining])
+            if len(buf) >= _MAX_RESPONSE_BYTES:
+                break
+        return bytes(buf).decode(encoding, errors="replace"), content_type
 
     async def _read_bounded_response(
         self,
@@ -251,17 +290,7 @@ class WebTools:
             method, url, params=params, json=json_body, headers=headers
         ) as resp:
             resp.raise_for_status()
-            content_type = resp.headers.get("content-type", "").lower()
-            encoding = resp.encoding or "utf-8"
-            buf = bytearray()
-            async for chunk in resp.aiter_bytes():
-                remaining = _MAX_RESPONSE_BYTES - len(buf)
-                if remaining <= 0:
-                    break
-                buf.extend(chunk[:remaining])
-                if len(buf) >= _MAX_RESPONSE_BYTES:
-                    break
-            return bytes(buf).decode(encoding, errors="replace"), content_type
+            return await self._read_stream_text(resp)
 
     async def _search_duckduckgo(
         self,
@@ -411,8 +440,11 @@ class WebTools:
 
         async with self._make_client(follow_redirects=False) as client:
             for _hop in range(_MAX_REDIRECTS + 1):
-                await self._validate_public_url(current_url)
-                async with client.stream("GET", current_url) as resp:
+                pinned_ip = await self._validate_public_url(current_url)
+                req_url, pin_headers, pin_ext = self._pin_url_to_ip(current_url, pinned_ip)
+                async with client.stream(
+                    "GET", req_url, headers=pin_headers or None, extensions=pin_ext or None
+                ) as resp:
                     if resp.status_code in {301, 302, 303, 307, 308}:
                         location = resp.headers.get("location")
                         if not location:
@@ -422,17 +454,7 @@ class WebTools:
                         current_url = urljoin(current_url, location)
                         continue
                     resp.raise_for_status()
-                    content_type = resp.headers.get("content-type", "").lower()
-                    encoding = resp.encoding or "utf-8"
-                    buf = bytearray()
-                    async for chunk in resp.aiter_bytes():
-                        remaining = _MAX_RESPONSE_BYTES - len(buf)
-                        if remaining <= 0:
-                            break
-                        buf.extend(chunk[:remaining])
-                        if len(buf) >= _MAX_RESPONSE_BYTES:
-                            break
-                    raw_text = bytes(buf).decode(encoding, errors="replace")
+                    raw_text, content_type = await self._read_stream_text(resp)
                     break
             else:
                 raise ValueError(f"Too many redirects (> {_MAX_REDIRECTS}) fetching {url!r}")
