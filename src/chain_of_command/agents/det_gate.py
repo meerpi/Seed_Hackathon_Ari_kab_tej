@@ -1114,10 +1114,12 @@ class DeterministicGate:
         if not checks:
             return tickets
 
+        ro_ws = getattr(self._workspace, "jail_root", None) if self._workspace is not None else None
         batch_results = await self._sandbox.execute_batch(
             checks,
             _TransientSCADG(snapshot),
             "det_gate",
+            ro_workspace=ro_ws,
         )
 
         fig_by_id = {f.id: f for f in delta.figures}

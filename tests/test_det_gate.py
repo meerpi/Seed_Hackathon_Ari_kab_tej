@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from chain_of_command.agents.det_gate import DeterministicGate, NumericMatcher
@@ -739,3 +741,52 @@ async def test_audit_hardening_computed_bypass_claim_numbers_supersedes_units_an
         )
         == []
     )
+
+
+@pytest.mark.asyncio
+async def test_stage3a_replay_with_workspace_dir_succeeds(tmp_path: Path) -> None:
+    """Finding #3 + #11: Stage 3A replays COMPUTED code reading WORKSPACE_DIR without NameError."""
+    from chain_of_command.tools.workspace import WorkspaceTools
+    from tests.fakes import FakeSCADG
+
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    (ws_dir / "nums.txt").write_text("40\n60\n", encoding="utf-8")
+
+    scadg = FakeSCADG("run_ws_replay")
+    ws = WorkspaceTools(ws_dir, scadg)
+    sbx = PythonSandbox(timeout_sec=15, rss_limit_mb=512, vmem_limit_mb=1536)
+    ev, res = await sbx.execute(
+        "vals = [int(x) for x in open(WORKSPACE_DIR + '/nums.txt').read().split()]\nprint(sum(vals))",
+        scadg,
+        "spec_1",
+        ro_workspace=ws_dir,
+    )
+    assert res.ok is True and res.stdout.strip() == "100"
+
+    gate = DeterministicGate(sbx, workspace=ws)
+    delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        evidence=[ev],
+        figures=[
+            FigureNode(
+                id="F_sum",
+                entity="ws",
+                metric="sum",
+                value=100.0,
+                raw_text="100",
+                unit="",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=[ev.id],
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    tickets = await gate.audit_submission(
+        scadg.get_snapshot(),
+        delta,
+        "Sum is 100.",
+        "spec_1",
+    )
+    assert tickets == []
