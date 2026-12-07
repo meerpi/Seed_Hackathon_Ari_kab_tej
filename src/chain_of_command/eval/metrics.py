@@ -12,22 +12,18 @@ import random
 import re
 from typing import Any, Literal
 
-from chain_of_command.agents.constitution import is_universal_unit_constant
-from chain_of_command.agents.det_gate import ExtractedQuantity, NumericMatcher
+from chain_of_command.agents.det_gate import NumericMatcher
 from chain_of_command.contracts import LLMClientProtocol, RunStoreProtocol
 from chain_of_command.graph.models import ComparisonReport, ProseAuditMetrics
 from chain_of_command.observatory._shared import (
     ASSUMPTION_MARKER_RE,
     GAP_MARKER_RE,
+    compute_prose_stats,
     extract_verified_evidence_texts,
     read_final_answer,
     read_store_events,
     read_store_prompt,
     scrub_blind_output,
-)
-
-_CURRENCY_UNITS: frozenset[str] = frozenset(
-    {"USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF", "INR"}
 )
 
 
@@ -137,72 +133,47 @@ class SymmetricComparator:
         output_tokens: int = 0,
         latency_sec: float = 0.0,
         applied_patches_count: int = 0,
+        url_evidence_texts: list[str] | None = None,
     ) -> ProseAuditMetrics:
         """Analyze final prose identically for Team or Baseline against prompt + own evidence."""
-        backed_qtys: list[ExtractedQuantity] = []
-        allowed_urls: set[str] = set()
-
-        for source_text in (prompt, *evidence_texts):
-            if not source_text:
-                continue
-            backed_qtys.extend(self._matcher.extract_quantities(source_text))
-            allowed_urls.update(self._matcher.extract_urls(source_text))
-
-        out_qtys = self._matcher.extract_quantities(output_text)
-        unbacked_figures: list[str] = []
-        for qty in out_qtys:
-            if is_universal_unit_constant(qty.value, qty.unit, qty.raw_text):
-                continue
-            if any(
-                self._matcher.values_match(
-                    qty, bq.normalized_value, bq.normalized_unit, bq.raw_text
-                )
-                or (
-                    bool(bq.unit)
-                    and bq.normalized_unit not in _CURRENCY_UNITS
-                    and bq.value != bq.normalized_value
-                    and self._matcher.values_match(qty, bq.value, bq.unit, bq.raw_text)
-                )
-                for bq in backed_qtys
-            ):
-                continue
-            unbacked_figures.append(qty.raw_text)
-
-        out_urls = self._matcher.extract_urls(output_text)
-        unverified_urls_count = sum(1 for url in out_urls if url not in allowed_urls)
-
-        assumption_markers = len(ASSUMPTION_MARKER_RE.findall(output_text))
-        gap_markers = len(GAP_MARKER_RE.findall(output_text))
-
-        return ProseAuditMetrics(
+        stats = compute_prose_stats(
+            self._matcher,
+            prompt,
+            output_text,
+            evidence_texts,
             run_id=run_id,
-            extracted_figures_count=len(out_qtys),
-            unbacked_figures_count=len(unbacked_figures),
-            unbacked_figures=unbacked_figures,
-            unverified_urls_count=unverified_urls_count,
-            assumption_markers=assumption_markers,
-            gap_markers=gap_markers,
             llm_calls=llm_calls,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             latency_sec=latency_sec,
             applied_patches_count=applied_patches_count,
+            url_evidence_texts=url_evidence_texts,
+        )
+        return ProseAuditMetrics(
+            **stats,
+            assumption_markers=len(ASSUMPTION_MARKER_RE.findall(output_text)),
+            gap_markers=len(GAP_MARKER_RE.findall(output_text)),
         )
 
-    def compare_runs(
+    def _compare_artifacts(
         self,
         team_run_id: str,
         baseline_run_id: str,
         store: RunStoreProtocol,
-    ) -> ComparisonReport:
-        """Compare Team and Baseline identically using post-hoc prose & logged evidence only."""
+    ) -> tuple[ComparisonReport, str, str, str]:
         team_prompt, team_text, team_evidence, team_meta = extract_run_artifacts(team_run_id, store)
         base_prompt, base_text, base_evidence, base_meta = extract_run_artifacts(
             baseline_run_id, store
         )
-
+        team_urls = extract_verified_evidence_texts(
+            store.load_graph_snapshot(team_run_id), include_sandbox=False
+        )
+        base_urls = extract_verified_evidence_texts(
+            store.load_graph_snapshot(baseline_run_id), include_sandbox=False
+        )
+        shared_prompt = team_prompt or base_prompt
         team_metrics = self.analyze_prose(
-            team_prompt or base_prompt,
+            shared_prompt,
             team_text,
             team_evidence,
             run_id=team_run_id,
@@ -211,6 +182,7 @@ class SymmetricComparator:
             output_tokens=team_meta.output_tokens,
             latency_sec=team_meta.latency_sec,
             applied_patches_count=team_meta.applied_patches_count,
+            url_evidence_texts=team_urls,
         )
         base_metrics = self.analyze_prose(
             base_prompt or team_prompt,
@@ -222,8 +194,24 @@ class SymmetricComparator:
             output_tokens=base_meta.output_tokens,
             latency_sec=base_meta.latency_sec,
             applied_patches_count=base_meta.applied_patches_count,
+            url_evidence_texts=base_urls,
         )
-        return ComparisonReport(team=team_metrics, baseline=base_metrics)
+        return (
+            ComparisonReport(team=team_metrics, baseline=base_metrics),
+            shared_prompt,
+            team_text,
+            base_text,
+        )
+
+    def compare_runs(
+        self,
+        team_run_id: str,
+        baseline_run_id: str,
+        store: RunStoreProtocol,
+    ) -> ComparisonReport:
+        """Compare Team and Baseline identically using post-hoc prose & logged evidence only."""
+        report, _, _, _ = self._compare_artifacts(team_run_id, baseline_run_id, store)
+        return report
 
     @staticmethod
     def build_anonymized_pair(
@@ -340,45 +328,17 @@ class SymmetricComparator:
         dual_order: bool = False,
     ) -> ComparisonReport:
         """Compute symmetric comparison metrics and optionally execute the blind A/B judge."""
-        team_prompt, team_text, team_evidence, team_meta = extract_run_artifacts(team_run_id, store)
-        base_prompt, base_text, base_evidence, base_meta = extract_run_artifacts(
-            baseline_run_id, store
-        )
-
-        team_metrics = self.analyze_prose(
-            team_prompt or base_prompt,
-            team_text,
-            team_evidence,
-            run_id=team_run_id,
-            llm_calls=team_meta.llm_calls,
-            input_tokens=team_meta.input_tokens,
-            output_tokens=team_meta.output_tokens,
-            latency_sec=team_meta.latency_sec,
-            applied_patches_count=team_meta.applied_patches_count,
-        )
-        base_metrics = self.analyze_prose(
-            base_prompt or team_prompt,
-            base_text,
-            base_evidence,
-            run_id=baseline_run_id,
-            llm_calls=base_meta.llm_calls,
-            input_tokens=base_meta.input_tokens,
-            output_tokens=base_meta.output_tokens,
-            latency_sec=base_meta.latency_sec,
-            applied_patches_count=base_meta.applied_patches_count,
+        base_report, shared_prompt, team_text, base_text = self._compare_artifacts(
+            team_run_id, baseline_run_id, store
         )
         label_mapping, _, _ = self.build_anonymized_pair(team_text, base_text, seed=seed)
-        report = ComparisonReport(
-            team=team_metrics,
-            baseline=base_metrics,
-            label_mapping=label_mapping,
-        )
+        report = base_report.model_copy(update={"label_mapping": label_mapping})
 
         if judge_llm is None:
             return report
 
         winner, rationale = await self.blind_judge(
-            team_prompt or base_prompt,
+            shared_prompt,
             team_text,
             base_text,
             judge_llm,

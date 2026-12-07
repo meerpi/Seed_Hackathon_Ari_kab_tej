@@ -311,3 +311,147 @@ async def test_eval_runner_sets_per_world_workspace_root_none_for_fixtureless_wo
         assert team_w3 != base_w3
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_eval_runner_active_contradictions_and_custom_baseline_evidence(
+    tmp_path: Path,
+) -> None:
+    """Resolved CONTRADICTS edges are excluded from team_contradictions and custom BaselineResult.evidence persists."""
+    from chain_of_command.graph.models import (
+        ClaimNode,
+        EdgeType,
+        EpistemicTier,
+        GraphEdge,
+        NodeStatus,
+    )
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "eval_active_edges.db")
+
+    class _EdgeTeamStub(_MutatingTeamStub):
+        async def run(
+            self,
+            prompt: str,
+            *,
+            run_id: str | None = None,
+            workspace_path: Path | None = None,
+            apply_patches: bool = True,
+            blind_output: bool = True,
+            progress_cb: Any = None,
+        ) -> RunResult:
+            res = await super().run(
+                prompt,
+                run_id=run_id,
+                workspace_path=workspace_path,
+                apply_patches=apply_patches,
+                blind_output=blind_output,
+                progress_cb=progress_cb,
+            )
+            snap = GraphSnapshot(
+                run_id=res.run_id,
+                claims=[
+                    ClaimNode(
+                        id="C_win",
+                        text="Active verified claim.",
+                        epistemic_tier=EpistemicTier.DERIVED,
+                        owner_agent="spec_1",
+                        status=NodeStatus.VERIFIED,
+                    ),
+                    ClaimNode(
+                        id="C_old",
+                        text="Rejected claim.",
+                        epistemic_tier=EpistemicTier.DERIVED,
+                        owner_agent="spec_2",
+                        status=NodeStatus.REJECTED,
+                    ),
+                    ClaimNode(
+                        id="C_act1",
+                        text="Open conflict 1.",
+                        epistemic_tier=EpistemicTier.DERIVED,
+                        owner_agent="spec_1",
+                        status=NodeStatus.DISPUTED,
+                    ),
+                    ClaimNode(
+                        id="C_act2",
+                        text="Open conflict 2.",
+                        epistemic_tier=EpistemicTier.DERIVED,
+                        owner_agent="spec_2",
+                        status=NodeStatus.DISPUTED,
+                    ),
+                ],
+                edges=[
+                    GraphEdge(
+                        source_id="C_win",
+                        target_id="C_old",
+                        edge_type=EdgeType.CONTRADICTS,
+                        reason="Resolved in favor of C_win.",
+                    ),
+                    GraphEdge(
+                        source_id="C_act1",
+                        target_id="C_act2",
+                        edge_type=EdgeType.CONTRADICTS,
+                        reason="Still active contradiction.",
+                    ),
+                ],
+            )
+            return res.model_copy(update={"snapshot": snap})
+
+    class _EvBaseStub(_MutatingBaselineStub):
+        async def run(
+            self,
+            prompt: str,
+            *,
+            run_id: str | None = None,
+            workspace_path: Path | None = None,
+            apply_patches: bool = True,
+        ) -> BaselineResult:
+            res = await super().run(
+                prompt,
+                run_id=run_id,
+                workspace_path=workspace_path,
+                apply_patches=apply_patches,
+            )
+            return res.model_copy(
+                update={
+                    "final_answer": "Verified metric is 77 req/s.",
+                    "evidence": [
+                        EvidenceNode(
+                            id="E_custom_base",
+                            source_type=EvidenceSourceType.FILE,
+                            locator="custom.txt",
+                            quote_or_stdout="Benchmark: 77 req/s.",
+                        )
+                    ],
+                }
+            )
+
+    try:
+        summary = await run_5_world_eval(
+            store,
+            team_config=cfg,
+            orchestrator_factory=lambda c, s: _EdgeTeamStub(c, s),  # type: ignore[arg-type,return-value] # reason: RunStore satisfies RunStoreProtocol
+            baseline_factory=lambda c, s: _EvBaseStub(c, s),  # type: ignore[arg-type,return-value] # reason: RunStore satisfies RunStoreProtocol
+            world_ids=["world1_clinical"],
+        )
+        assert summary.worlds_count == 1
+        assert summary.results[0].team_contradictions == 1
+        assert summary.results[0].baseline_metrics.unbacked_figures_count == 0
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_run_5_world_eval_rejects_unknown_world_id(tmp_path: Path) -> None:
+    """Filtering --world by an unknown world ID must fail loudly instead of returning 0 worlds."""
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "bad_world.db")
+    try:
+        with pytest.raises(ValueError, match="Unknown --world id"):
+            await run_5_world_eval(
+                store,
+                team_config=cfg,
+                world_ids=["nonexistent_world"],
+            )
+    finally:
+        store.close()

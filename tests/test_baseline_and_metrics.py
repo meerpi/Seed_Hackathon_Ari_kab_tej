@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -556,3 +557,262 @@ async def test_baseline_retries_malformed_tool_json_and_synthesizer_dedupes_repe
     deduped = _dedupe_repeated_pass(duplicated)
     assert deduped.count("## Worker Configuration Evaluation") == 1
     assert deduped.endswith("assumptions remain inferred.")
+
+
+def test_symmetric_comparator_excludes_sandbox_urls_from_allowed_urls(tmp_path: Path) -> None:
+    """compare_runs counts sandbox stdout numeric facts as backed, but excludes sandbox stdout URLs."""
+    store = RunStore(tmp_path / "sbx_url.db")
+    prompt = "Verify throughput benchmark."
+    try:
+        for rid, rtype in (
+            ("team_sbx", "team"),
+            ("base_sbx", "baseline"),
+        ):
+            run_kind: Literal["team", "baseline"] = "team" if rtype == "team" else "baseline"
+            store.create_run(
+                RunStatus(
+                    run_id=rid,
+                    run_type=run_kind,
+                    state=RunState.COMPLETED,
+                    profile="slm",
+                    model="Qwen/Qwen3-8B",
+                ),
+                prompt,
+            )
+        store.save_graph_snapshot(
+            GraphSnapshot(
+                run_id="team_sbx",
+                evidence=[
+                    EvidenceNode(
+                        id="E_sbx",
+                        source_type=EvidenceSourceType.PYTHON_SANDBOX,
+                        locator="sandbox://1",
+                        quote_or_stdout="Printed https://sandbox-printed.invalid/report and 42 req/s.",
+                    ),
+                    EvidenceNode(
+                        id="E_web",
+                        source_type=EvidenceSourceType.WEB_SEARCH,
+                        locator="ddg://q",
+                        url="https://verified.example.org/spec",
+                        quote_or_stdout="Spec URL",
+                    ),
+                ],
+            )
+        )
+        store.append_event(
+            "team_sbx",
+            "run_completed",
+            {
+                "final_answer": (
+                    "Measured 42 req/s per https://verified.example.org/spec; "
+                    "ignoring https://sandbox-printed.invalid/report."
+                )
+            },
+        )
+        store.append_event(
+            "base_sbx",
+            "run_completed",
+            {"final_answer": "[KNOWLEDGE_GAP] Insufficient verified data."},
+        )
+
+        report = SymmetricComparator().compare_runs("team_sbx", "base_sbx", store)
+        assert report.team.unbacked_figures_count == 0
+        assert report.team.unverified_urls_count == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_baseline_pseudo_tool_unwrap_continuation_and_blind_scrub(tmp_path: Path) -> None:
+    """Verify baseline unwrapping, length continuation, GAP_MARKER_RE plural, and leak scrubbing."""
+    from typing import Any
+
+    from chain_of_command.agents.baseline import SingleAgentBaseline
+    from chain_of_command.agents.det_gate import DeterministicGate
+    from chain_of_command.agents.synthesizer import Synthesizer
+    from chain_of_command.config import get_profile_settings, resolve_config
+    from chain_of_command.graph.models import LLMResponse
+    from chain_of_command.graph.projector import PromptProjector
+    from chain_of_command.observatory._shared import GAP_MARKER_RE, scrub_blind_output
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from chain_of_command.tools.sandbox import PythonSandbox
+    from tests.fakes import FakeLLMClient
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+
+    class _SeqResponseLLM(FakeLLMClient):
+        def __init__(self, items: list[LLMResponse]) -> None:
+            super().__init__(["ok"])
+            self._items = list(items)
+
+        async def complete(  # type: ignore[override] # reason: return scripted LLMResponse objects with finish_reason
+            self,
+            messages: list[dict[str, str]],
+            **kwargs: Any,
+        ) -> LLMResponse:
+            self.calls.append({"messages": messages, **kwargs})
+            return self._items.pop(0) if len(self._items) > 1 else self._items[0]
+
+    store = RunStore(tmp_path / "unwrap.db")
+    try:
+        wrapped = (
+            'I now have all evidence.\n{"tool": "final_answer", '
+            '"args": {"content": "Verified result is 42 req/s."}}'
+        )
+        b1 = SingleAgentBaseline(
+            cfg,
+            store,  # type: ignore[arg-type] # reason: RunStore satisfies RunStoreProtocol
+            llm_client=FakeLLMClient([wrapped]),
+            max_turns=3,
+        )
+        r1 = await b1.run("Report rate.", run_id="base_wrap_test")
+        assert r1.final_answer == "Verified result is 42 req/s."
+
+        trunc_llm = _SeqResponseLLM(
+            [
+                LLMResponse(text="Part 1 confirmed", finish_reason="length"),
+                LLMResponse(text="and Part 2 finished.", finish_reason="stop"),
+            ]
+        )
+        b2 = SingleAgentBaseline(
+            cfg,
+            store,  # type: ignore[arg-type] # reason: RunStore satisfies RunStoreProtocol
+            llm_client=trunc_llm,
+            max_turns=4,
+        )
+        r2 = await b2.run("Summarize plan.", run_id="base_cont_test")
+        assert "Part 1 confirmed" in r2.final_answer and "and Part 2 finished." in r2.final_answer
+
+        # Synthesizer continuation on finish_reason=length
+        profile = get_profile_settings("standard")
+        synth_llm = _SeqResponseLLM(
+            [
+                LLMResponse(text="First paragraph complete", finish_reason="length"),
+                LLMResponse(text="Second paragraph concludes cleanly.", finish_reason="stop"),
+            ]
+        )
+        sbx = PythonSandbox()
+        try:
+            synth = Synthesizer(
+                synth_llm,
+                PromptProjector("System"),
+                DeterministicGate(sbx),
+                BudgetGovernor(profile),
+                profile,
+            )
+            ans, tickets = await synth.compile_final_answer(
+                "System", GraphSnapshot(run_id="s_cont")
+            )
+            assert tickets == []
+            assert (
+                "First paragraph complete" in ans and "Second paragraph concludes cleanly." in ans
+            )
+        finally:
+            sbx.cleanup_all()
+    finally:
+        store.close()
+
+    assert GAP_MARKER_RE.search("## Knowledge Gaps\nRequires verification.") is not None
+    dirty = (
+        "Workstream 1 found throughput 42 req/s via peer-specialist tools (share_evidence, query_peer) "
+        "(Evidence @E_sbx_1) (evidence ID ``) stored in SCADG."
+    )
+    scrubbed = scrub_blind_output(dirty)
+    assert "42 req/s" in scrubbed
+    for leak in ("Workstream", "share_evidence", "query_peer", "Evidence", "SCADG", "@E_sbx_1"):
+        assert leak.lower() not in scrubbed.lower()
+
+    trunc_wrapped = (
+        'I have all {results} now.\n\n{"tool": "final_answer", "args": {"content": '
+        '"# Executive Brief\\n\\nCritical threshold is 42 req/s under WAL ('
+    )
+    scrubbed_trunc = scrub_blind_output(trunc_wrapped)
+    assert scrubbed_trunc.startswith("# Executive Brief\n\nCritical threshold is 42 req/s")
+    assert '"tool"' not in scrubbed_trunc and '"final_answer"' not in scrubbed_trunc
+
+
+@pytest.mark.asyncio
+async def test_baseline_stage_file_edit_guards_missing_content_and_accepts_alias(
+    tmp_path: Path,
+) -> None:
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "stage_guard.db")
+    ws_dir = tmp_path / "ws_guard"
+    ws_dir.mkdir()
+    target = ws_dir / "keep.txt"
+    target.write_text("PRESERVE_ME\n", encoding="utf-8")
+
+    try:
+        llm = FakeLLMClient(
+            [
+                # Omitted new_content must NOT silently overwrite keep.txt with ""
+                json.dumps({"tool": "stage_file_edit", "args": {"path": "keep.txt"}}),
+                # Empty python_sandbox code must return clear Tool error
+                json.dumps({"tool": "python_sandbox", "args": {"code": "   "}}),
+                # Common "content" alias should succeed cleanly
+                json.dumps(
+                    {
+                        "tool": "stage_file_edit",
+                        "args": {"path": "keep.txt", "content": "SAFE_ALIAS_EDIT\n"},
+                    }
+                ),
+                json.dumps({"final_answer": "Updated keep.txt safely."}),
+            ]
+        )
+        baseline = SingleAgentBaseline(cfg, store, llm_client=llm, max_turns=6)
+        res = await baseline.run(
+            "Update keep.txt carefully.",
+            run_id="base_stage_guard",
+            workspace_path=ws_dir,
+            apply_patches=True,
+        )
+        assert res.applied_patches == ["keep.txt"]
+        assert target.read_text(encoding="utf-8") == "SAFE_ALIAS_EDIT\n"
+    finally:
+        store.close()
+
+
+def test_synthesizer_dedupe_handles_glued_prose_restarts() -> None:
+    from chain_of_command.agents.synthesizer import _dedupe_repeated_pass
+
+    prose = (
+        "The data pipeline processes 12,500 events per minute per shard across 4 shards. "
+        "Multiplying yields 3,000,000 events per hour.\n\n"
+        "**Knowledge gaps**\n"
+        "- Peak memory retention limits require direct primary-source verification."
+    )
+    glued = (
+        f"{prose}"
+        "The data pipeline processes 12,500 events per minute per shard across 4 shards. "
+        "Multiplying yields 3,000,000 events per hour.\n\n"
+        "**Knowledge gaps**\n\n"
+        "- Peak memory retention limits require direct primary-source verification."
+    )
+    assert _dedupe_repeated_pass(glued) == prose
+
+
+@pytest.mark.asyncio
+async def test_search_files_commits_evidence_on_empty_workspace_match(tmp_path: Path) -> None:
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "srch_ev.db")
+    ws_dir = tmp_path / "ws_srch"
+    ws_dir.mkdir()
+    (ws_dir / "costs.txt").write_text("base=100\n", encoding="utf-8")
+    try:
+        llm = FakeLLMClient(
+            [
+                json.dumps({"tool": "search_files", "args": {"pattern": "q1_2027_rebate"}}),
+                json.dumps({"final_answer": "No Q1 2027 rebate found in workspace."}),
+            ]
+        )
+        baseline = SingleAgentBaseline(cfg, store, llm_client=llm, max_turns=4)
+        res = await baseline.run(
+            "Check for any Q1 2027 rebate in workspace.",
+            run_id="base_srch_ev",
+            workspace_path=ws_dir,
+        )
+        assert any(
+            e.id.startswith("E_search_") and "0 matches" in e.quote_or_stdout for e in res.evidence
+        )
+    finally:
+        store.close()

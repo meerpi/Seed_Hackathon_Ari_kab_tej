@@ -45,7 +45,7 @@ from chain_of_command.graph.models import (
     RunState,
     RunStatus,
 )
-from chain_of_command.llm.client import LLMClient
+from chain_of_command.llm.client import LLMClient, validate_endpoint_credentials
 from chain_of_command.observatory._shared import (
     ensure_run_persisted,
     read_store_events,
@@ -351,6 +351,8 @@ def create_mcp_server(
         }
         try:
             cfg = state.resolve_request_config(ctx=ctx, tool_args=tool_args)
+            if state.orchestrator_factory is resolve_default_orchestrator:
+                validate_endpoint_credentials(cfg.endpoint)
         except Exception as exc:
             raise ToolError(f"Configuration error: {exc}") from exc
 
@@ -454,6 +456,8 @@ def create_mcp_server(
         }
         try:
             cfg = state.resolve_request_config(ctx=ctx, tool_args=tool_args)
+            if state.orchestrator_factory is resolve_default_orchestrator:
+                validate_endpoint_credentials(cfg.endpoint)
             ws_validated = state.validate_workspace_path(workspace_path, cfg)
         except PermissionError as exc:
             raise ToolError(f"PermissionError: {exc}") from exc
@@ -740,6 +744,8 @@ def create_mcp_server(
         }
         try:
             cfg = state.resolve_request_config(ctx=ctx, tool_args=tool_args)
+            if state.baseline_factory is resolve_default_baseline:
+                validate_endpoint_credentials(cfg.endpoint)
             ws_arg = state.validate_workspace_path(workspace_path, cfg)
             runner = state.baseline_factory(cfg, store)
             res = await runner.run(

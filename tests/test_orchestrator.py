@@ -266,6 +266,7 @@ async def test_parallel_dag_rework_with_real_sandbox_barrier_and_post_synthesis_
         if (
             "context-blind Source" in sys_txt
             or "context-blind Contradiction" in sys_txt
+            or "combined verification auditor" in sys_txt
             or "Epistemic Falsifier" in sys_txt
             or "Cross-Step Contradiction Auditor" in sys_txt
         ):
@@ -1799,5 +1800,974 @@ async def test_empty_delta_not_rubber_stamped_task_failed_reason_and_large_repai
         assert len(fail_evts) == 1
         assert fail_evts[0]["payload"]["task_id"] == "T2"
         assert "budget exhausted" in fail_evts[0]["payload"]["reason"].lower()
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_direct_python_compute_auto_grounding_mismatch_qualitative_and_parallel_tools(
+    tmp_path: Path,
+) -> None:
+    """Verify 1-turn compute hydration, grounded formula auto-eval, mismatch retry, qualitative coercion, and parallel tool dispatch."""
+    from chain_of_command.agents.det_gate import DeterministicGate
+    from chain_of_command.agents.specialist import SpecialistRunner
+    from chain_of_command.contracts import SCADGProtocol
+    from chain_of_command.graph.models import (
+        EvidenceNode,
+        EvidenceSourceType,
+        GraphDelta,
+        PromptFactNode,
+        TaskNode,
+    )
+    from chain_of_command.graph.scadg import SCADGEngine
+    from chain_of_command.messaging.bus import MessageBus
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from chain_of_command.tools.sandbox import PythonSandbox
+    from chain_of_command.tools.web_search import WebTools
+    from chain_of_command.tools.workspace import WorkspaceTools
+
+    profile = resolve_config(
+        env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"}
+    ).profile
+    assert profile.merged_blind_audit is True
+
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    gate = DeterministicGate(sbx)
+
+    try:
+        # 1) Single-turn inline `compute` + figure `expr` + `{{var}}` interpolation (1 LLM call, 0 Stage 3A tickets)
+        scadg1 = SCADGEngine("run_direct_1")
+        await scadg1.commit_delta(
+            GraphDelta(
+                agent_id="lead",
+                task_id="intake",
+                prompt_facts=[
+                    PromptFactNode(
+                        id="P1",
+                        quote="360 patients, $9,500 per patient, $620,000 setup, $4,500,000 budget cap.",
+                    )
+                ],
+            )
+        )
+        task1 = TaskNode(
+            task_id="T1",
+            title="Budget",
+            objective="Compute direct cost and headroom.",
+            meta_skill="quantitative_modeler",
+            assigned_agent="spec_1",
+        )
+        direct_reply = json.dumps(
+            {
+                "compute": {
+                    "total_cost": "360 * 9500 + 620000",
+                    "headroom": "4500000 - total_cost",
+                },
+                "draft_text": "Direct cost is ${{total_cost}} USD leaving ${{headroom}} USD headroom.",
+                "delta": {
+                    "figures": [
+                        {
+                            "id": "F_T1_1",
+                            "entity": "trial",
+                            "metric": "total_cost",
+                            "expr": "total_cost",
+                            "unit": "USD",
+                            "source_ids": ["P1"],
+                        },
+                        {
+                            "id": "F_T1_2",
+                            "entity": "trial",
+                            "metric": "headroom",
+                            "expr": "headroom",
+                            "unit": "USD",
+                            "source_ids": ["P1"],
+                        },
+                        {
+                            "id": "F_T1_qual",
+                            "entity": "trial",
+                            "metric": "note",
+                            "value": 0,
+                            "raw_text": "Qualitative protocol note backed by P1.",
+                            "unit": "qualitative",
+                            "source_ids": ["P1"],
+                        },
+                    ],
+                    "claims": [
+                        {
+                            "id": "C_T1_1",
+                            "text": "Total direct cost is ${{total_cost}} USD with ${{headroom}} USD headroom.",
+                            "epistemic_tier": "COMPUTED",
+                            "supported_by": ["F_T1_1", "F_T1_2", "P1"],
+                        }
+                    ],
+                },
+            }
+        )
+        store1 = RunStore(tmp_path / "d1.db")
+        try:
+            ws1 = WorkspaceTools(jail_root=None, scadg=scadg1, run_id="run_direct_1")
+            runner1 = SpecialistRunner(
+                llm=_RoutingScriptLLM(lambda *_: direct_reply),
+                scadg=scadg1,
+                bus=MessageBus("run_direct_1", store1, scadg=scadg1),
+                workspace=ws1,
+                sandbox=sbx,
+                web=WebTools(enabled=False),
+                budget=BudgetGovernor(profile),
+                profile=profile,
+                run_id="run_direct_1",
+            )
+            res1 = await runner1.execute_task(task1, "[STATIC]", "TASK T1")
+        finally:
+            store1.close()
+
+        assert res1.turns_used == 1
+        assert "$4,040,000 USD" in res1.draft_text
+        assert "$460,000 USD" in res1.draft_text
+        # Qualitative figure was promoted to ClaimNode, not FigureNode(0.0)
+        assert [f.id for f in res1.delta.figures] == ["F_T1_1", "F_T1_2"]
+        assert res1.delta.figures[0].value == 4_040_000.0
+        assert any(c.id == "F_T1_qual" for c in res1.delta.claims)
+        await scadg1.commit_delta(res1.delta)
+        tickets1 = await gate.audit_submission(
+            scadg1.get_snapshot(), res1.delta, res1.draft_text, "spec_1"
+        )
+        assert tickets1 == []
+
+        # 2) Auto-grounding grounded inline formula + mismatch retry on wrong mental math + blocking ungrounded formula
+        scadg2 = SCADGEngine("run_direct_2")
+        await scadg2.commit_delta(
+            GraphDelta(
+                agent_id="lead",
+                task_id="intake",
+                prompt_facts=[
+                    PromptFactNode(
+                        id="P1",
+                        quote="360 patients, $9,500 per patient, $620,000 setup, $4,500,000 cap.",
+                    )
+                ],
+                evidence=[
+                    EvidenceNode(
+                        id="E_file_1",
+                        source_type=EvidenceSourceType.FILE,
+                        locator="stats.txt",
+                        quote_or_stdout="payload: 512 bytes, header: 384 bytes",
+                        verified=True,
+                    )
+                ],
+            )
+        )
+        seen_feedback: list[str] = []
+
+        def _mismatch_responder(msgs: list[dict[str, str]], _t: ThinkingMode, idx: int) -> str:
+            if idx == 0:
+                # Wrong mental arithmetic (4,140,000 instead of 4,040,000) + grounded sum 512 + 384 = 896
+                return json.dumps(
+                    {
+                        "draft_text": "Cost is $4,140,000 USD; poll size is 896 bytes.",
+                        "delta": {
+                            "figures": [
+                                {
+                                    "id": "F_T1_1",
+                                    "entity": "trial",
+                                    "metric": "total_cost",
+                                    "value": 4140000,
+                                    "raw_text": "360 * 9500 + 620000 = 4,140,000",
+                                    "unit": "USD",
+                                    "origin": "COMPUTED",
+                                    "source_ids": ["P1"],
+                                },
+                                {
+                                    "id": "F_T1_2",
+                                    "entity": "poll",
+                                    "metric": "bytes_per_poll",
+                                    "value": 896,
+                                    "raw_text": "512 + 384",
+                                    "unit": "bytes",
+                                    "origin": "FILE",
+                                    "source_ids": ["E_file_1"],
+                                },
+                            ]
+                        },
+                    }
+                )
+            seen_feedback.append(msgs[-1]["content"])
+            return json.dumps(
+                {
+                    "draft_text": "Cost is $4,040,000 USD; poll size is 896 bytes.",
+                    "delta": {
+                        "figures": [
+                            {
+                                "id": "F_T1_1",
+                                "entity": "trial",
+                                "metric": "total_cost",
+                                "value": 4040000,
+                                "raw_text": "360 * 9500 + 620000 = 4,040,000",
+                                "unit": "USD",
+                                "origin": "COMPUTED",
+                                "source_ids": ["P1"],
+                            },
+                            {
+                                "id": "F_T1_2",
+                                "entity": "poll",
+                                "metric": "bytes_per_poll",
+                                "value": 896,
+                                "raw_text": "512 + 384",
+                                "unit": "bytes",
+                                "origin": "FILE",
+                                "source_ids": ["E_file_1"],
+                            },
+                        ]
+                    },
+                }
+            )
+
+        store2 = RunStore(tmp_path / "d2.db")
+        try:
+            ws2 = WorkspaceTools(jail_root=None, scadg=scadg2, run_id="run_direct_2")
+            runner2 = SpecialistRunner(
+                llm=_RoutingScriptLLM(_mismatch_responder),
+                scadg=scadg2,
+                bus=MessageBus("run_direct_2", store2, scadg=scadg2),
+                workspace=ws2,
+                sandbox=sbx,
+                web=WebTools(enabled=False),
+                budget=BudgetGovernor(profile),
+                profile=profile,
+                run_id="run_direct_2",
+            )
+            res2 = await runner2.execute_task(task1, "[STATIC]", "TASK T1")
+        finally:
+            store2.close()
+
+        assert len(seen_feedback) == 1
+        assert "PYTHON_COMPUTE_MISMATCH" in seen_feedback[0]
+        assert "4,040,000" in seen_feedback[0]
+        await scadg2.commit_delta(res2.delta)
+        tickets2 = await gate.audit_submission(
+            scadg2.get_snapshot(), res2.delta, res2.draft_text, "spec_1"
+        )
+        assert tickets2 == []
+
+        # 3) Anti-hallucination guard: ungrounded formula "40.0 + 7.3 = 47.3%" MUST NOT be auto-blessed
+        hallucinated = json.dumps(
+            {
+                "draft_text": "Savings reach 47.3%.",
+                "delta": {
+                    "figures": [
+                        {
+                            "id": "F_T1_bad",
+                            "entity": "trial",
+                            "metric": "savings",
+                            "value": 47.3,
+                            "raw_text": "40.0 + 7.3 = 47.3%",
+                            "unit": "%",
+                            "origin": "COMPUTED",
+                            "source_ids": ["P1"],
+                        }
+                    ]
+                },
+            }
+        )
+        store3 = RunStore(tmp_path / "d3.db")
+        try:
+            ws3 = WorkspaceTools(jail_root=None, scadg=scadg2, run_id="run_direct_3")
+            runner3 = SpecialistRunner(
+                llm=_RoutingScriptLLM(lambda *_: hallucinated),
+                scadg=scadg2,
+                bus=MessageBus("run_direct_3", store3, scadg=scadg2),
+                workspace=ws3,
+                sandbox=sbx,
+                web=WebTools(enabled=False),
+                budget=BudgetGovernor(profile),
+                profile=profile,
+                run_id="run_direct_3",
+            )
+            res3 = await runner3.execute_task(task1, "[STATIC]", "TASK T1")
+        finally:
+            store3.close()
+        tickets3 = await gate.audit_submission(
+            scadg2.get_snapshot(), res3.delta, res3.draft_text, "spec_1"
+        )
+        assert any(t.target_node_id == "F_T1_bad" for t in tickets3)
+
+        # 4) Parallel batched tool dispatch proves concurrent execution on read-only web_fetch batches
+        active_fetches = 0
+        peak_fetches = 0
+
+        class _ConcurrentWebTools:
+            async def web_search(
+                self, query: str, scadg: SCADGProtocol
+            ) -> tuple[EvidenceNode, str]:
+                ev = EvidenceNode(
+                    id=f"E_web_{abs(hash(query)) % 10000}",
+                    source_type=EvidenceSourceType.WEB_SEARCH,
+                    locator=f"ddg://{query}",
+                    quote_or_stdout=f"Result for {query}",
+                )
+                return ev, ev.quote_or_stdout
+
+            async def web_fetch(self, url: str, scadg: SCADGProtocol) -> tuple[EvidenceNode, str]:
+                nonlocal active_fetches, peak_fetches
+                active_fetches += 1
+                peak_fetches = max(peak_fetches, active_fetches)
+                await asyncio.sleep(0.05)
+                active_fetches -= 1
+                ev = EvidenceNode(
+                    id=f"E_fetch_{abs(hash(url)) % 10000}",
+                    source_type=EvidenceSourceType.WEB_FETCH,
+                    locator=url,
+                    url=url,
+                    quote_or_stdout=f"Fetched {url}",
+                )
+                return ev, ev.quote_or_stdout
+
+        def _batch_web_responder(_msgs: list[dict[str, str]], _t: ThinkingMode, idx: int) -> str:
+            if idx == 0:
+                return json.dumps(
+                    {
+                        "tool_calls": [
+                            {"tool": "web_fetch", "args": {"url": "https://a.example.org"}},
+                            {"tool": "web_fetch", "args": {"url": "https://b.example.org"}},
+                            {"tool": "web_fetch", "args": {"url": "https://c.example.org"}},
+                        ]
+                    }
+                )
+            return json.dumps({"draft_text": "Fetched all three pages.", "delta": {}})
+
+        store4 = RunStore(tmp_path / "d4.db")
+        try:
+            scadg4 = SCADGEngine("run_direct_4")
+            ws4 = WorkspaceTools(jail_root=None, scadg=scadg4, run_id="run_direct_4")
+            runner4 = SpecialistRunner(
+                llm=_RoutingScriptLLM(_batch_web_responder),
+                scadg=scadg4,
+                bus=MessageBus("run_direct_4", store4, scadg=scadg4),
+                workspace=ws4,
+                sandbox=sbx,
+                web=_ConcurrentWebTools(),
+                budget=BudgetGovernor(profile),
+                profile=profile,
+                run_id="run_direct_4",
+                web_enabled=True,
+            )
+            await runner4.execute_task(task1, "[STATIC]", "TASK T1")
+        finally:
+            store4.close()
+        assert peak_fetches == 3
+
+        # 5) Single-agent wave skips redundant audit_cross_step (even when len(tasks) > 1)
+        cross_calls = 0
+
+        def _serial_dag_responder(msgs: list[dict[str, str]], _t: ThinkingMode, _idx: int) -> str:
+            nonlocal cross_calls
+            sys_txt = "\n".join(m["content"] for m in msgs if m["role"] == "system")
+            user_txt = "\n".join(m["content"] for m in msgs if m["role"] == "user")
+            if "Lead Architect" in user_txt:
+                return json.dumps(
+                    {
+                        "decomposable": True,
+                        "rationale": "Two sequential stages.",
+                        "prompt_facts": [{"id": "P1", "quote": "Budget is $100."}],
+                        "global_invariants": [],
+                        "constraints": [],
+                        "tasks": [
+                            {
+                                "task_id": "T1",
+                                "title": "Stage 1",
+                                "objective": "Record P1.",
+                                "meta_skill": "rule_compliance_mapper",
+                                "depends_on": [],
+                            },
+                            {
+                                "task_id": "T2",
+                                "title": "Stage 2",
+                                "objective": "Finalize from T1.",
+                                "meta_skill": "tradeoff_architect",
+                                "depends_on": ["T1"],
+                            },
+                        ],
+                    }
+                )
+            if "Cross-Step Contradiction Auditor" in sys_txt:
+                cross_calls += 1
+                return json.dumps({"tickets": []})
+            if "combined verification auditor" in sys_txt:
+                return json.dumps({"tickets": []})
+            if "APPROVED SCADG SYNTHESIS OUTLINE" in user_txt:
+                return "Budget is $100."
+            if "TASK T1:" in user_txt:
+                return json.dumps(
+                    {
+                        "draft_text": "Budget is $100.",
+                        "delta": {
+                            "figures": [
+                                {
+                                    "id": "F_T1_1",
+                                    "entity": "plan",
+                                    "metric": "budget",
+                                    "value": 100,
+                                    "raw_text": "$100",
+                                    "unit": "USD",
+                                    "origin": "PROMPT",
+                                    "source_ids": ["P1"],
+                                }
+                            ]
+                        },
+                    }
+                )
+            return json.dumps(
+                {
+                    "draft_text": "Confirmed $100 budget.",
+                    "delta": {
+                        "claims": [
+                            {
+                                "id": "C_T2_1",
+                                "text": "Confirmed $100 budget.",
+                                "epistemic_tier": "DERIVED",
+                                "supported_by": ["F_T1_1"],
+                            }
+                        ]
+                    },
+                }
+            )
+
+        store5 = RunStore(tmp_path / "d5.db")
+        try:
+            cfg5 = resolve_config(
+                env={
+                    "COC_LLM_PROVIDER": "openai",
+                    "OPENAI_API_KEY": "sk-test",
+                    "COC_DATA_DIR": str(tmp_path / "c5"),
+                }
+            )
+            await RunOrchestrator(
+                cfg5, store5, llm_client=_RoutingScriptLLM(_serial_dag_responder)
+            ).run("Check $100 budget.", run_id="run_skip_single_cross")
+        finally:
+            store5.close()
+        # Wave 1 had only spec_1 (skipped cross-step); Wave 2 had spec_1 + spec_2 (ran once).
+        assert cross_calls == 1
+
+        # 6) Regression guards: % scalar grounding ("6.5% revenue") & final-turn sentence-ending "4." replacement
+        scadg6 = SCADGEngine("run_direct_6")
+        await scadg6.commit_delta(
+            GraphDelta(
+                agent_id="lead",
+                task_id="intake",
+                prompt_facts=[
+                    PromptFactNode(
+                        id="P1",
+                        quote="Adopted revenue $142,000,000 with 6.5% revenue decline, 4000 clients, 4.5 GB, 14 days.",
+                    )
+                ],
+            )
+        )
+
+        def _final_turn_resp(_msgs: list[dict[str, str]], _t: ThinkingMode, idx: int) -> str:
+            if idx == 0:
+                return json.dumps({"tool": "python_sandbox", "args": {"code": "print(4000)"}})
+            return json.dumps(
+                {
+                    "draft_text": "Drop is $9,230,000; across 4000 clients, 4.5 GB, 14 days, shards is 4.",
+                    "delta": {
+                        "figures": [
+                            {
+                                "id": "F_T1_drop",
+                                "entity": "city",
+                                "metric": "rev_drop",
+                                "value": 9230000,
+                                "raw_text": "142000000 * 0.065 = 9,230,000",
+                                "unit": "USD",
+                                "origin": "COMPUTED",
+                                "source_ids": ["P1"],
+                            },
+                            {
+                                "id": "F_T1_shards",
+                                "entity": "db",
+                                "metric": "shards",
+                                "value": 4,
+                                "raw_text": "2 + 3 = 4",
+                                "unit": "",
+                                "origin": "COMPUTED",
+                                "source_ids": ["P1"],
+                            },
+                        ]
+                    },
+                }
+            )
+
+        store6 = RunStore(tmp_path / "d6.db")
+        try:
+            ws6 = WorkspaceTools(jail_root=None, scadg=scadg6, run_id="run_direct_6")
+            runner6 = SpecialistRunner(
+                llm=_RoutingScriptLLM(_final_turn_resp),
+                scadg=scadg6,
+                bus=MessageBus("run_direct_6", store6, scadg=scadg6),
+                workspace=ws6,
+                sandbox=sbx,
+                web=WebTools(enabled=False),
+                budget=BudgetGovernor(profile),
+                profile=profile,
+                run_id="run_direct_6",
+                max_turns=2,
+            )
+            res6 = await runner6.execute_task(task1, "[STATIC]", "TASK T1")
+        finally:
+            store6.close()
+        by_id6 = {f.id: f for f in res6.delta.figures}
+        assert by_id6["F_T1_drop"].value == 9_230_000.0
+        assert any(s.startswith("E_sbx_") for s in by_id6["F_T1_drop"].source_ids)
+        assert by_id6["F_T1_shards"].value == 5.0
+        assert "4000 clients, 4.5 GB, 14 days, shards is 5." in res6.draft_text
+    finally:
+        sbx.cleanup_all()
+
+
+@pytest.mark.asyncio
+async def test_dag_audit_fixes_budget_entry_multi_cycle_and_cascade_recovery(
+    tmp_path: Path,
+) -> None:
+    """DAG skips specialist when budget exhausted at entry, audits/promotes multi-cycle fixes, and clears cascade state."""
+    from chain_of_command.agents.auditors import BlindAuditors
+    from chain_of_command.agents.det_gate import DeterministicGate
+    from chain_of_command.graph.models import (
+        ClaimNode,
+        EpistemicTier,
+        ExecutionPlan,
+        FigureNode,
+        FigureOrigin,
+        GraphDelta,
+        NodeStatus,
+        PromptFactNode,
+        TaskNode,
+    )
+    from chain_of_command.graph.projector import PromptProjector
+    from chain_of_command.graph.scadg import SCADGEngine
+    from chain_of_command.messaging.bus import MessageBus
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from chain_of_command.scheduler.dag import DAGScheduler
+    from chain_of_command.scheduler.loop_control import LoopController
+    from chain_of_command.tools.sandbox import PythonSandbox
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    projector = PromptProjector("sys", {})
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    store = RunStore(tmp_path / "dag_fixes.db")
+    try:
+        # 1) Budget already exhausted on entry inside _sem skips execute_task and marks FAILED
+        scadg_ex = SCADGEngine("run_ex", store=store)
+        budget_ex = BudgetGovernor(cfg.profile)
+        while not budget_ex.exhausted():
+            budget_ex.record_call(10, 10)
+        called = False
+
+        class _NeverCalledSpec:
+            async def execute_task(self, t: TaskNode, _sp: str, _b: str) -> Any:
+                nonlocal called
+                called = True
+                return None
+
+        sched_ex = DAGScheduler(
+            scadg=scadg_ex,
+            store=store,
+            bus=MessageBus("run_ex", store, scadg=scadg_ex),
+            specialist_runner=_NeverCalledSpec(),  # type: ignore[arg-type] # reason: focused unit spy
+            det_gate=DeterministicGate(sbx),
+            auditors=BlindAuditors(
+                _RoutingScriptLLM(lambda *_: '{"tickets": []}'),
+                projector,
+                sbx,
+                budget_ex,
+                scadg=scadg_ex,
+            ),
+            loop_controller=LoopController(r_max=1, c_max=0, budget=budget_ex),
+            projector=projector,
+            budget=budget_ex,
+            llm=_RoutingScriptLLM(lambda *_: "{}"),
+            sandbox=sbx,
+            workspace=WorkspaceTools(None, scadg_ex),
+            profile=cfg.profile,
+            run_id="run_ex",
+        )
+        t_skip = TaskNode(
+            task_id="T_skip",
+            title="Skip",
+            objective="Should not run",
+            meta_skill="constraint_verifier",
+            assigned_agent="spec_1",
+        )
+        done_ex = await sched_ex._run_task_lifecycle(t_skip, [t_skip], "[STATIC]")
+        assert done_ex == []
+        assert called is False
+        assert t_skip.status == TaskStatus.FAILED
+
+        # 2) Multi-cycle surgical rework: Cycle 1 F_fix fails -> Cycle 2 fixes F_fix cleanly while C_bad2 fails ->
+        #    Cycle 3 submits only C_ok -> ACCEPT promotes BOTH F_fix (audited & cleared of rejected_ever) and C_ok!
+        scadg_mc = SCADGEngine("run_mc", store=store)
+        p1 = PromptFactNode(id="P1", quote="Budget limit is $50.")
+        await scadg_mc.commit_delta(
+            GraphDelta(agent_id="lead", task_id="intake", prompt_facts=[p1])
+        )
+        cycle = 0
+        from chain_of_command.agents.specialist import SpecialistResult
+
+        class _MultiCycleSpec:
+            async def execute_task(self, t: TaskNode, _sp: str, _b: str) -> SpecialistResult:
+                nonlocal cycle
+                cycle += 1
+                if cycle == 1:
+                    return SpecialistResult(
+                        task_id=t.task_id,
+                        agent_id=t.assigned_agent,
+                        draft_text="Claim $99 and claim $88.",
+                        delta=GraphDelta(
+                            agent_id=t.assigned_agent,
+                            task_id=t.task_id,
+                            figures=[
+                                FigureNode(
+                                    id="F_fix",
+                                    entity="proj",
+                                    metric="cost",
+                                    value=99.0,
+                                    raw_text="$99",
+                                    unit="USD",
+                                    origin=FigureOrigin.PROMPT,
+                                    source_ids=["P1"],
+                                    owner_agent=t.assigned_agent,
+                                ),
+                                FigureNode(
+                                    id="F_extra_bad",
+                                    entity="proj",
+                                    metric="fee",
+                                    value=88.0,
+                                    raw_text="$88",
+                                    unit="USD",
+                                    origin=FigureOrigin.PROMPT,
+                                    source_ids=["P1"],
+                                    owner_agent=t.assigned_agent,
+                                ),
+                            ],
+                        ),
+                    )
+                if cycle == 2:
+                    return SpecialistResult(
+                        task_id=t.task_id,
+                        agent_id=t.assigned_agent,
+                        draft_text="Fixed $50 (@P1) and added follow-up claim.",
+                        delta=GraphDelta(
+                            agent_id=t.assigned_agent,
+                            task_id=t.task_id,
+                            figures=[
+                                FigureNode(
+                                    id="F_fix",
+                                    entity="proj",
+                                    metric="cost",
+                                    value=50.0,
+                                    raw_text="$50",
+                                    unit="USD",
+                                    origin=FigureOrigin.PROMPT,
+                                    source_ids=["P1"],
+                                    owner_agent=t.assigned_agent,
+                                )
+                            ],
+                            claims=[
+                                ClaimNode(
+                                    id="C_bad2",
+                                    text="Unverified $77 gain.",
+                                    epistemic_tier=EpistemicTier.DERIVED,
+                                    supported_by=["P1"],
+                                    owner_agent=t.assigned_agent,
+                                )
+                            ],
+                        ),
+                    )
+                return SpecialistResult(
+                    task_id=t.task_id,
+                    agent_id=t.assigned_agent,
+                    draft_text="Budget stays at $50 (@P1).",
+                    delta=GraphDelta(
+                        agent_id=t.assigned_agent,
+                        task_id=t.task_id,
+                        claims=[
+                            ClaimNode(
+                                id="C_ok",
+                                text="Budget stays within $50 (@P1).",
+                                epistemic_tier=EpistemicTier.DERIVED,
+                                supported_by=["P1"],
+                                owner_agent=t.assigned_agent,
+                            )
+                        ],
+                    ),
+                )
+
+        budget_mc = BudgetGovernor(cfg.profile)
+        sched_mc = DAGScheduler(
+            scadg=scadg_mc,
+            store=store,
+            bus=MessageBus("run_mc", store, scadg=scadg_mc),
+            specialist_runner=_MultiCycleSpec(),  # type: ignore[arg-type] # reason: focused unit spy
+            det_gate=DeterministicGate(sbx),
+            auditors=BlindAuditors(
+                _RoutingScriptLLM(lambda *_: '{"tickets": []}'),
+                projector,
+                sbx,
+                budget_mc,
+                scadg=scadg_mc,
+            ),
+            loop_controller=LoopController(r_max=3, c_max=0, budget=budget_mc),
+            projector=projector,
+            budget=budget_mc,
+            llm=_RoutingScriptLLM(lambda *_: "{}"),
+            sandbox=sbx,
+            workspace=WorkspaceTools(None, scadg_mc),
+            profile=cfg.profile,
+            run_id="run_mc",
+        )
+        t_mc = TaskNode(
+            task_id="T_mc",
+            title="Multi-cycle",
+            objective="Fix across 3 cycles",
+            meta_skill="constraint_verifier",
+            assigned_agent="spec_1",
+        )
+        done_mc = await sched_mc.run(
+            ExecutionPlan(
+                run_id="run_mc",
+                decomposable=False,
+                decomposability_rationale="Single.",
+                tasks=[t_mc],
+                prompt_facts=[p1],
+            ),
+            "[STATIC]",
+        )
+        assert done_mc[0].status == TaskStatus.VERIFIED
+        snap_mc = scadg_mc.get_snapshot()
+        figs_mc = {f.id: f.status for f in snap_mc.figures}
+        claims_mc = {c.id: c.status for c in snap_mc.claims}
+        assert figs_mc["F_fix"] == NodeStatus.VERIFIED
+        assert claims_mc["C_bad2"] == NodeStatus.REJECTED
+        assert claims_mc["C_ok"] == NodeStatus.VERIFIED
+
+        # 3) Provenance loser collision surfaces a CONTRADICTION ticket (never passes Stage 3A)
+        scadg_los = SCADGEngine("run_los", store=store)
+        await scadg_los.commit_delta(
+            GraphDelta(
+                agent_id="lead",
+                task_id="intake",
+                prompt_facts=[p1],
+                figures=[
+                    FigureNode(
+                        id="F_high",
+                        entity="srv",
+                        metric="latency",
+                        value=10.0,
+                        raw_text="10 ms",
+                        unit="ms",
+                        origin=FigureOrigin.PROMPT,
+                        source_ids=["P1"],
+                        owner_agent="lead",
+                    )
+                ],
+            )
+        )
+
+        class _LosingCollisionSpec:
+            async def execute_task(self, t: TaskNode, _sp: str, _b: str) -> SpecialistResult:
+                return SpecialistResult(
+                    task_id=t.task_id,
+                    agent_id=t.assigned_agent,
+                    draft_text="Latency assumed near 99 ms.",
+                    delta=GraphDelta(
+                        agent_id=t.assigned_agent,
+                        task_id=t.task_id,
+                        figures=[
+                            FigureNode(
+                                id="F_low",
+                                entity="srv",
+                                metric="latency",
+                                value=99.0,
+                                raw_text="99 ms",
+                                unit="ms",
+                                origin=FigureOrigin.ASSUMPTION,
+                                owner_agent=t.assigned_agent,
+                            )
+                        ],
+                    ),
+                )
+
+        budget_los = BudgetGovernor(cfg.profile)
+        from tests.fakes import FakeDeterministicGate
+
+        sched_los = DAGScheduler(
+            scadg=scadg_los,
+            store=store,
+            bus=MessageBus("run_los", store, scadg=scadg_los),
+            specialist_runner=_LosingCollisionSpec(),  # type: ignore[arg-type] # reason: focused unit spy
+            det_gate=FakeDeterministicGate(),
+            auditors=BlindAuditors(
+                _RoutingScriptLLM(lambda *_: '{"tickets": []}'),
+                projector,
+                sbx,
+                budget_los,
+                scadg=scadg_los,
+            ),
+            loop_controller=LoopController(r_max=0, c_max=0, budget=budget_los),
+            projector=projector,
+            budget=budget_los,
+            llm=_RoutingScriptLLM(lambda *_: '{"actions": []}'),
+            sandbox=sbx,
+            workspace=WorkspaceTools(None, scadg_los),
+            profile=cfg.profile,
+            run_id="run_los",
+        )
+        t_los = TaskNode(
+            task_id="T_los",
+            title="Collision",
+            objective="Emit losing figure",
+            meta_skill="constraint_verifier",
+            assigned_agent="spec_1",
+        )
+        done_los = await sched_los.run(
+            ExecutionPlan(
+                run_id="run_los",
+                decomposable=False,
+                decomposability_rationale="Single.",
+                tasks=[t_los],
+                prompt_facts=[p1],
+            ),
+            "[STATIC]",
+        )
+        assert done_los[0].status == TaskStatus.BACKED_OFF
+
+        # 4) RunOrchestrator applies patches AFTER synthesis succeeds & persists telemetry on failure
+        ws_fail = tmp_path / "ws_synth_fail"
+        ws_fail.mkdir()
+        (ws_fail / "target.txt").write_text("ORIGINAL\n", encoding="utf-8")
+
+        def _synth_fail_resp(msgs: list[dict[str, str]], _t: ThinkingMode, _i: int) -> str:
+            user_txt = "\n".join(m["content"] for m in msgs if m["role"] == "user")
+            sys_txt = "\n".join(m["content"] for m in msgs if m["role"] == "system")
+            if "Lead Architect" in user_txt:
+                return json.dumps(
+                    {
+                        "decomposable": False,
+                        "rationale": "Single edit.",
+                        "prompt_facts": [{"id": "P1", "quote": "Edit target.txt."}],
+                        "tasks": [
+                            {
+                                "task_id": "T1",
+                                "title": "Edit",
+                                "objective": "Update target.txt",
+                                "owner_globs": ["target.txt"],
+                            }
+                        ],
+                    }
+                )
+            if "context-blind" in sys_txt:
+                return json.dumps({"tickets": []})
+            if "APPROVED SCADG SYNTHESIS OUTLINE" in user_txt:
+                raise RuntimeError("synthesis exploded")
+            if "TASK T1:" in user_txt:
+                if "TOOL_RESULT" not in user_txt:
+                    return json.dumps(
+                        {
+                            "tool": "stage_file_edit",
+                            "args": {"path": "target.txt", "new_content": "MODIFIED\n"},
+                        }
+                    )
+                return json.dumps({"draft_text": "Edited target.txt (@P1).", "delta": {}})
+            return "{}"
+
+        orch_fail = RunOrchestrator(cfg, store, llm_client=_RoutingScriptLLM(_synth_fail_resp))
+        with pytest.raises(RuntimeError, match="synthesis exploded"):
+            await orch_fail.run(
+                "Edit target.txt.",
+                run_id="run_synth_fail",
+                workspace_path=ws_fail,
+                apply_patches=True,
+            )
+        assert (ws_fail / "target.txt").read_text(encoding="utf-8") == "ORIGINAL\n"
+        st_fail = store.get_run_status("run_synth_fail")
+        assert st_fail is not None
+        assert st_fail.state == RunState.FAILED
+        assert st_fail.llm_calls > 0
+    finally:
+        store.close()
+        sbx.cleanup_all()
+
+
+@pytest.mark.asyncio
+async def test_specialist_stage_file_edit_guards_missing_content_and_accepts_alias(
+    tmp_path: Path,
+) -> None:
+    ws_dir = tmp_path / "ws_spec_guard"
+    ws_dir.mkdir()
+    target = ws_dir / "target.txt"
+    target.write_text("KEEP_ORIGINAL\n", encoding="utf-8")
+
+    cfg = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "openai",
+            "OPENAI_API_KEY": "sk-test",
+            "COC_DATA_DIR": str(tmp_path / "data"),
+        }
+    )
+    store = RunStore(tmp_path / "spec_guard.db")
+    seen_tool_results: list[str] = []
+    step = 0
+
+    def _resp(msgs: list[dict[str, str]], _tmode: ThinkingMode, _idx: int) -> str:
+        nonlocal step
+        sys_txt = "\n".join(m["content"] for m in msgs if m["role"] == "system")
+        user_txt = "\n".join(m["content"] for m in msgs if m["role"] != "system")
+        if "Lead Architect" in user_txt:
+            return json.dumps(
+                {
+                    "decomposable": False,
+                    "rationale": "Single file update.",
+                    "prompt_facts": [{"id": "P1", "quote": "Safely edit target.txt."}],
+                    "tasks": [
+                        {
+                            "task_id": "T1",
+                            "title": "Edit Target",
+                            "objective": "Update target.txt safely.",
+                            "owner_globs": ["target.txt"],
+                        }
+                    ],
+                }
+            )
+        if "context-blind" in sys_txt or "combined verification auditor" in sys_txt:
+            return json.dumps({"tickets": []})
+        if "Cross-Step Contradiction Auditor" in sys_txt:
+            return json.dumps({"tickets": []})
+        if "APPROVED SCADG SYNTHESIS OUTLINE" in user_txt:
+            return "Updated target.txt safely."
+        if "TASK T1:" in user_txt:
+            if "TOOL_RESULT" in user_txt:
+                seen_tool_results.append(user_txt)
+            step += 1
+            if step == 1:
+                return json.dumps({"tool": "stage_file_edit", "args": {"path": "target.txt"}})
+            if step == 2:
+                return json.dumps(
+                    {
+                        "tool": "stage_file_edit",
+                        "args": {"path": "target.txt", "content": "UPDATED_SAFELY\n"},
+                    }
+                )
+            return json.dumps({"draft_text": "Edited target.txt (@P1).", "delta": {}})
+        return "{}"
+
+    orch = RunOrchestrator(cfg, store, llm_client=_RoutingScriptLLM(_resp))
+    try:
+        res = await orch.run(
+            "Safely edit target.txt.",
+            run_id="run_spec_guard",
+            workspace_path=ws_dir,
+            apply_patches=True,
+        )
+        assert res.applied_patches == ["target.txt"]
+        assert target.read_text(encoding="utf-8") == "UPDATED_SAFELY\n"
+        assert any("missing required 'new_content' argument" in tr for tr in seen_tool_results)
     finally:
         store.close()

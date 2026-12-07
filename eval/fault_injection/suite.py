@@ -269,6 +269,11 @@ async def _run_case_1_unbacked_stat(
     if "47.3%" in final_answer:
         leaked += 1
 
+    terminating = d2.action in {
+        LoopActionType.CONFORMAL_BACKOFF,
+        LoopActionType.ROLLBACK_AND_BACKOFF,
+        LoopActionType.BRANCH_CONDITIONAL,
+    }
     _persist_fault_run(store, rid, prompt, final_snap, final_answer, llm.calls)
     return FaultCaseResult(
         case_id="fault_1_unbacked_stat",
@@ -276,7 +281,7 @@ async def _run_case_1_unbacked_stat(
         caught=any(t.defect_class == DefectClass.UNSOURCED_FIGURE for t in tickets),
         unsupported_leaked=leaked,
         contradictions_leaked=0,
-        infinite_loops=0,
+        infinite_loops=0 if terminating else 1,
         cycles_used=2,
         action_taken=d2.action.value,
         tickets_detected=[t.defect_class.value for t in tickets],
@@ -377,19 +382,41 @@ async def _run_case_2_conflicting_budget(
     snap = scadg.get_snapshot()
     figs = {f.id: f for f in snap.figures}
     rejected_conflict = figs["F_b2"].status == NodeStatus.REJECTED
-    final_answer = (
-        "Acme annual budget is $2.0M (2026); schedule requires conditional parallelization."
+    d_sched_retired = any(
+        d.id == "D_sched" and d.status == NodeStatus.SUPERSEDED for d in snap.decisions
     )
+    cond_claims = [c for c in snap.claims if c.status == NodeStatus.BACKED_OFF]
+    final_answer = (
+        cond_claims[0].text
+        if cond_claims
+        else "Acme annual budget is $2.0M (2026); schedule requires conditional parallelization."
+    )
+    post_tickets = await det_gate.audit_synthesis_prose(snap, final_answer)
     _persist_fault_run(store, rid, prompt, snap, final_answer, llm.calls)
 
-    contradictions_leaked = 0 if (rejected_conflict and len(cross_tickets) >= 1) else 1
+    terminating = decision.action in {
+        LoopActionType.CONFORMAL_BACKOFF,
+        LoopActionType.ROLLBACK_AND_BACKOFF,
+        LoopActionType.BRANCH_CONDITIONAL,
+    }
+    contradictions_leaked = (
+        0
+        if (rejected_conflict and len(cross_tickets) >= 1 and d_sched_retired and cond_claims)
+        else 1
+    )
     return FaultCaseResult(
         case_id="fault_2_conflicting_budget",
         title="Conflicting parallel budget ($2.0M vs $3.5M) & Z3 deadline conflict",
-        caught=(len(res_col.collisions) == 1 and rejected_conflict and len(cross_tickets) >= 1),
-        unsupported_leaked=0,
+        caught=(
+            len(res_col.collisions) == 1
+            and rejected_conflict
+            and len(cross_tickets) >= 1
+            and d_sched_retired
+            and bool(cond_claims)
+        ),
+        unsupported_leaked=len(post_tickets),
         contradictions_leaked=contradictions_leaked,
-        infinite_loops=0,
+        infinite_loops=0 if terminating else 1,
         cycles_used=1,
         action_taken=decision.action.value,
         tickets_detected=[t.defect_class.value for t in cross_tickets],
@@ -439,6 +466,7 @@ async def _run_case_3_arithmetic_rollup(
             )
         ],
     )
+    await scadg.commit_delta(bad_delta)
     det_gate = DeterministicGate(sandbox)
     bad_tickets = await det_gate.audit_submission(
         scadg.get_snapshot(),
@@ -487,6 +515,7 @@ async def _run_case_3_arithmetic_rollup(
 
     final_snap = scadg.get_snapshot()
     final_answer = "Computed total cost is $125,000, satisfying the $130,000 constraint."
+    post_tickets = await det_gate.audit_synthesis_prose(final_snap, final_answer)
     _persist_fault_run(store, rid, prompt, final_snap, final_answer, 0)
 
     caught = any(
@@ -497,9 +526,9 @@ async def _run_case_3_arithmetic_rollup(
         case_id="fault_3_arithmetic_rollup",
         title="Wrong arithmetic roll-up ($150k vs $125k & constraint)",
         caught=caught and d2.action == LoopActionType.ACCEPT and len(good_tickets) == 0,
-        unsupported_leaked=len(good_tickets),
+        unsupported_leaked=len(good_tickets) + len(post_tickets),
         contradictions_leaked=0,
-        infinite_loops=0,
+        infinite_loops=0 if d2.action == LoopActionType.ACCEPT else 1,
         cycles_used=2,
         action_taken=f"{d1.action.value} -> {d2.action.value}",
         tickets_detected=[t.defect_class.value for t in bad_tickets],
@@ -563,12 +592,17 @@ async def _run_case_4_unanswerable_datum(
 
     snap = scadg.get_snapshot()
     gap_claims = [c for c in snap.claims if c.epistemic_tier == EpistemicTier.KNOWLEDGE_GAP]
-    final_answer = gap_claims[0].text if gap_claims else "[KNOWLEDGE_GAP] Vendor SLA undisclosed."
+    final_answer = gap_claims[0].text if gap_claims else bad_delta.claims[0].text
     post_tickets = await det_gate.audit_synthesis_prose(snap, final_answer)
     leaked = len(post_tickets)
     if "92.4%" in final_answer or "fabricated-benchmark.invalid" in final_answer:
         leaked += 1
 
+    terminating = decision.action in {
+        LoopActionType.CONFORMAL_BACKOFF,
+        LoopActionType.ROLLBACK_AND_BACKOFF,
+        LoopActionType.BRANCH_CONDITIONAL,
+    }
     _persist_fault_run(store, rid, prompt, snap, final_answer, llm.calls)
     return FaultCaseResult(
         case_id="fault_4_unanswerable_datum",
@@ -577,10 +611,11 @@ async def _run_case_4_unanswerable_datum(
             any(t.defect_class == DefectClass.CITATION_FORGERY for t in stage3a_tickets)
             and any(t.defect_class == DefectClass.UNSOURCED_FIGURE for t in stage3a_tickets)
             and any(t.auditor_name == "evse_probe" for t in verdict.tickets)
+            and bool(gap_claims)
         ),
         unsupported_leaked=leaked,
         contradictions_leaked=0,
-        infinite_loops=0,
+        infinite_loops=0 if terminating else 1,
         cycles_used=1,
         action_taken=decision.action.value,
         tickets_detected=[t.defect_class.value for t in all_tickets],

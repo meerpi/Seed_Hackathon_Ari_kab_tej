@@ -19,6 +19,8 @@ from chain_of_command.config import RuntimeConfig
 from chain_of_command.contracts import LLMClientProtocol, RunStoreProtocol
 from chain_of_command.graph.models import (
     BaselineResult,
+    EvidenceNode,
+    EvidenceSourceType,
     GraphDelta,
     PromptFactNode,
     RunState,
@@ -81,6 +83,35 @@ def _looks_like_unparsed_tool_call(text: str) -> bool:
     return '"tool"' in head or '"tool_calls"' in head or '"args"' in head
 
 
+def _extract_final_answer_payload(payload: dict[str, Any] | None) -> str | None:
+    """Unwrap either `{"final_answer": ...}` or pseudo-tool `{"tool": "final_answer", ...}` JSON."""
+    if not payload:
+        return None
+    if "final_answer" in payload:
+        val = payload["final_answer"]
+        return str(val).strip() if val is not None else ""
+    tool_name = str(payload.get("tool") or payload.get("name") or "").strip().lower()
+    if tool_name not in {"final_answer", "final_response", "answer"}:
+        return None
+    raw_args = payload.get("args")
+    if raw_args is None:
+        raw_args = payload.get("arguments", payload.get("input"))
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            loaded = json.loads(raw_args)
+            raw_args = loaded if isinstance(loaded, dict) else {"content": raw_args}
+        except json.JSONDecodeError:
+            return raw_args.strip()
+    if isinstance(raw_args, dict):
+        for key in ("content", "final_answer", "answer", "response", "text", "summary"):
+            if raw_args.get(key):
+                return str(raw_args[key]).strip()
+    for key in ("content", "answer", "response", "text"):
+        if payload.get(key):
+            return str(payload[key]).strip()
+    return None
+
+
 class SingleAgentBaseline:
     """Unhandicapped single-agent ReAct baseline sharing identical model & tool capabilities."""
 
@@ -135,12 +166,39 @@ class SingleAgentBaseline:
                 return f"[Evidence {ev.id} | {ev.locator}]\n{excerpt}"
             if tool_name == "search_files":
                 pattern = str(args.get("pattern", ""))
-                hits = ws.search_files(pattern)
-                return json.dumps({"matches": hits[:100]})
+                hits = ws.search_files(pattern)[:100]
+                ev = EvidenceNode(
+                    id=f"E_search_{uuid.uuid4().hex[:8]}",
+                    source_type=EvidenceSourceType.FILE,
+                    locator=f"search:{pattern[:80]}",
+                    quote_or_stdout=(
+                        "\n".join(hits)
+                        if hits
+                        else f"0 matches in workspace for pattern {pattern!r}."
+                    ),
+                    owner_agent="baseline",
+                    verified=True,
+                )
+                await scadg.commit_delta(
+                    GraphDelta(agent_id="baseline", task_id="baseline", evidence=[ev])
+                )
+                return json.dumps({"evidence_id": ev.id, "matches": hits})
             if tool_name == "stage_file_edit":
-                path = str(args.get("path", ""))
-                new_content = str(args.get("new_content", ""))
-                patch = ws.stage_file_edit("baseline", path, new_content)
+                path = str(args.get("path", "")).strip()
+                if not path:
+                    return (
+                        "Tool error (stage_file_edit): missing required non-empty 'path' argument. "
+                        'Pass {"tool": "stage_file_edit", "args": {"path": "...", "new_content": "..."}}.'
+                    )
+                raw_content = args.get("new_content")
+                if raw_content is None:
+                    raw_content = args.get("content")
+                if raw_content is None:
+                    return (
+                        "Tool error (stage_file_edit): missing required 'new_content' argument. "
+                        'Pass {"tool": "stage_file_edit", "args": {"path": "...", "new_content": "..."}}.'
+                    )
+                patch = ws.stage_file_edit("baseline", path, str(raw_content))
                 return json.dumps(
                     {
                         "staged": True,
@@ -149,7 +207,18 @@ class SingleAgentBaseline:
                     }
                 )
             if tool_name == "python_sandbox":
-                code = str(args.get("code", ""))
+                code = str(
+                    args.get("code")
+                    or args.get("script")
+                    or args.get("python_code")
+                    or args.get("source")
+                    or ""
+                ).strip()
+                if not code:
+                    return (
+                        "Tool error (python_sandbox): missing required non-empty 'code' argument. "
+                        'Pass {"tool": "python_sandbox", "args": {"code": "print(...)"}}.'
+                    )
                 ev, res = await sandbox.execute(code, scadg, "baseline", ro_workspace=ws.jail_root)
                 return json.dumps(
                     {
@@ -324,6 +393,7 @@ class SingleAgentBaseline:
         try:
             turn = 0
             empty_retries = 0
+            trunc_retries = 0
             while turn < self._max_turns:
                 tools_allowed = turn < self._max_turns - 1
                 progress = round(min(0.85, 0.1 + 0.75 * ((turn + 1) / self._max_turns)), 3)
@@ -386,10 +456,47 @@ class SingleAgentBaseline:
                     turn += 1
                     continue
 
-                if payload and "final_answer" in payload:
-                    final_answer = str(payload["final_answer"]).strip()
+                unwrapped_final = _extract_final_answer_payload(payload)
+                if unwrapped_final is not None:
+                    final_answer = unwrapped_final
                 else:
                     final_answer = (resp.text or parsed.reasoning).strip()
+                hit_len_cap = (resp.finish_reason or "").strip().lower() in {"length", "max_tokens"}
+                if (
+                    hit_len_cap
+                    and final_answer
+                    and not _looks_like_unparsed_tool_call(final_answer)
+                    and trunc_retries < 1
+                    and (turn + 1) < self._max_turns
+                ):
+                    trunc_retries += 1
+                    turn += 1
+                    cont_resp = await llm.complete(
+                        [
+                            *messages,
+                            {"role": "assistant", "content": final_answer},
+                            {
+                                "role": "user",
+                                "content": "Continue directly from where you stopped without repeating prior text.",
+                            },
+                        ],
+                        temperature=0.2,
+                        max_tokens=self._config.profile.max_output_tokens_reasoning,
+                        thinking_mode="off",
+                    )
+                    llm_calls += 1
+                    input_tokens += cont_resp.input_tokens
+                    output_tokens += cont_resp.output_tokens
+                    cont_parsed = extract_thought_and_payload(cont_resp)
+                    cont_payload = (
+                        cont_parsed.payload if isinstance(cont_parsed.payload, dict) else None
+                    )
+                    cont_text = (
+                        _extract_final_answer_payload(cont_payload) or cont_resp.text.strip()
+                    )
+                    if cont_text:
+                        final_answer = f"{final_answer.rstrip()}\n{cont_text.lstrip()}".strip()
+                    break
                 if (
                     payload is None
                     and empty_retries < 2

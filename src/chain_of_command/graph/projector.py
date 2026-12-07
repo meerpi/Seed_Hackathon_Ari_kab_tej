@@ -24,10 +24,38 @@ from chain_of_command.graph.models import (
 from chain_of_command.graph.scadg import iter_snapshot_nodes
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'\)\]\},;]+", re.IGNORECASE)
+_AUDIT_NUM_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(\d[\d,]*(?:\.\d+)?)(?:\s*(k|m|b|thousand|million|billion)\b)?",
+    re.IGNORECASE,
+)
+_AUDIT_SCALE_MAP: dict[str, float] = {
+    "k": 1e3,
+    "thousand": 1e3,
+    "m": 1e6,
+    "million": 1e6,
+    "b": 1e9,
+    "billion": 1e9,
+}
 _INACTIVE_BRIEF_STATUSES = frozenset({NodeStatus.REJECTED, NodeStatus.SUPERSEDED, NodeStatus.STALE})
 _INACTIVE_OUTLINE_STATUSES = frozenset(
     {NodeStatus.REJECTED, NodeStatus.SUPERSEDED, NodeStatus.STALE, NodeStatus.DISPUTED}
 )
+
+
+def _extract_audit_nums(text: str) -> set[float]:
+    nums: set[float] = set()
+    for m in _AUDIT_NUM_RE.finditer(text):
+        raw = m.group(1).replace(",", "")
+        try:
+            val = float(raw)
+        except ValueError:
+            continue
+        suffix = (m.group(2) or "").lower()
+        if suffix in _AUDIT_SCALE_MAP:
+            val *= _AUDIT_SCALE_MAP[suffix]
+        if abs(val) > 12.0 or "." in raw:
+            nums.add(round(val, 2))
+    return nums
 
 
 def _extract_urls(text: str) -> list[str]:
@@ -203,6 +231,13 @@ class PromptProjector:
             role_parts.append(f"Depends On Tasks: {', '.join(task.depends_on)}")
         if task.forbidden_overlap:
             role_parts.append(f"Forbidden Overlap: {', '.join(task.forbidden_overlap)}")
+        peers = [
+            f"{t.assigned_agent} ({t.task_id}: {t.title})"
+            for t in snapshot.tasks
+            if t.assigned_agent and t.assigned_agent != task.assigned_agent
+        ]
+        if peers:
+            role_parts.append(f"Peer Specialists: {', '.join(peers)}")
         if task.owner_globs:
             role_parts.append(f"Editable Globs: {', '.join(task.owner_globs)}")
         if task.verification_checklist:
@@ -330,6 +365,7 @@ class PromptProjector:
 
         lines: list[str] = ["BLIND AUDIT SLICE (PERSUASION & IDENTITY STRIPPED)"]
         seen_target_ids: set[str] = set()
+        slice_body: list[str] = []
         for nid in target_node_ids:
             if nid in seen_target_ids:
                 continue
@@ -339,8 +375,24 @@ class PromptProjector:
                 continue
             formatted = _format_audit_node(node)
             if formatted:
-                lines.append(formatted)
+                slice_body.append(formatted)
 
+        # Pull in prompt_facts whose numeric inputs or bound keys match the audited slice so
+        # blind auditors never false-positive on user-supplied caps/thresholds missing from citations.
+        prelim_text = "\n".join(slice_body)
+        prelim_nums = _extract_audit_nums(prelim_text)
+        prelim_lower = prelim_text.lower()
+        for pf in snapshot.prompt_facts:
+            if pf.id in cited_ids or pf.id in target_set:
+                continue
+            pf_nums = _extract_audit_nums(f"{pf.quote} {pf.value or ''}")
+            key_hit = bool(
+                pf.key and len(pf.key.strip()) >= 4 and pf.key.strip().lower() in prelim_lower
+            )
+            if (pf_nums & prelim_nums) or key_hit:
+                cited_ids.add(pf.id)
+
+        lines.extend(slice_body)
         for cid in sorted(cited_ids):
             cnode = node_map.get(cid)
             if cnode is None or getattr(cnode, "status", None) in _INACTIVE_BRIEF_STATUSES:
@@ -348,6 +400,10 @@ class PromptProjector:
             formatted = _format_audit_node(cnode)
             if formatted:
                 lines.append(formatted)
+
+        for patch in snapshot.patches:
+            excerpt = patch.new_content[:1500]
+            lines.append(f"STAGED_PATCH {patch.patch_id} path={patch.relative_path}: {excerpt}")
 
         return "\n".join(lines)
 
@@ -366,25 +422,44 @@ class PromptProjector:
         else:
             sections.append("- (none)")
 
-        verified_evidence = [
-            ev
-            for ev in snapshot.evidence
-            if ev.verified
-            and ev.quote_or_stdout.strip()
-            and ev.source_type
-            in {
-                EvidenceSourceType.PYTHON_SANDBOX,
-                EvidenceSourceType.Z3_SOLVER,
-                EvidenceSourceType.FILE,
-                EvidenceSourceType.WEB_SEARCH,
-                EvidenceSourceType.WEB_FETCH,
-            }
-        ]
-        if verified_evidence:
+        cited_ev_ids: set[str] = set()
+        for f in active_figs:
+            cited_ev_ids.update(f.source_ids)
+        for c in snapshot.claims:
+            if c.status not in _INACTIVE_OUTLINE_STATUSES:
+                cited_ev_ids.update(c.supported_by)
+
+        core_evidence: list[EvidenceNode] = []
+        uncited_web_fetch: list[EvidenceNode] = []
+        uncited_web_search: list[EvidenceNode] = []
+        for ev in snapshot.evidence:
+            if not (ev.verified and ev.quote_or_stdout.strip()):
+                continue
+            if (
+                ev.source_type
+                in {
+                    EvidenceSourceType.PYTHON_SANDBOX,
+                    EvidenceSourceType.Z3_SOLVER,
+                    EvidenceSourceType.FILE,
+                }
+                or ev.id in cited_ev_ids
+            ):
+                core_evidence.append(ev)
+            elif ev.source_type == EvidenceSourceType.WEB_FETCH:
+                uncited_web_fetch.append(ev)
+            elif ev.source_type == EvidenceSourceType.WEB_SEARCH:
+                uncited_web_search.append(ev)
+
+        uncited_web = (uncited_web_fetch + uncited_web_search)[:6]
+        if core_evidence or uncited_web:
             sections.append("\nVERIFIED_EVIDENCE:")
             sections.extend(
                 f"- @{ev.id} [{ev.source_type.value}] {ev.locator}: {ev.quote_or_stdout.strip()[:600]}"
-                for ev in verified_evidence
+                for ev in core_evidence
+            )
+            sections.extend(
+                f"- @{ev.id} [{ev.source_type.value}] {ev.locator}: {ev.quote_or_stdout.strip()[:300]}"
+                for ev in uncited_web
             )
 
         active_claims = [c for c in snapshot.claims if c.status not in _INACTIVE_OUTLINE_STATUSES]
@@ -487,6 +562,14 @@ class PromptProjector:
         sections.extend(f"- {u}" for u in allowed_urls)
         if not allowed_urls:
             sections.append("- (none)")
+
+        if snapshot.patches:
+            sections.append("\nSTAGED_FILE_EDITS:")
+            seen_paths: set[str] = set()
+            for patch in snapshot.patches:
+                if patch.relative_path not in seen_paths:
+                    seen_paths.add(patch.relative_path)
+                    sections.append(f"- {patch.relative_path} (staged edit verified)")
 
         return "\n".join(sections)
 

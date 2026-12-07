@@ -1605,3 +1605,160 @@ async def test_constraint_unit_encoded_binding_dedup_tickets_and_reversed_condit
     )
     assert "A1" not in res.stale_node_ids
     assert scadg.get_snapshot().assumptions[0].status == NodeStatus.PROPOSED
+
+
+@pytest.mark.asyncio
+async def test_ratio_key_value_not_misparsed_unit_aliases_and_replay_dedup() -> None:
+    """Verify Stage 3A fixes: key-value colon parsing, unit aliases, small-int stdout, replay dedup."""
+    matcher = NumericMatcher()
+
+    # 1. Key-value labels & Python dicts must NOT be eaten as ratios; real ratios still match.
+    stdout = (
+        "Storage GB: {0: 50.0, 1: 60.0, 2: 72.0, 3: 86.4}\n"
+        "Year 1: 60.0000000000 GB\n"
+        "Year 3: 86.4000000000 GB\n"
+        "Ratio 3:1 and 16 : 9\n"
+    )
+    qtys = matcher.extract_quantities(stdout)
+    ratios = [q.raw_text for q in qtys if q.unit == "ratio"]
+    assert ratios == ["3:1", "16 : 9"]
+    assert any(matcher.values_match(q, 60.0, "GB", "60.0 GB") for q in qtys)
+    assert any(matcher.values_match(q, 86.4, "GB", "86.4 GB") for q in qtys)
+
+    # 2. Unit aliases: percent_of_ram matches %, ohms/dB extract cleanly, "2 DB servers" is NOT decibels.
+    pct_qtys = matcher.extract_quantities("Recommended shared_buffers is 25% of RAM.")
+    assert any(matcher.values_match(q, 25.0, "percent_of_ram", "25%") for q in pct_qtys)
+    audio_qtys = matcher.extract_quantities("Impedance 120Ohms, 32 Ω, sensitivity 110dB, 93 dB/mW.")
+    assert any(matcher.values_match(q, 120.0, "ohms", "120 ohms") for q in audio_qtys)
+    assert any(matcher.values_match(q, 32.0, "ohm", "32 Ω") for q in audio_qtys)
+    assert any(matcher.values_match(q, 110.0, "dB", "110 dB") for q in audio_qtys)
+    assert any(matcher.values_match(q, 93.0, "dB/mW", "93 dB/mW") for q in audio_qtys)
+    db_qtys = matcher.extract_quantities("Deploy 2 DB servers and 10 DB nodes.")
+    assert all(q.normalized_unit != "db" for q in db_qtys)
+
+    # 3. Replay deduplication + small-literal sandbox fallback + catching a wrong figure in the same batch.
+    code = (
+        "for y, v in [(1, 60.0), (2, 72.0), (3, 86.4)]:\n"
+        "    print(f'Year {y}: {v:.10f} GB')\n"
+        "print('ratio_pair (1, 3)')\n"
+    )
+    ev = EvidenceNode(
+        id="E_sbx_shared",
+        source_type=EvidenceSourceType.PYTHON_SANDBOX,
+        locator="sandbox://python_sandbox/shared",
+        quote_or_stdout="",
+        code=code,
+        owner_agent="spec_1",
+        verified=True,
+    )
+    snap = GraphSnapshot(
+        run_id="run_dedup",
+        prompt_facts=[PromptFactNode(id="P1", quote="Initial 50 GB growing 20%/yr.")],
+        evidence=[ev],
+    )
+    delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        figures=[
+            FigureNode(
+                id="F_y1",
+                entity="db",
+                metric="y1_gb",
+                value=60.0,
+                raw_text="60.0 GB",
+                unit="GB",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_sbx_shared"],
+                owner_agent="spec_1",
+            ),
+            FigureNode(
+                id="F_y3",
+                entity="db",
+                metric="y3_gb",
+                value=86.4,
+                raw_text="86.4 GB",
+                unit="GB",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_sbx_shared"],
+                owner_agent="spec_1",
+            ),
+            FigureNode(
+                id="F_small",
+                entity="recipe",
+                metric="tbsp_count",
+                value=1.0,
+                raw_text="1 tbsp",
+                unit="tbsp",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_sbx_shared"],
+                owner_agent="spec_1",
+            ),
+            FigureNode(
+                id="F_wrong",
+                entity="db",
+                metric="wrong_gb",
+                value=999.0,
+                raw_text="999 GB",
+                unit="GB",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_sbx_shared"],
+                owner_agent="spec_1",
+            ),
+        ],
+    )
+
+    real_sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    batch_calls: list[list[str]] = []
+
+    class _SpySandbox:
+        async def execute(self, *args, **kwargs):  # type: ignore[no-untyped-def] # reason: thin test spy forwarding SandboxProtocol.execute
+            return await real_sbx.execute(*args, **kwargs)
+
+        async def execute_batch(self, checks, *args, **kwargs):  # type: ignore[no-untyped-def] # reason: thin test spy recording check keys
+            batch_calls.append(sorted(checks.keys()))
+            return await real_sbx.execute_batch(checks, *args, **kwargs)
+
+    try:
+        gate = DeterministicGate(_SpySandbox())  # type: ignore[arg-type] # reason: test spy implements SandboxProtocol methods
+        tickets = await gate.audit_submission(
+            snap, delta, "Year 1 is 60.0 GB and Year 3 is 86.4 GB.", "spec_1"
+        )
+        # 4 figures sharing E_sbx_shared execute the script ONCE, not 4 times.
+        assert batch_calls == [["replay_F_y1"]]
+        assert [t.target_node_id for t in tickets] == ["F_wrong"]
+    finally:
+        real_sbx.cleanup_all()
+
+
+def test_numeric_matcher_indian_rupees_ranges_unicode_minus_sci_and_versions() -> None:
+    """Verify INR grouping/scales, range endpoints, Unicode minus, scientific notation, and versions."""
+    matcher = NumericMatcher()
+
+    inr_qtys = matcher.extract_quantities(
+        "Prize pool ₹2,00,000 (Rs. 2,50,000 reserve) plus ₹1.5 crore and ₹5 lakh."
+    )
+    inr_vals = sorted((q.normalized_value, q.normalized_unit) for q in inr_qtys)
+    assert (200_000.0, "INR") in inr_vals
+    assert (250_000.0, "INR") in inr_vals
+    assert (500_000.0, "INR") in inr_vals
+    assert (15_000_000.0, "INR") in inr_vals
+
+    range_qtys = matcher.extract_quantities("Bake 25-35 minutes across Days 6–10 for $100–$150.")
+    range_vals = [(q.normalized_value, q.normalized_unit) for q in range_qtys]
+    assert (25.0, "min") in range_vals
+    assert (35.0, "min") in range_vals
+    assert (6.0, "days") in range_vals
+    assert (10.0, "days") in range_vals
+    assert (100.0, "USD") in range_vals
+    assert (150.0, "USD") in range_vals
+
+    unicode_and_sci = matcher.extract_quantities("Delta −15% at tolerance 1.5e-4 and peak 2.5E+6.")
+    vals = [(round(q.normalized_value, 6), q.normalized_unit) for q in unicode_and_sci]
+    assert (-15.0, "%") in vals
+    assert (0.00015, "") in vals
+    assert (2_500_000.0, "") in vals
+
+    ver_qtys = matcher.extract_quantities("Runs on Python 3.12 and PostgreSQL 16 with 42 req/s.")
+    assert [(round(q.normalized_value, 2), q.normalized_unit) for q in ver_qtys] == [
+        (42.0, "req/s")
+    ]

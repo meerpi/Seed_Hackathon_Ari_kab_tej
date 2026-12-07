@@ -841,3 +841,165 @@ async def test_auditors_markdown_evse_unsat_lines_and_loop_control_hardening() -
     )
     assert llm_never.calls == []
     assert any(c.id == "C1_gap" for c in scadg_ex.get_snapshot().claims)
+
+
+@pytest.mark.asyncio
+async def test_loop_control_stale_exclusion_and_backoff_guards() -> None:
+    """_task_output_node_ids excludes INACTIVE nodes, while backoff protects globals and validates actions."""
+    from chain_of_command.graph.models import ConstraintNode, EdgeType, GraphDelta
+    from chain_of_command.graph.scadg import SCADGEngine
+
+    lc = LoopController(r_max=2, c_max=1)
+    snap_atms = GraphSnapshot(
+        run_id="run_stale_guard",
+        version=1,
+        tasks=[
+            TaskNode(
+                task_id="T_r",
+                title="Rerun",
+                objective="Re-verify",
+                meta_skill="constraint_verifier",
+                assigned_agent="spec_1",
+            )
+        ],
+        claims=[
+            ClaimNode(
+                id="C_old_stale",
+                text="Prior wave claim.",
+                epistemic_tier=EpistemicTier.DERIVED,
+                owner_agent="spec_1",
+                status=NodeStatus.STALE,
+            ),
+            ClaimNode(
+                id="C_bad",
+                text="Bad claim.",
+                epistemic_tier=EpistemicTier.DERIVED,
+                owner_agent="spec_1",
+                status=NodeStatus.PROPOSED,
+            ),
+        ],
+    )
+    d_rework = lc.evaluate_rework(
+        "T_r",
+        [
+            RejectionTicket(
+                ticket_id="tk1",
+                target_node_id="C_bad",
+                defect_class=DefectClass.UNSUPPORTED_CLAIM,
+                auditor_name="det_gate",
+                concrete_evidence="C_bad lacks support.",
+                required_fix="Cite source.",
+            )
+        ],
+        snap_atms,
+    )
+    assert d_rework.action == LoopActionType.REWORK
+    # Prior-wave STALE node was never latched into cleared_nodes, so a follow-up ticket on C_old_stale must not spuriously rollback.
+    d_second = lc.evaluate_rework(
+        "T_r",
+        [
+            RejectionTicket(
+                ticket_id="tk2",
+                target_node_id="C_old_stale",
+                defect_class=DefectClass.UNSUPPORTED_CLAIM,
+                auditor_name="det_gate",
+                concrete_evidence="Stale ref.",
+                required_fix="Refresh ref.",
+            )
+        ],
+        snap_atms,
+    )
+    assert d_second.action in {LoopActionType.REWORK, LoopActionType.ROLLBACK_AND_BACKOFF}
+    assert "Regression detected on previously cleared node" not in d_second.reason
+
+    # Backoff must protect ConstraintNode K1 from SUPERSEDES, drop task_id when real targets exist,
+    # and reject unknown LLM node_ids or BRANCH_CONDITIONAL on non-CONTRADICTION tickets.
+    scadg = SCADGEngine("run_backoff_guards")
+    await scadg.sync_tasks(
+        [
+            TaskNode(
+                task_id="T_g",
+                title="Guard test",
+                objective="Test backoff",
+                meta_skill="constraint_verifier",
+                assigned_agent="spec_1",
+            )
+        ]
+    )
+    await scadg.commit_delta(
+        GraphDelta(
+            agent_id="spec_1",
+            task_id="T_g",
+            constraints=[
+                ConstraintNode(id="K1", description="Global rule", expression_py="1 <= 2")
+            ],
+            claims=[
+                ClaimNode(
+                    id="C_uns",
+                    text="Unsupported 44%.",
+                    epistemic_tier=EpistemicTier.DERIVED,
+                    owner_agent="spec_1",
+                )
+            ],
+        )
+    )
+    llm_tricky = FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "actions": [
+                        {
+                            "node_id": "BOGUS_HALLUCINATED_ID",
+                            "strategy": "STRIP_PRECISION",
+                            "revised_text": "Should never commit.",
+                        },
+                        {
+                            "node_id": "C_uns",
+                            "strategy": "BRANCH_CONDITIONAL",
+                            "revised_text": "Sneak around verification without contradiction.",
+                        },
+                    ]
+                }
+            )
+        ]
+    )
+    tickets = [
+        RejectionTicket(
+            ticket_id="tg_node",
+            target_node_id="C_uns",
+            defect_class=DefectClass.UNSOURCED_FIGURE,
+            auditor_name="det_gate",
+            concrete_evidence="44% has no source.",
+            required_fix="Ground or drop.",
+        ),
+        RejectionTicket(
+            ticket_id="tg_task",
+            target_node_id="T_g",
+            defect_class=DefectClass.UNSUPPORTED_CLAIM,
+            auditor_name="det_gate",
+            concrete_evidence="Task draft empty check.",
+            required_fix="Fix node.",
+        ),
+        RejectionTicket(
+            ticket_id="tg_k1",
+            target_node_id="K1",
+            defect_class=DefectClass.CONSTRAINT_VIOLATION,
+            auditor_name="det_gate",
+            concrete_evidence="Constraint K1 violated by submission.",
+            required_fix="Respect K1.",
+        ),
+    ]
+    backed = await lc.apply_conformal_backoff(
+        scadg, llm_tricky, DeterministicGate(FakeSandbox()), FakeSandbox(), tickets
+    )
+    assert "T_g" not in backed
+    snap_post = scadg.get_snapshot()
+    claim_ids = {c.id for c in snap_post.claims}
+    assert "BOGUS_HALLUCINATED_ID_backed_off" not in claim_ids
+    assert "C_uns_gap" in claim_ids
+    assert "T_g_gap" not in claim_ids
+    k1 = next(k for k in snap_post.constraints if k.id == "K1")
+    assert k1.status != NodeStatus.SUPERSEDED
+    assert not any(
+        e.edge_type == EdgeType.SUPERSEDES and e.target_id == "K1" for e in snap_post.edges
+    )

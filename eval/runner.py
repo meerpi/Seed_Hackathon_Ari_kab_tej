@@ -24,6 +24,8 @@ from chain_of_command.contracts import (
 from chain_of_command.eval.metrics import SymmetricComparator
 from chain_of_command.graph.models import (
     EdgeType,
+    GraphSnapshot,
+    NodeStatus,
     ProseAuditMetrics,
     StrictModel,
 )
@@ -169,23 +171,29 @@ async def run_5_world_eval(
         store if store is not None else RunStore(t_cfg.data_dir / "eval_runs.db")
     )
     comparator = SymmetricComparator()
-
-    worlds = load_world_specs(prompts_path)
-    if world_ids:
-        wanted = set(world_ids)
-        worlds = [w for w in worlds if w.world_id in wanted]
-
-    team_fn = orchestrator_factory or resolve_default_orchestrator
-    base_fn = baseline_factory or resolve_default_baseline
-
     owned_judge: LLMClient | None = None
-    active_judge = judge_llm
-    if active_judge is None and judge_config is not None:
-        owned_judge = LLMClient(judge_config.endpoint)
-        active_judge = owned_judge
-
     world_results: list[WorldResult] = []
     try:
+        worlds = load_world_specs(prompts_path)
+        if world_ids:
+            known_ids = {w.world_id for w in worlds}
+            unknown = sorted(set(world_ids) - known_ids)
+            if unknown:
+                available = ", ".join(w.world_id for w in worlds)
+                raise ValueError(
+                    f"Unknown --world id(s): {', '.join(unknown)}. Available worlds: {available}"
+                )
+            wanted = set(world_ids)
+            worlds = [w for w in worlds if w.world_id in wanted]
+
+        team_fn = orchestrator_factory or resolve_default_orchestrator
+        base_fn = baseline_factory or resolve_default_baseline
+
+        active_judge = judge_llm
+        if active_judge is None and judge_config is not None:
+            owned_judge = LLMClient(judge_config.endpoint)
+            active_judge = owned_judge
+
         with tempfile.TemporaryDirectory(prefix="coc_eval_") as tmp_str:
             tmp_root = Path(tmp_str)
             for idx, world in enumerate(worlds):
@@ -231,6 +239,12 @@ async def run_5_world_eval(
                     workspace_path=base_ws,
                     apply_patches=True,
                 )
+                base_snap = active_store.load_graph_snapshot(base_res.run_id)
+                if base_snap is None and base_res.evidence:
+                    base_snap = GraphSnapshot(
+                        run_id=base_res.run_id,
+                        evidence=list(base_res.evidence),
+                    )
                 ensure_run_persisted(
                     active_store,
                     base_res.run_id,
@@ -239,25 +253,45 @@ async def run_5_world_eval(
                     base_res.final_answer,
                     run_type="baseline",
                     applied_patches=base_res.applied_patches,
+                    snapshot=base_snap,
                 )
 
                 report = await comparator.compare_and_judge_runs(
-                    team_run_id,
-                    base_run_id,
+                    team_res.run_id,
+                    base_res.run_id,
                     active_store,
                     judge_llm=active_judge,
                     seed=seed + idx,
                 )
+                inactive_statuses = {
+                    NodeStatus.REJECTED,
+                    NodeStatus.SUPERSEDED,
+                    NodeStatus.STALE,
+                }
+                status_by_id = {
+                    n.id: getattr(n, "status", None)
+                    for coll in (
+                        team_res.snapshot.figures,
+                        team_res.snapshot.assumptions,
+                        team_res.snapshot.claims,
+                        team_res.snapshot.decisions,
+                    )
+                    for n in coll
+                }
                 contradictions = sum(
-                    1 for e in team_res.snapshot.edges if e.edge_type == EdgeType.CONTRADICTS
+                    1
+                    for e in team_res.snapshot.edges
+                    if e.edge_type == EdgeType.CONTRADICTS
+                    and status_by_id.get(e.source_id) not in inactive_statuses
+                    and status_by_id.get(e.target_id) not in inactive_statuses
                 )
                 world_results.append(
                     WorldResult(
                         world_id=world.world_id,
                         domain=world.domain,
                         title=world.title,
-                        team_run_id=team_run_id,
-                        baseline_run_id=base_run_id,
+                        team_run_id=team_res.run_id,
+                        baseline_run_id=base_res.run_id,
                         blind_winner=report.blind_winner,
                         judge_rationale=report.judge_rationale,
                         team_contradictions=contradictions,

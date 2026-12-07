@@ -1035,11 +1035,33 @@ def test_store_rollback_monotonic_cache_delete_guard_and_bulk_prompts(tmp_path: 
         pairs = store.list_runs_with_prompts(limit=10)
         assert [(st.run_id, p) for st, p in pairs] == [("run_b", "Prompt B"), ("run_a", "Prompt A")]
 
-        # Deleted run_id cannot be resurrected by late update_run_status or save_graph_snapshot.
+        # Deleted run_id cannot be resurrected by late update_run_status, snapshot, event, message, or backup writes.
         assert store.delete_run("run_a") is True
         store.update_run_status(s1.model_copy(update={"state": RunState.COMPLETED}))
         store.save_graph_snapshot(GraphSnapshot(run_id="run_a", version=9))
+        store.append_event("run_a", "late_event", {"ok": False})
+        store.save_message(
+            PeerEnvelope(
+                msg_id="m_late",
+                run_id="run_a",
+                from_agent="spec_1",
+                to_agent="spec_2",
+                intent=MessageIntent.SHARE_EVIDENCE,
+                priority=2,
+                payload="late",
+            )
+        )
+        store.save_patch_backups(
+            [
+                PatchBackup(
+                    run_id="run_a", relative_path="a.txt", existed_before=True, previous_content="x"
+                )
+            ]
+        )
         assert store.get_run_status("run_a") is None
         assert store.load_graph_snapshot("run_a") is None
+        assert store.list_events("run_a") == []
+        assert store.list_messages("run_a") == []
+        assert store.load_patch_backups("run_a") == []
     finally:
         store.close()

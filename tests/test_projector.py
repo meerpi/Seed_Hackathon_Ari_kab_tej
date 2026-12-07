@@ -311,6 +311,37 @@ def test_compile_audit_slice_strips_identities_and_unreferenced_noise() -> None:
     assert "EVIDENCE E_cited" in audit_slice
     assert "0.9995" in audit_slice
 
+    # Constraint/figure thresholds matching prompt_facts must be included automatically even without P* in source_ids.
+    cap_snapshot = GraphSnapshot(
+        run_id="run_cap",
+        prompt_facts=[
+            PromptFactNode(id="P_cap", quote="Strict annual cap of $700,000."),
+            PromptFactNode(id="P_noise", quote="UNRELATED_CAP_NOISE"),
+        ],
+        figures=[
+            FigureNode(
+                id="F_headroom",
+                entity="infra",
+                metric="annual_headroom",
+                value=35200.0,
+                raw_text="$35,200",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["E_sbx_1"],
+            )
+        ],
+        constraints=[
+            ConstraintNode(
+                id="K1",
+                description="Annual cost <= $700,000 cap",
+                expression_py="annual_cost <= 700000",
+                bound_keys=["annual_cost"],
+            )
+        ],
+    )
+    cap_slice = projector.compile_audit_slice(cap_snapshot, ["F_headroom", "K1"])
+    assert "PROMPT_FACT P_cap" in cap_slice
+    assert "UNRELATED_CAP_NOISE" not in cap_slice
+
 
 def test_compile_synthesis_outline_approved_only_and_owner_free() -> None:
     projector = PromptProjector(EPISTEMIC_CONSTITUTION, META_SKILLS)
@@ -495,3 +526,72 @@ def test_compile_worker_brief_caps_long_objective_preserving_meta_skill_tickets_
     assert "MUST_SURVIVE_LONG_OBJECTIVE" in brief
     assert "ACTIVE_CONSTRAINTS:" in brief
     assert "@K1:" in brief
+
+
+def test_compile_synthesis_outline_trims_uncited_web_bloat_preserving_cited_and_urls() -> None:
+    projector = PromptProjector(EPISTEMIC_CONSTITUTION, META_SKILLS)
+    evidence: list[EvidenceNode] = [
+        EvidenceNode(
+            id="E_sbx_1",
+            source_type=EvidenceSourceType.PYTHON_SANDBOX,
+            locator="sandbox://calc/1",
+            quote_or_stdout="total=4040000",
+            owner_agent="spec_1",
+        ),
+        EvidenceNode(
+            id="E_file_1",
+            source_type=EvidenceSourceType.FILE,
+            locator="spec.md:L1-L5",
+            quote_or_stdout="cap=4500000",
+            owner_agent="spec_1",
+        ),
+    ]
+    for i in range(12):
+        evidence.append(
+            EvidenceNode(
+                id=f"E_fetch_{i}",
+                source_type=EvidenceSourceType.WEB_FETCH,
+                locator=f"https://docs.example.org/p{i}",
+                url=f"https://docs.example.org/p{i}",
+                quote_or_stdout=f"Fetched doc {i} " + ("x" * 500),
+                owner_agent="spec_1",
+            )
+        )
+        evidence.append(
+            EvidenceNode(
+                id=f"E_web_{i}",
+                source_type=EvidenceSourceType.WEB_SEARCH,
+                locator=f"ddg://q{i}",
+                url=f"https://search.example.org/s{i}",
+                quote_or_stdout=f"Search snippet {i} " + ("y" * 500),
+                owner_agent="spec_1",
+            )
+        )
+
+    snapshot = GraphSnapshot(
+        run_id="run_web_bloat",
+        evidence=evidence,
+        claims=[
+            ClaimNode(
+                id="C1",
+                text="Cited fetch 11 and search 11.",
+                epistemic_tier=EpistemicTier.SOURCE_VERIFIED,
+                supported_by=["E_fetch_11", "E_web_11"],
+                owner_agent="spec_1",
+                status=NodeStatus.VERIFIED,
+            )
+        ],
+    )
+    outline = projector.compile_synthesis_outline(snapshot)
+    ev_section = outline.split("VERIFIED_EVIDENCE:", 1)[1].split("VERIFIED_CLAIMS:", 1)[0]
+    ev_lines = [line for line in ev_section.splitlines() if line.startswith("- @")]
+    # Keeps E_sbx_1 + E_file_1 + 2 cited web + at most 6 uncited web = 10 lines (out of 26 evidence nodes)
+    assert len(ev_lines) == 10
+    assert "@E_sbx_1" in ev_section
+    assert "@E_file_1" in ev_section
+    assert "@E_fetch_11" in ev_section
+    assert "@E_web_11" in ev_section
+    # All 24 web URLs remain preserved in ALLOWED_URLS
+    urls_section = outline.split("ALLOWED_URLS:", 1)[1]
+    assert "https://docs.example.org/p0" in urls_section
+    assert "https://search.example.org/s10" in urls_section

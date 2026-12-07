@@ -896,3 +896,70 @@ async def test_cli_observatory_controller_security_ab_patches_shared_cancel_and_
         assert host_by_port[8000] == "0.0.0.0"
     finally:
         store.close()
+
+
+def test_cli_rejects_missing_cloud_api_key_json_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Missing cloud API keys fail fast without creating FAILED DB rows and respect --json."""
+    for k in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "COC_LLM_API_KEY",
+        "COC_LLM_BASE_URL",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    db_dir = tmp_path / "nokey_coc"
+    code = cli.main(
+        [
+            "run",
+            "--json",
+            "--provider",
+            "openai",
+            "--data-dir",
+            str(db_dir),
+            "Hello",
+        ]
+    )
+    assert code == 1
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["error_type"] == "ValueError"
+    assert "OPENAI_API_KEY" in err_payload["error"]
+    store = RunStore(db_dir / "coc.db")
+    try:
+        assert store.list_runs() == []
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_controller_launch_rejects_missing_cloud_api_key_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Observatory launch rejects missing cloud keys before queuing any SQLite run."""
+    for k in (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "COC_LLM_API_KEY",
+        "COC_LLM_BASE_URL",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    db_dir = tmp_path / "nokey_ctrl"
+    store = RunStore(db_dir / "coc.db")
+    try:
+        cfg = resolve_config(env={}, tool_args={"provider": "openai", "data_dir": str(db_dir)})
+        ctrl = cli._ObservatoryRunController(cfg, store)
+        with pytest.raises(ValueError, match="OPENAI_API_KEY"):
+            await ctrl.launch({"prompt": "Hello from UI", "mode": "team"})
+        assert store.list_runs() == []
+    finally:
+        store.close()

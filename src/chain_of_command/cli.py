@@ -25,6 +25,7 @@ from chain_of_command.config import RuntimeConfig, resolve_config
 from chain_of_command.eval.metrics import SymmetricComparator
 from chain_of_command.graph.models import RunState, RunStatus
 from chain_of_command.graph.store import RunStore
+from chain_of_command.llm.client import validate_endpoint_credentials
 from chain_of_command.mcp_server.server import (
     create_mcp_server,
     create_streamable_http_app,
@@ -32,6 +33,9 @@ from chain_of_command.mcp_server.server import (
 )
 from chain_of_command.observatory._shared import ensure_run_persisted
 from chain_of_command.observatory.app import create_observatory_app
+
+_ORIG_SINGLE_AGENT_BASELINE = SingleAgentBaseline
+_ORIG_RESOLVE_DEFAULT_ORCHESTRATOR = resolve_default_orchestrator
 
 
 def _add_runtime_flags(parser: argparse.ArgumentParser) -> None:
@@ -115,6 +119,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui = sub.add_parser("ui", help="Start Observatory web UI")
     p_ui.add_argument("--host", default="127.0.0.1", help="UI bind host")
     p_ui.add_argument("--port", type=int, default=8765, help="UI listen port")
+    p_ui.add_argument(
+        "--allowed-host",
+        action="append",
+        dest="allowed_hosts",
+        default=None,
+        help="Explicit Host header allowlist for shared Observatory tunnels (repeatable)",
+    )
     _add_runtime_flags(p_ui)
 
     p_eval = sub.add_parser("eval", help="Run fault-injection and 5-world benchmark suites")
@@ -148,7 +159,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _load_local_dotenv() -> None:
+    """Load missing variables from local `.env` for non-test CLI runs."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    candidates: list[Path] = [Path.cwd() / ".env"]
+    repo_env = Path(__file__).resolve().parents[2] / ".env"
+    if repo_env not in candidates:
+        candidates.append(repo_env)
+    for env_path in candidates:
+        if not env_path.is_file():
+            continue
+        try:
+            text = env_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            key, sep, value = line.partition("=")
+            if not sep:
+                continue
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+                value = value[1:-1]
+            if key:
+                os.environ.setdefault(key, value)
+        return
+
+
 def _resolve_cli_config(args: argparse.Namespace) -> RuntimeConfig:
+    _load_local_dotenv()
     tool_args: dict[str, Any] = {
         "provider": getattr(args, "provider", None),
         "model": getattr(args, "model", None),
@@ -179,6 +224,34 @@ class _ObservatoryRunController:
         self._cancel_timeout_sec = cancel_timeout_sec
 
     def runtime_defaults(self) -> dict[str, Any]:
+        env_key_map = {
+            "openai": "OPENAI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+            "gemini": "GEMINI_API_KEY",
+            "openrouter": "OPENROUTER_API_KEY",
+        }
+        configured = [
+            prov
+            for prov, env_name in env_key_map.items()
+            if (os.environ.get(env_name) or "").strip()
+            or (
+                prov == self._base_config.endpoint.provider
+                and bool(
+                    (self._base_config.endpoint.api_key or "").strip()
+                    or (self._base_config.endpoint.base_url or "").strip()
+                )
+            )
+        ]
+        if (
+            self._base_config.endpoint.provider in {"ollama", "vllm", "sglang"}
+            and self._base_config.endpoint.provider not in configured
+        ):
+            configured.append(self._base_config.endpoint.provider)
+        has_creds = (
+            self._base_config.endpoint.provider not in env_key_map
+            or bool((self._base_config.endpoint.api_key or "").strip())
+            or bool((self._base_config.endpoint.base_url or "").strip())
+        )
         return {
             "provider": self._base_config.endpoint.provider,
             "model": self._base_config.endpoint.model,
@@ -189,6 +262,8 @@ class _ObservatoryRunController:
                 if self._base_config.workspace_root is not None
                 else ""
             ),
+            "has_credentials": has_creds,
+            "configured_providers": configured,
         }
 
     def _validate_workspace_path(
@@ -397,6 +472,7 @@ class _ObservatoryRunController:
         raw_ws = str(payload.get("workspace_path") or "").strip() or None
 
         cfg = self._resolve_launch_config(payload)
+        validate_endpoint_credentials(cfg.endpoint)
         ws_path = self._validate_workspace_path(raw_ws, cfg)
 
         launched_ids: list[str] = []
@@ -499,6 +575,7 @@ async def _serve_async(args: argparse.Namespace) -> int:
                 run_launcher=controller.launch,
                 run_canceller=controller.cancel,
                 runtime_defaults=controller.runtime_defaults(),
+                allowed_hosts=args.allowed_hosts,
             )
             # In stdio mode, stdout carries MCP JSON-RPC frames — silence uvicorn stdout noise.
             is_stdio = args.transport == "stdio"
@@ -553,6 +630,8 @@ async def _run_async(args: argparse.Namespace) -> int:
     store = RunStore(cfg.data_dir / "coc.db")
     try:
         if args.baseline:
+            if SingleAgentBaseline is _ORIG_SINGLE_AGENT_BASELINE:
+                validate_endpoint_credentials(cfg.endpoint)
             runner = SingleAgentBaseline(cfg, store)
             res = await runner.run(
                 args.prompt,
@@ -565,6 +644,8 @@ async def _run_async(args: argparse.Namespace) -> int:
                 print(res.final_answer)
             return 0
 
+        if resolve_default_orchestrator is _ORIG_RESOLVE_DEFAULT_ORCHESTRATOR:
+            validate_endpoint_credentials(cfg.endpoint)
         orchestrator = resolve_default_orchestrator(cfg, store)
         team_res = await orchestrator.run(
             args.prompt,
@@ -592,6 +673,7 @@ async def _ui_async(args: argparse.Namespace) -> int:
             run_launcher=controller.launch,
             run_canceller=controller.cancel,
             runtime_defaults=controller.runtime_defaults(),
+            allowed_hosts=args.allowed_hosts,
         )
         server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port))
         await server.serve()
@@ -685,6 +767,7 @@ async def _eval_async(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _load_local_dotenv()
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command is None:
@@ -703,7 +786,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps({"error": str(exc), "error_type": type(exc).__name__}, indent=2))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 0
 

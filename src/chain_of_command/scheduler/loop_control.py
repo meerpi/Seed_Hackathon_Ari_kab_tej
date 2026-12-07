@@ -134,7 +134,13 @@ class LoopController:
         task_id: str,
         failing_set: set[str],
     ) -> set[str]:
-        """Return output node IDs scoped to ``task_id`` (excluding global constraints/evidence)."""
+        """Return active output node IDs scoped to ``task_id`` (excluding global/inactive nodes)."""
+        inactive = {
+            NodeStatus.REJECTED,
+            NodeStatus.SUPERSEDED,
+            NodeStatus.STALE,
+            NodeStatus.DISPUTED,
+        }
         task_owners = {t.assigned_agent for t in snapshot.tasks if t.task_id == task_id}
         output_nodes = (
             *snapshot.figures,
@@ -142,11 +148,12 @@ class LoopController:
             *snapshot.claims,
             *snapshot.decisions,
         )
+        active_nodes = [n for n in output_nodes if n.status not in inactive]
         if not task_owners and failing_set:
             task_owners = {n.owner_agent for n in output_nodes if n.id in failing_set}
         if task_owners:
-            return {n.id for n in output_nodes if n.owner_agent in task_owners}
-        return {n.id for n in output_nodes}
+            return {n.id for n in active_nodes if n.owner_agent in task_owners}
+        return {n.id for n in active_nodes}
 
     def can_cascade(self) -> bool:
         """Return True if another ATMS cascade wave is allowed under global `c_max`."""
@@ -292,9 +299,40 @@ class LoopController:
             return []
 
         snapshot = scadg.get_snapshot()
+        task_node_ids = {t.task_id for t in snapshot.tasks}
+        node_tickets = [t for t in valid_tickets if t.target_node_id not in task_node_ids]
+        if node_tickets:
+            valid_tickets = node_tickets
+
         target_ids = sorted({t.target_node_id for t in valid_tickets})
+        target_id_set = set(target_ids)
+        tickets_by_node: dict[str, list[RejectionTicket]] = {}
+        for t in valid_tickets:
+            tickets_by_node.setdefault(t.target_node_id, []).append(t)
+
         claim_by_id = {c.id: c for c in snapshot.claims}
         matcher = NumericMatcher()
+        inactive_statuses = {
+            NodeStatus.REJECTED,
+            NodeStatus.SUPERSEDED,
+            NodeStatus.STALE,
+            NodeStatus.DISPUTED,
+        }
+        snapshot_node_ids = snapshot.all_node_ids()
+        protected_ids = {
+            n.id for n in (*snapshot.constraints, *snapshot.prompt_facts, *snapshot.evidence)
+        }
+        supersedable_ids = snapshot_node_ids - protected_ids
+        active_cond_targets = {
+            n.id
+            for n in (
+                *snapshot.figures,
+                *snapshot.assumptions,
+                *snapshot.claims,
+                *snapshot.decisions,
+            )
+            if n.status not in inactive_statuses and n.id not in target_id_set
+        } | {n.id for n in (*snapshot.constraints, *snapshot.prompt_facts)}
 
         # --- Attempt 1 (and ONLY 1) targeted LLM micro-call with thinking_mode="off" ---
         ticket_brief = "\n".join(
@@ -323,7 +361,6 @@ class LoopController:
         draft_parts: list[str] = []
         handled_ids: set[str] = set()
 
-        snapshot_node_ids = snapshot.all_node_ids()
         if self._budget is None or not self._budget.exhausted():
             try:
                 resp, parsed = await llm.complete_json_with_repair(
@@ -354,7 +391,13 @@ class LoopController:
                         strategy = str(item.get("strategy", "")).strip().upper()
                         raw_rev = item.get("revised_text")
                         revised_text = str(raw_rev).strip() if raw_rev is not None else ""
-                        if not nid or not revised_text or revised_text.lower() in {"none", "null"}:
+                        if (
+                            not nid
+                            or nid not in target_id_set
+                            or nid in handled_ids
+                            or not revised_text
+                            or revised_text.lower() in {"none", "null"}
+                        ):
                             continue
 
                         if strategy == "PROMOTE_ASSUMPTION_WITH_THRESHOLD":
@@ -398,7 +441,7 @@ class LoopController:
                                     status=NodeStatus.BACKED_OFF,
                                 )
                             )
-                            if nid in snapshot_node_ids:
+                            if nid in supersedable_ids:
                                 new_edges.append(
                                     GraphEdge(
                                         source_id=f"{nid}_backed_off",
@@ -408,20 +451,34 @@ class LoopController:
                                     )
                                 )
                         elif strategy == "BRANCH_CONDITIONAL":
-                            cond_target = str(item.get("conditional_on") or nid).strip()
+                            if not any(
+                                t.defect_class == DefectClass.CONTRADICTION
+                                for t in tickets_by_node.get(nid, ())
+                            ):
+                                continue
+                            cond_target = str(item.get("conditional_on") or "").strip()
                             handled_ids.add(nid)
                             draft_parts.append(revised_text)
                             new_claims.append(
                                 ClaimNode(
                                     id=f"{nid}_conditional",
                                     text=revised_text,
-                                    epistemic_tier=EpistemicTier.EXPLICIT_ASSUMPTION,
-                                    supported_by=[nid] if nid in snapshot_node_ids else [],
+                                    epistemic_tier=EpistemicTier.KNOWLEDGE_GAP,
+                                    supported_by=[],
                                     owner_agent="conformal_backoff",
                                     status=NodeStatus.BACKED_OFF,
                                 )
                             )
-                            if cond_target in snapshot_node_ids:
+                            if nid in supersedable_ids:
+                                new_edges.append(
+                                    GraphEdge(
+                                        source_id=f"{nid}_conditional",
+                                        target_id=nid,
+                                        edge_type=EdgeType.SUPERSEDES,
+                                        reason="Conformal back-off replaced conflicting claim with conditional branch",
+                                    )
+                                )
+                            if cond_target in active_cond_targets and cond_target != nid:
                                 new_edges.append(
                                     GraphEdge(
                                         source_id=f"{nid}_conditional",
@@ -445,7 +502,7 @@ class LoopController:
                                     status=NodeStatus.BACKED_OFF,
                                 )
                             )
-                            if nid in snapshot_node_ids:
+                            if nid in supersedable_ids:
                                 new_edges.append(
                                     GraphEdge(
                                         source_id=f"{nid}_backed_off",
@@ -485,9 +542,6 @@ class LoopController:
         # --- Pure-Deterministic Safety Net (guaranteed termination, 0 extra LLM calls) ---
         fallback_claims: list[ClaimNode] = []
         fallback_edges: list[GraphEdge] = []
-        tickets_by_node: dict[str, list[RejectionTicket]] = {}
-        for t in valid_tickets:
-            tickets_by_node.setdefault(t.target_node_id, []).append(t)
 
         for nid in target_ids:
             node_tickets = tickets_by_node[nid]
@@ -510,12 +564,12 @@ class LoopController:
                         status=NodeStatus.BACKED_OFF,
                     )
                 )
-                if nid in snapshot_node_ids:
+                if nid in supersedable_ids:
                     fallback_edges.append(
                         GraphEdge(
                             source_id=f"{nid}_conditional",
                             target_id=nid,
-                            edge_type=EdgeType.CONDITIONAL_ON,
+                            edge_type=EdgeType.SUPERSEDES,
                             reason="Deterministic fallback preserving unresolved contradiction transparently.",
                         )
                     )
@@ -526,18 +580,13 @@ class LoopController:
                     else "Unverified finding requires direct primary-source verification."
                 )
                 reason_labels = {
-                    "UNSOURCED_FIGURE": "missing primary-source backing",
-                    "CITATION_FORGERY": "unverified URL or citation",
-                    "ARITHMETIC_MISMATCH": "unreconciled calculation",
-                    "UNIT_MISMATCH": "unit or scale mismatch",
-                    "CONSTRAINT_VIOLATION": "failed constraint check",
-                    "ASSUMPTION_UNDECLARED": "undeclared assumption or threshold",
-                    "UNBOUND_QUALIFIER": "missing scope qualifier",
-                    "FALSE_CERTAINTY": "unsupported certainty",
-                    "HESITATION_FLAG": "uncertain reasoning",
-                    "CAUSAL_LEAP": "unsupported causal jump",
-                    "CROSS_STEP_INCONSISTENCY": "conflict with prior findings",
-                    "SCHEMA_VIOLATION": "incomplete verification record",
+                    DefectClass.UNSOURCED_FIGURE.value: "missing primary-source backing",
+                    DefectClass.CONTRADICTION.value: "unresolved contradiction",
+                    DefectClass.UNSUPPORTED_CLAIM.value: "missing supporting evidence",
+                    DefectClass.CONSTRAINT_VIOLATION.value: "failed constraint check",
+                    DefectClass.HESITATION_FLAG.value: "uncertain reasoning",
+                    DefectClass.CITATION_FORGERY.value: "unverified URL or citation",
+                    DefectClass.UNIT_MISMATCH.value: "unit or scale mismatch",
                 }
                 reasons = ", ".join(
                     sorted(
@@ -562,7 +611,7 @@ class LoopController:
                         status=NodeStatus.BACKED_OFF,
                     )
                 )
-                if nid in snapshot_node_ids:
+                if nid in supersedable_ids:
                     fallback_edges.append(
                         GraphEdge(
                             source_id=f"{nid}_gap",

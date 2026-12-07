@@ -4,571 +4,2496 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Chain of Command — Observatory</title>
-  <link rel="icon" href="/favicon.ico" type="image/svg+xml" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <meta name="description" content="Chain of Command: offline-first, model-agnostic multi-agent verification runtime over MCP with SQLite SCADG state, Python/SymPy/Z3 checks, and blind audits." />
+  <meta property="og:title" content="Chain of Command — Multi-Agent Verification Observatory" />
+  <meta property="og:description" content="Coordinate parallel AI specialists around shared verifiable state, deterministic code checks, and blind A/B grading over MCP." />
+  <link rel="icon" href="/static/logo.png" type="image/png" />
+  <link rel="stylesheet" href="/static/styles.css?v=34" />
 </head>
 <body>
-  <a class="skip-link" href="#main-workbench">Skip to workbench</a>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
 
-  <!-- Unified 2px geometric wayfinding SVG icon sprite -->
+  <!-- Unified Geometric SVG Icon Sprite -->
   <svg class="svg-sprite" aria-hidden="true" focusable="false">
     <defs>
-      <symbol id="ic-arrow-right" viewBox="0 0 24 24">
-        <path d="M4 12h15m-6-6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+      <symbol id="ic-home" viewBox="0 0 24 24">
+        <path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6h-5v6H4a1 1 0 0 1-1-1v-9.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
       </symbol>
-      <symbol id="ic-arrow-up" viewBox="0 0 24 24">
-        <path d="M12 20V5m-6 6 6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+      <symbol id="ic-stack" viewBox="0 0 24 24">
+        <ellipse cx="12" cy="6" rx="8" ry="3" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <path d="M4 6v6c0 1.66 3.58 3 8 3s8-1.34 8-3V6M4 12v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6" fill="none" stroke="currentColor" stroke-width="1.9"/>
       </symbol>
-      <symbol id="ic-arrow-down" viewBox="0 0 24 24">
-        <path d="M12 4v15m-6-6 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+      <symbol id="ic-target" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <path d="M12 2v3M12 19v3M2 12h3M19 12h3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
       </symbol>
-      <symbol id="ic-chevron-right" viewBox="0 0 24 24">
-        <path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/>
+      <symbol id="ic-split" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="7.5" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <rect x="13.5" y="4" width="7.5" height="16" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/>
       </symbol>
-      <symbol id="ic-plus" viewBox="0 0 24 24">
-        <path d="M12 4v16M4 12h16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"/>
+      <symbol id="ic-plug" viewBox="0 0 24 24">
+        <circle cx="6" cy="12" r="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <circle cx="18" cy="6" r="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <circle cx="18" cy="18" r="2.5" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <path d="M8.3 10.9 15.7 7.1M8.3 13.1l7.4 3.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
       </symbol>
-      <symbol id="ic-stop" viewBox="0 0 24 24">
-        <rect x="6" y="6" width="12" height="12" fill="currentColor"/>
+      <symbol id="ic-book" viewBox="0 0 24 24">
+        <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5V5.5Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+        <path d="M4 18.5A2.5 2.5 0 0 1 6.5 16H20" fill="none" stroke="currentColor" stroke-width="1.9"/>
       </symbol>
-      <symbol id="ic-check" viewBox="0 0 24 24">
-        <path d="M4.5 12.5 9.5 17.5 19.5 6.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="square" stroke-linejoin="miter"/>
+      <symbol id="ic-settings" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.4 1.09H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
       </symbol>
-      <symbol id="ic-cross" viewBox="0 0 24 24">
-        <path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"/>
-      </symbol>
-      <symbol id="ic-loop" viewBox="0 0 24 24">
-        <path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 0 1-13.7 5.6L4 15.5M4 20v-4.5h4.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter"/>
+      <symbol id="ic-bell" viewBox="0 0 24 24">
+        <path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9ZM13.73 21a2 2 0 0 1-3.46 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
       </symbol>
       <symbol id="ic-search" viewBox="0 0 24 24">
-        <circle cx="10.5" cy="10.5" r="6" fill="none" stroke="currentColor" stroke-width="2.2"/>
-        <path d="m15.2 15.2 4.8 4.8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"/>
+        <circle cx="10.5" cy="10.5" r="6.2" fill="none" stroke="currentColor" stroke-width="2"/>
+        <path d="m15.2 15.2 4.8 4.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
       </symbol>
-      <symbol id="ic-sun" viewBox="0 0 24 24">
-        <circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="2.2"/>
-        <path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square"/>
+      <symbol id="ic-arrow-right" viewBox="0 0 24 24">
+        <path d="M4 12h15m-5.5-5.5L19 12l-5.5 5.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
       </symbol>
-      <symbol id="ic-moon" viewBox="0 0 24 24">
-        <path d="M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10Z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="miter"/>
+      <symbol id="ic-arrow-up" viewBox="0 0 24 24">
+        <path d="M12 19V5m-5.5 5.5L12 5l5.5 5.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
       </symbol>
-      <symbol id="ic-menu" viewBox="0 0 24 24">
-        <path d="M3 6h18M3 12h18M3 18h18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square"/>
+      <symbol id="ic-arrow-down" viewBox="0 0 24 24">
+        <path d="M12 5v14m-5.5-5.5L12 19l5.5-5.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ic-chevron-right" viewBox="0 0 24 24">
+        <path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ic-plus" viewBox="0 0 24 24">
+        <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ic-minus" viewBox="0 0 24 24">
+        <path d="M5 12h14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ic-cross" viewBox="0 0 24 24">
+        <path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ic-check" viewBox="0 0 24 24">
+        <path d="m5 12.5 4.5 4.5L19 7" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ic-loop" viewBox="0 0 24 24">
+        <path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 0 1-13.7 5.6L4 15.5M4 20v-4.5h4.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ic-stop" viewBox="0 0 24 24">
+        <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>
+      </symbol>
+      <symbol id="ic-copy" viewBox="0 0 24 24">
+        <rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" fill="none" stroke="currentColor" stroke-width="1.9"/>
+      </symbol>
+      <symbol id="ic-trash" viewBox="0 0 24 24">
+        <path d="M4 6h16M9 6V4h6v2M7 6l1 14h8l1-14M10 10v6M14 10v6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
       </symbol>
       <symbol id="ic-eye" viewBox="0 0 24 24">
-        <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z" fill="none" stroke="currentColor" stroke-width="2.1"/>
+        <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z" fill="none" stroke="currentColor" stroke-width="1.9"/>
         <circle cx="12" cy="12" r="2.8" fill="currentColor"/>
       </symbol>
       <symbol id="ic-shuffle" viewBox="0 0 24 24">
-        <path d="M3 7h4l10 10h4M17 4l4 3-4 3M3 17h4l3-3M14 10l3-3h4M17 14l4 3-4 3" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter"/>
+        <path d="M3 7h4l10 10h4M17 4l4 3-4 3M3 17h4l3-3M14 10l3-3h4M17 14l4 3-4 3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
       </symbol>
-      <symbol id="ic-copy" viewBox="0 0 24 24">
-        <rect x="9" y="9" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.1"/>
-        <path d="M5 15H4V4h11v1" fill="none" stroke="currentColor" stroke-width="2.1"/>
+      <symbol id="ic-expand" viewBox="0 0 24 24">
+        <path d="M15 4h5v5M9 20H4v-5M20 4l-6 6M4 20l6-6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
       </symbol>
-      <symbol id="ic-inspect" viewBox="0 0 24 24">
-        <rect x="3" y="4" width="18" height="16" fill="none" stroke="currentColor" stroke-width="2.1"/>
-        <path d="M14 4v16" fill="none" stroke="currentColor" stroke-width="2.1"/>
+      <symbol id="ic-menu" viewBox="0 0 24 24">
+        <path d="M4 6h16M4 12h16M4 18h16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
       </symbol>
-      <symbol id="ic-trash" viewBox="0 0 24 24">
-        <path d="M4 6h16M9 6V4h6v2M7 6l1 14h8l1-14M10 10v6M14 10v6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter"/>
+      <symbol id="ic-user" viewBox="0 0 24 24">
+        <circle cx="12" cy="8.5" r="3.4" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <path d="M5 19.5c0-3.4 3.1-5.6 7-5.6s7 2.2 7 5.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ic-team" viewBox="0 0 24 24">
+        <circle cx="9" cy="8.5" r="2.8" fill="none" stroke="currentColor" stroke-width="1.8"/>
+        <path d="M3.5 19c0-2.8 2.4-4.6 5.5-4.6s5.5 1.8 5.5 4.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <circle cx="16.5" cy="9.5" r="2.3" fill="none" stroke="currentColor" stroke-width="1.8"/>
+        <path d="M16 14.7c2.4.3 4.5 1.8 4.5 4.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ic-shield" viewBox="0 0 24 24">
+        <path d="M12 3 4.5 6.2v5.4c0 4.7 3.2 8.7 7.5 9.9 4.3-1.2 7.5-5.2 7.5-9.9V6.2L12 3Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+        <path d="m8.8 12.2 2.2 2.2 4.3-4.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ic-cpu" viewBox="0 0 24 24">
+        <rect x="6" y="6" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <rect x="9.5" y="9.5" width="5" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.8"/>
+        <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ic-sun" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ic-moon" viewBox="0 0 24 24">
+        <path d="M19.5 14.5A7.5 7.5 0 0 1 9.5 4.5a7.5 7.5 0 1 0 10 10Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ic-info" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <path d="M12 11v5M12 8h.01" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ic-play" viewBox="0 0 24 24">
+        <polygon points="8,6 18,12 8,18" fill="currentColor"/>
+      </symbol>
+      <symbol id="ic-chart" viewBox="0 0 24 24">
+        <path d="M4 19h16M7 15v-3.5M12 15V7.5M17 15v-5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </symbol>
+      <symbol id="ic-clock" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/>
+        <path d="M12 7.5v5l3.2 1.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ic-zap" viewBox="0 0 24 24">
+        <path d="M13 2 4.5 13.5H12l-1 8.5 8.5-11.5H12L13 2Z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="ic-chevrons-left" viewBox="0 0 24 24">
+        <path d="m11 17-5-5 5-5M18 17l-5-5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
       </symbol>
     </defs>
   </svg>
 
-  <!-- Overhead Wayfinding Command Band -->
-  <header class="sign-band" role="banner">
-    <div class="sign-left">
-      <button
-        type="button"
-        id="btn-concourse-toggle"
-        class="btn-picto mobile-only"
-        aria-label="Toggle run archive"
-        aria-controls="concourse-rail"
-        aria-expanded="false"
-      >
-        <svg class="ic" aria-hidden="true"><use href="#ic-menu"/></svg>
-      </button>
-      <div class="picto-tile" aria-hidden="true">
-        <svg class="ic ic-lg"><use href="#ic-arrow-right"/></svg>
-      </div>
-      <div id="header-gate-code" class="gate-code" aria-label="Active run code">--</div>
-      <div class="sign-identity">
-        <h1 id="header-run-title" class="sign-title">Chain of Command Observatory</h1>
-        <p id="header-run-meta" class="sign-sub">Select a run from the concourse or launch a new verification run</p>
-      </div>
-    </div>
-
-    <span id="header-verdict-pill" class="signal-tag" role="status" aria-live="polite">
-      <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-check"/></svg>
-      <span id="header-verdict-text">IDLE</span>
-    </span>
-
-    <div class="sign-right">
-
-      <button type="button" id="btn-cancel-run" class="btn-sign btn-danger" aria-label="Cancel active run" hidden>
-        <span class="btn-picto-inline" aria-hidden="true"><svg class="ic ic-sm"><use href="#ic-stop"/></svg></span>
-        <span>Cancel Run</span>
-      </button>
-
-      <button type="button" id="btn-launch-open" class="btn-sign btn-primary" aria-label="Launch verification run">
-        <span class="btn-picto-inline" aria-hidden="true"><svg class="ic ic-sm"><use href="#ic-plus"/></svg></span>
-        <span>Launch Run</span>
-      </button>
-
-      <button
-        type="button"
-        id="btn-inspector-toggle"
-        class="btn-picto tablet-only"
-        aria-label="Toggle proof plate inspector"
-        aria-controls="proof-rail"
-        aria-expanded="false"
-      >
-        <svg class="ic" aria-hidden="true"><use href="#ic-inspect"/></svg>
-      </button>
-
-      <button
-        type="button"
-        id="btn-theme-toggle"
-        class="btn-picto"
-        aria-label="Switch to Night Split-Flap board"
-        title="Toggle Daylight / Night Split-Flap board"
-      >
-        <svg id="theme-icon" class="ic" aria-hidden="true"><use href="#ic-moon"/></svg>
-      </button>
-    </div>
-  </header>
-
-  <!-- Sub-Navigation Corridor Bar -->
-  <nav class="sub-nav" aria-label="Observatory bays">
-    <div class="nav-tabs" role="tablist" aria-label="Verification views">
-      <button
-        type="button"
-        role="tab"
-        id="tab-verdict"
-        class="nav-tab active"
-        data-view="verdict"
-        aria-selected="true"
-        aria-controls="view-verdict"
-      >
-        <span>Verdict Bay</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        id="tab-dag"
-        class="nav-tab"
-        data-view="dag"
-        aria-selected="false"
-        aria-controls="view-dag"
-      >
-        <span>DAG Corridors</span>
-        <span id="count-dag" class="tab-count">(0)</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        id="tab-scadg"
-        class="nav-tab"
-        data-view="scadg"
-        aria-selected="false"
-        aria-controls="view-scadg"
-      >
-        <span>SCADG Proofs</span>
-        <span id="count-scadg" class="tab-count">(0)</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        id="tab-comms"
-        class="nav-tab"
-        data-view="comms"
-        aria-selected="false"
-        aria-controls="view-comms"
-      >
-        <span>P2P Comms</span>
-        <span id="count-comms" class="tab-count">(0)</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        id="tab-rework"
-        class="nav-tab"
-        data-view="rework"
-        aria-selected="false"
-        aria-controls="view-rework"
-      >
-        <span>Rework &amp; Diffs</span>
-        <span id="count-rework" class="tab-count">(0)</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        id="tab-compare"
-        class="nav-tab"
-        data-view="compare"
-        aria-selected="false"
-        aria-controls="view-compare"
-      >
-        <span>Blind A/B Gate</span>
-      </button>
-    </div>
-
-    <div class="sub-nav-status">
-      <span id="sse-indicator" class="board-telemetry" role="status" aria-live="polite">
-        <span class="telemetry-dot" aria-hidden="true"></span>
-        <span id="sse-text">SNAPSHOT SYNCED</span>
-      </span>
-      <span id="backup-indicator" class="board-telemetry board-telemetry-accent" hidden>
-        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-loop"/></svg>
-        <span id="backup-text">BACKUP READY</span>
-      </span>
-      <button
-        type="button"
-        id="btn-desktop-concourse"
-        class="btn-nav-rail desktop-only"
-        aria-label="Toggle Run Concourse sidebar"
-        aria-pressed="false"
-        title="Collapse or expand Run Concourse ([)"
-      >
-        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-menu"/></svg>
-        <span>Runs</span>
-      </button>
-      <button
-        type="button"
-        id="btn-desktop-inspector"
-        class="btn-nav-rail desktop-only"
-        aria-label="Toggle Proof Plate Inspector sidebar"
-        aria-pressed="false"
-        title="Collapse or expand Proof Plate Inspector (])"
-      >
-        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-inspect"/></svg>
-        <span>Proof Rail</span>
-      </button>
-    </div>
-  </nav>
-
-  <!-- Mobile backdrop for slide-over rails -->
   <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
 
-  <!-- 3-Column Concourse Shell -->
-  <div id="workbench-grid" class="workbench-grid">
-    <!-- Left Rail: Run Archive Concourse -->
-    <aside id="concourse-rail" class="concourse-rail" aria-label="Run archive">
-      <div class="rail-header">
-        <h2 class="rail-title">Run Concourse <span id="runs-total-count" class="inline-count">(0)</span></h2>
-        <div class="rail-header-actions">
-          <button type="button" id="btn-refresh-runs" class="btn-ghost-sm" title="Refresh runs" aria-label="Refresh run list">
-            <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-loop"/></svg>
-          </button>
-          <button type="button" id="btn-concourse-close" class="btn-ghost-sm mobile-only" aria-label="Close run archive">
-            <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-cross"/></svg>
+  <!-- ================================================================== -->
+  <!-- PUBLIC SHELL (Shared Header + Landing, Standalone Demo, Auth)      -->
+  <!-- ================================================================== -->
+  <div id="public-shell" class="landing-page">
+    <!-- Top Centered Rounded Navbar (hidden on Auth view) -->
+    <header id="public-nav-bar" class="lp-nav-bar">
+      <div class="lp-nav-inner">
+        <div class="lp-brand-group">
+          <a href="#landing-hero" class="lp-brand" data-enter-app="landing" data-landing-scroll="landing-hero">
+            <span class="brand-hex-badge" aria-hidden="true">
+              <img src="/static/logo.png" alt="" class="brand-logo-img" width="32" height="32" decoding="async" />
+            </span>
+            <span class="lp-brand-name">Chain of Command</span>
+          </a>
+        </div>
+
+        <nav class="lp-nav-links" aria-label="Public navigation">
+          <button type="button" class="lp-nav-link is-active" data-public-nav="landing" data-landing-scroll="landing-hero">Product</button>
+          <button type="button" class="lp-nav-link" data-public-nav="architecture" data-landing-scroll="landing-architecture">Architecture</button>
+          <button type="button" class="lp-nav-link" data-public-nav="faq" data-landing-scroll="landing-faq">FAQ</button>
+          <button type="button" class="lp-nav-link" data-public-nav="docs" data-enter-app="docs">Docs</button>
+          <button type="button" class="lp-nav-link" data-public-nav="demo" data-enter-app="demo">Demo</button>
+        </nav>
+
+        <div class="lp-nav-actions">
+          <a
+            href="https://github.com/meerpi/Seed_Hackathon_Ari_kab_tej"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="lp-github-link"
+            aria-label="Chain of Command GitHub repository"
+          >
+            <svg viewBox="0 0 24 24" class="ic" aria-hidden="true">
+              <path fill="currentColor" d="M12 2C6.48 2 2 6.59 2 12.25c0 4.53 2.87 8.37 6.84 9.73.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.9 1.57 2.35 1.12 2.92.85.09-.66.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05A9.35 9.35 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.94-2.34 4.81-4.57 5.06.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.81 0 .27.18.59.69.49A10.26 10.26 0 0 0 22 12.25C22 6.59 17.52 2 12 2Z"/>
+            </svg>
+          </a>
+          <button type="button" id="btn-lp-launch" class="btn-brand-cta lp-launch-btn" data-enter-app="workbench">
+            <span>Launch App</span>
+            <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
           </button>
         </div>
       </div>
+    </header>
 
-      <div class="concourse-controls">
-        <label class="search-wrap">
-          <span class="sr-only">Filter runs by prompt, model, or run ID</span>
-          <svg class="ic ic-sm search-ic" aria-hidden="true"><use href="#ic-search"/></svg>
-          <input
-            type="search"
-            id="run-search"
-            class="field-input"
-            placeholder="Filter prompt, ID, or model…"
-            autocomplete="off"
-          />
-        </label>
-        <div class="filter-pills" role="group" aria-label="Run type filter">
-          <button type="button" class="filter-pill active" data-run-filter="all">All</button>
-          <button type="button" class="filter-pill" data-run-filter="team">Team</button>
-          <button type="button" class="filter-pill" data-run-filter="baseline">Baseline</button>
-        </div>
+    <!-- ================================================================ -->
+    <!-- LANDING PAGE (Marketing & Architecture Overview)                 -->
+    <!-- ================================================================ -->
+    <div id="page-landing" class="public-view">
+
+    <!-- Light Radiant Hero Band -->
+    <section id="landing-hero" class="lp-hero-band">
+      <div class="lp-hero-wave" aria-hidden="true">
+        <svg viewBox="0 0 1440 440" preserveAspectRatio="none">
+          <defs>
+            <linearGradient id="lpWaveBack" x1="0%" y1="50%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#e4cefe" stop-opacity="0.78"/>
+              <stop offset="52%" stop-color="#ead9fe" stop-opacity="0.52"/>
+              <stop offset="100%" stop-color="#dec3fd" stop-opacity="0.88"/>
+            </linearGradient>
+            <linearGradient id="lpWaveFront" x1="0%" y1="40%" x2="100%" y2="10%">
+              <stop offset="0%" stop-color="#bc7dff" stop-opacity="0.92"/>
+              <stop offset="38%" stop-color="#cc9eff" stop-opacity="0.62"/>
+              <stop offset="68%" stop-color="#c387ff" stop-opacity="0.72"/>
+              <stop offset="100%" stop-color="#b56cff" stop-opacity="0.92"/>
+            </linearGradient>
+          </defs>
+          <path d="M-20,334 C220,388 500,412 840,384 C1120,360 1300,318 1460,268 L1460,440 L-20,440 Z" fill="url(#lpWaveBack)"/>
+          <path d="M-20,356 C250,414 550,432 890,398 C1160,372 1330,334 1460,296 L1460,440 L-20,440 Z" fill="url(#lpWaveFront)"/>
+          <path class="lp-wave-bottom" d="M-20,396 C260,436 590,444 940,418 C1190,400 1350,372 1460,352 L1460,440 L-20,440 Z"/>
+        </svg>
       </div>
 
-      <ul id="run-list" class="run-list" aria-label="Recorded runs"></ul>
-    </aside>
+      <div class="lp-container">
+        <div class="lp-hero-grid">
+          <!-- Left Hero Copy -->
+          <div class="lp-hero-copy">
+            <span class="lp-kicker-pill">
+              <svg viewBox="0 0 24 24" class="ic ic-xs" aria-hidden="true">
+                <path d="M13 2 4.5 13.5H12l-1 8.5 8.5-11.5H12L13 2Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+              </svg>
+              <span>Multi-Agent Verification Platform</span>
+            </span>
+            <h1 class="lp-hero-title">
+              Orchestrate AI agents.<br />
+              <span class="lp-hero-title-accent">Verify every decision.</span>
+            </h1>
+            <p class="lp-hero-sub">
+              A model-agnostic, offline-first system that plans, verifies, audits, and delivers reliable answers through coordinated AI agents.
+            </p>
+            <div class="lp-cta-row">
+              <button type="button" id="btn-lp-demo" class="btn-brand-cta lp-cta-primary" data-enter-app="workbench" data-preload-demo="1">
+                <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-play"/></svg>
+                <span>Try Live Demo</span>
+              </button>
+              <button type="button" id="btn-lp-arch" class="lp-cta-secondary" data-landing-scroll="landing-architecture">
+                <svg class="ic ic-sm lp-cta-ic" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 4 4 8.5 12 13l8-4.5L12 4ZM4 12.5 12 17l8-4.5M4 16.5 12 21l8-4.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <span>View Architecture</span>
+              </button>
+            </div>
+          </div>
 
-    <!-- Center Bay: Active Verification Surface -->
-    <main id="main-workbench" class="center-bay" tabindex="-1">
-      <!-- Route Strip: 4-Stage Pipeline Wayfinding -->
-      <section id="route-strip" class="route-strip" aria-label="Verification pipeline summary">
-        <button type="button" class="route-step" data-jump-view="dag">
-          <span class="route-step-top">
-            <span class="route-step-label">01 PLAN</span>
-            <svg class="ic ic-xs route-step-arrow" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
-          </span>
-          <strong id="stage-plan-val" class="route-step-val">0 Tasks</strong>
-          <span id="stage-plan-sub" class="route-step-sub">DAG schedule</span>
-        </button>
-        <button type="button" class="route-step" data-jump-view="scadg">
-          <span class="route-step-top">
-            <span class="route-step-label">02 EVIDENCE</span>
-            <svg class="ic ic-xs route-step-arrow" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
-          </span>
-          <strong id="stage-evidence-val" class="route-step-val">0 Proofs</strong>
-          <span id="stage-evidence-sub" class="route-step-sub">Sandbox &amp; files</span>
-        </button>
-        <button type="button" class="route-step" data-jump-view="rework">
-          <span class="route-step-top">
-            <span class="route-step-label">03 AUDIT</span>
-            <svg class="ic ic-xs route-step-arrow" aria-hidden="true"><use href="#ic-loop"/></svg>
-          </span>
-          <strong id="stage-audit-val" class="route-step-val">0 Tickets</strong>
-          <span id="stage-audit-sub" class="route-step-sub">Rework &amp; patches</span>
-        </button>
-        <button type="button" class="route-step" data-jump-view="verdict">
-          <span class="route-step-top">
-            <span class="route-step-label">04 VERDICT</span>
-            <svg class="ic ic-xs route-step-arrow" aria-hidden="true"><use href="#ic-check"/></svg>
-          </span>
-          <strong id="stage-verdict-val" class="route-step-val">--</strong>
-          <span id="stage-verdict-sub" class="route-step-sub">Prose grounding</span>
-        </button>
-      </section>
+          <!-- Directly Embedded Hero Verification Visual -->
+          <div class="lp-hero-diagram">
+            <img
+              src="/static/hero-stack.jpg"
+              alt="Chain of Command verification flow: Plan, Verify, Audit, Deliver"
+              class="lp-hero-img"
+              width="1024"
+              height="655"
+              decoding="async"
+            />
+          </div>
+        </div>
+      </div>
+    </section>
 
-      <!-- Active Run Error / Live Banner -->
-      <section id="run-alert-banner" class="alert-band" role="alert" hidden></section>
+    <!-- How Chain of Command Works Animated Pipeline Section -->
+    <section id="landing-how-it-works" class="lp-how-light-section">
+      <div class="lp-container">
+        <header class="lp-section-header">
+          <h2 class="lp-section-title">How <span class="lp-hero-title-accent">Chain of Command</span> Works</h2>
+          <p class="lp-section-sub">A structured, verifiable execution pipeline for complex questions.</p>
+        </header>
 
-      <!-- VIEW 1 (Default): Verdict Bay -->
-      <section id="view-verdict" class="bay-panel active" role="tabpanel" aria-labelledby="tab-verdict">
-        <div id="prompt-sheet" class="sheet sheet-prompt">
-          <div class="sheet-summary">
-            <button
-              type="button"
-              id="btn-prompt-toggle"
-              class="btn-prompt-toggle"
-              aria-expanded="true"
-              aria-controls="verdict-prompt-body"
-            >
-              <span class="sheet-summary-title">Task Prompt</span>
-              <span id="prompt-toggle-hint" class="mono-meta">Hide</span>
+        <div class="lp-pipeline-row">
+          <article class="lp-light-card lp-step-1">
+            <div class="lp-step-top">
+              <span class="lp-light-icon-box" aria-hidden="true">
+                <svg class="ic ic-xs" viewBox="0 0 24 24">
+                  <rect x="5" y="4" width="14" height="16" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.9"/>
+                  <path d="M8.5 9h7M8.5 12.5h7M8.5 16h4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+              </span>
+              <span class="lp-light-num">01</span>
+              <h3 class="lp-step-name">Plan</h3>
+            </div>
+            <p class="lp-step-desc">Lead architect breaks down the problem and assigns specialist agents.</p>
+          </article>
+
+          <span class="lp-step-arrow lp-arrow-1" aria-hidden="true">
+            <svg viewBox="0 0 26 16" class="lp-pipe-arrow-svg">
+              <path d="M2,8 L21,8 M16.5,3.5 L22,8 L16.5,12.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+
+          <article class="lp-light-card lp-step-2">
+            <div class="lp-step-top">
+              <span class="lp-light-icon-box" aria-hidden="true">
+                <svg class="ic ic-xs" viewBox="0 0 24 24">
+                  <path d="M12 4 4 8.5 12 13l8-4.5L12 4ZM4 12.5 12 17l8-4.5M4 16.5 12 21l8-4.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </span>
+              <span class="lp-light-num">02</span>
+              <h3 class="lp-step-name">Execute</h3>
+            </div>
+            <p class="lp-step-desc">Specialist agents work in parallel with dependency control.</p>
+          </article>
+
+          <span class="lp-step-arrow lp-arrow-2" aria-hidden="true">
+            <svg viewBox="0 0 26 16" class="lp-pipe-arrow-svg">
+              <path d="M2,8 L21,8 M16.5,3.5 L22,8 L16.5,12.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+
+          <article class="lp-light-card lp-step-3">
+            <div class="lp-step-top">
+              <span class="lp-light-icon-box" aria-hidden="true">
+                <svg class="ic ic-xs"><use href="#ic-shield"/></svg>
+              </span>
+              <span class="lp-light-num">03</span>
+              <h3 class="lp-step-name">Verify</h3>
+            </div>
+            <p class="lp-step-desc">Deterministic checks (Python, SymPy, Z3) and context-blind audits.</p>
+          </article>
+
+          <span class="lp-step-arrow lp-arrow-3" aria-hidden="true">
+            <svg viewBox="0 0 26 16" class="lp-pipe-arrow-svg">
+              <path d="M2,8 L21,8 M16.5,3.5 L22,8 L16.5,12.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+
+          <article class="lp-light-card lp-step-4">
+            <div class="lp-step-top">
+              <span class="lp-light-icon-box" aria-hidden="true">
+                <svg class="ic ic-xs"><use href="#ic-loop"/></svg>
+              </span>
+              <span class="lp-light-num">04</span>
+              <h3 class="lp-step-name">Rework</h3>
+            </div>
+            <p class="lp-step-desc">Rejects inconsistent or unsupported claims and triggers targeted fixes.</p>
+          </article>
+
+          <span class="lp-step-arrow lp-arrow-4" aria-hidden="true">
+            <svg viewBox="0 0 26 16" class="lp-pipe-arrow-svg">
+              <path d="M2,8 L21,8 M16.5,3.5 L22,8 L16.5,12.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
+
+          <article class="lp-light-card lp-light-card-highlight lp-step-5">
+            <div class="lp-step-top">
+              <span class="lp-light-icon-box lp-light-icon-box-active" aria-hidden="true">
+                <svg class="ic ic-xs" viewBox="0 0 24 24">
+                  <circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.9"/>
+                  <path d="m8.8 12.3 2.2 2.2 4.4-4.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </span>
+              <span class="lp-light-num">05</span>
+              <h3 class="lp-step-name">Deliver</h3>
+            </div>
+            <p class="lp-step-desc">A single, verified answer with traceable evidence and audit summary.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture & Use Cases Section with Flowing Pastel Wave -->
+    <section id="landing-architecture" class="lp-arch-section">
+      <div class="lp-arch-wave" aria-hidden="true">
+        <svg viewBox="0 0 1440 620" preserveAspectRatio="none">
+          <defs>
+            <linearGradient id="lpArchSilkA" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#ede5fc" stop-opacity="0.92"/>
+              <stop offset="50%" stop-color="#e3d7fb" stop-opacity="0.72"/>
+              <stop offset="100%" stop-color="#f2ecfe" stop-opacity="0.9"/>
+            </linearGradient>
+            <linearGradient id="lpArchSilkB" x1="0%" y1="100%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#e5d9fc" stop-opacity="0.75"/>
+              <stop offset="100%" stop-color="#f5f0fe" stop-opacity="0.88"/>
+            </linearGradient>
+          </defs>
+          <path class="lp-wave-top-cap" d="M-40,0 L1480,0 L1480,58 C1220,108 920,18 560,64 C260,102 90,26 -40,68 Z"/>
+          <path d="M-40,86 C260,136 580,32 980,82 C1220,112 1380,68 1480,88 L1480,536 C1180,486 860,564 460,518 C220,490 60,542 -40,512 Z" fill="url(#lpArchSilkA)"/>
+          <path d="M-40,340 C320,410 680,260 1100,320 C1280,346 1400,295 1480,315 L1480,562 C1160,516 840,592 440,548 C210,522 60,572 -40,544 Z" fill="url(#lpArchSilkB)"/>
+          <path class="lp-wave-top-cap" d="M-40,552 C280,512 620,592 980,554 C1220,528 1370,568 1480,542 L1480,620 L-40,620 Z"/>
+        </svg>
+      </div>
+
+      <div class="lp-container">
+        <header class="lp-section-header">
+          <h2 class="lp-section-title">Built for <span class="lp-hero-title-accent">Forensic Trust</span></h2>
+          <p class="lp-section-sub">Shared graph state, deterministic code gates, and blind evaluation built into one MCP runtime.</p>
+        </header>
+
+        <div class="lp-arch-grid">
+          <article class="lp-arch-card">
+            <div class="lp-arch-head">
+              <span class="lp-arch-icon-bare" aria-hidden="true">
+                <svg class="ic"><use href="#ic-stack"/></svg>
+              </span>
+              <h3>Typed SQLite SCADG</h3>
+            </div>
+            <p>Locks immutable <code>@P#</code> prompt facts, hashed tool outputs, figures, claims, assumptions, and executable constraints with ATMS invalidation.</p>
+          </article>
+
+          <article class="lp-arch-card">
+            <div class="lp-arch-head">
+              <span class="lp-arch-icon-bare" aria-hidden="true">
+                <svg viewBox="0 0 24 24" class="ic"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M13.5 5l-3 14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </span>
+              <h3>Code Gate &amp; Blind Auditors</h3>
+            </div>
+            <p>Replays Python/SymPy/Z3 computations deterministically with zero LLM calls, followed by 3 persuasion-stripped context-blind auditors.</p>
+          </article>
+
+          <article class="lp-arch-card">
+            <div class="lp-arch-head">
+              <span class="lp-arch-icon-bare" aria-hidden="true">
+                <svg viewBox="0 0 24 24" class="ic">
+                  <path d="M5 20V13M10 20V7M15 20v-9M20 20V4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                </svg>
+              </span>
+              <h3>Live Inspection &amp; Blind A/B</h3>
+            </div>
+            <p>Inspect DAG execution, trace proof chains, review unified patch diffs with automatic rollback backups, and grade runs blind.</p>
+          </article>
+        </div>
+
+        <div id="landing-use-cases" class="lp-usecase-row">
+          <article class="lp-arch-card">
+            <div class="lp-arch-head">
+              <span class="lp-arch-icon-bare" aria-hidden="true">
+                <svg viewBox="0 0 24 24" class="ic">
+                  <rect x="4" y="4" width="16" height="16" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.9"/>
+                  <path d="M8 15v-3.5M12 15V9M16 15v-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                </svg>
+              </span>
+              <h3>Budget &amp; Financial Audits</h3>
+            </div>
+            <p>Check multi-quarter projections, surge caps, and unit conversions with exact Python arithmetic.</p>
+          </article>
+
+          <article class="lp-arch-card">
+            <div class="lp-arch-head">
+              <span class="lp-arch-icon-bare" aria-hidden="true">
+                <svg class="ic"><use href="#ic-shield"/></svg>
+              </span>
+              <h3>SLA &amp; Z3 Constraint Verification</h3>
+            </div>
+            <p>Validate latency, availability targets, and logical invariants formally via Z3 &amp; SymPy.</p>
+          </article>
+
+          <article class="lp-arch-card">
+            <div class="lp-arch-head">
+              <span class="lp-arch-icon-bare" aria-hidden="true">
+                <svg class="ic"><use href="#ic-split"/></svg>
+              </span>
+              <h3>Blind Single vs Team A/B</h3>
+            </div>
+            <p>Benchmark a solo baseline LLM side-by-side against multi-agent verification with stripped labels.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- FAQ Accordion Section -->
+    <section id="landing-faq" class="lp-faq-section">
+      <div class="lp-container">
+        <header class="lp-section-header lp-faq-header">
+          <h2 class="lp-section-title">Frequently <span class="lp-hero-title-accent">Asked Questions</span></h2>
+          <p class="lp-section-sub">How Chain of Command keeps multi-agent workflows grounded, bounded, and model-agnostic.</p>
+        </header>
+
+        <div class="lp-faq-list">
+          <details name="coc-faq" class="lp-faq-item" open>
+            <summary class="lp-faq-summary">
+              <span>What makes Chain of Command different from a single-agent prompt?</span>
+              <span class="lp-faq-toggle" aria-hidden="true">
+                <svg viewBox="0 0 24 24" class="ic ic-xs"><path d="M6 12h12M12 6v12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg>
+              </span>
+            </summary>
+            <div class="lp-faq-body">
+              <p>Instead of trusting one unverified LLM response, a Lead Architect breaks the request into dependencies across parallel specialists, stores immutable <code>@P#</code> prompt facts and hashed tool outputs in SQLite SCADG, runs deterministic code checks (Stage 3A), and requires approval from three context-blind auditors before delivery.</p>
+            </div>
+          </details>
+
+          <details name="coc-faq" class="lp-faq-item">
+            <summary class="lp-faq-summary">
+              <span>How does Stage 3A block hallucinated numbers and fabricated links?</span>
+              <span class="lp-faq-toggle" aria-hidden="true">
+                <svg viewBox="0 0 24 24" class="ic ic-xs"><path d="M6 12h12M12 6v12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg>
+              </span>
+            </summary>
+            <div class="lp-faq-body">
+              <p>Executable figures are replayed directly inside an isolated Python/SymPy/Z3 sandbox with stripped environment variables and zero LLM involvement. Any numeric discrepancy beyond tolerance or any URL absent verbatim from the prompt or logged web evidence triggers a deterministic rejection before synthesis.</p>
+            </div>
+          </details>
+
+          <details name="coc-faq" class="lp-faq-item">
+            <summary class="lp-faq-summary">
+              <span>Can I run everything locally and offline with my own LLM or Ollama?</span>
+              <span class="lp-faq-toggle" aria-hidden="true">
+                <svg viewBox="0 0 24 24" class="ic ic-xs"><path d="M6 12h12M12 6v12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg>
+              </span>
+            </summary>
+            <div class="lp-faq-body">
+              <p>Yes. Chain of Command is model-agnostic and offline-first: point Settings (or BYOK <code>X-LLM-*</code> request headers) to Ollama, OpenAI, Anthropic, or any OpenAI-compatible endpoint. Persistence, verification gates, sandboxes, and bundled typography all run on your local machine.</p>
+            </div>
+          </details>
+
+          <details name="coc-faq" class="lp-faq-item">
+            <summary class="lp-faq-summary">
+              <span>How does the Blind A/B Gate compare Single Agent vs. Multi-Agent Team runs?</span>
+              <span class="lp-faq-toggle" aria-hidden="true">
+                <svg viewBox="0 0 24 24" class="ic ic-xs"><path d="M6 12h12M12 6v12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg>
+              </span>
+            </summary>
+            <div class="lp-faq-body">
+              <p>Running an A/B Race executes both a baseline solo agent and the full Chain of Command team on the same prompt, then strips run metadata, model names, and empty source columns so you inspect Responses A and B fairly before clicking Reveal Identities &amp; Scorecard.</p>
+            </div>
+          </details>
+
+          <details name="coc-faq" class="lp-faq-item">
+            <summary class="lp-faq-summary">
+              <span>How do agents rework issues without getting stuck in infinite loops?</span>
+              <span class="lp-faq-toggle" aria-hidden="true">
+                <svg viewBox="0 0 24 24" class="ic ic-xs"><path d="M6 12h12M12 6v12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg>
+              </span>
+            </summary>
+            <div class="lp-faq-body">
+              <p>Rejections create targeted tickets pointing to exact claim or figure IDs (<code>@C#</code>, <code>@F#</code>). Dependency-tracked ATMS invalidates only affected downstream claims under strict hop and attempt budgets—healthy specialist branches are preserved cleanly.</p>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- Wavy Cosmic Violet Footer -->
+    <footer class="lp-footer">
+      <div class="lp-footer-wave" aria-hidden="true">
+        <svg viewBox="0 0 1440 124" preserveAspectRatio="none">
+          <defs>
+            <linearGradient id="lpFootCrestGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#312067"/>
+              <stop offset="50%" stop-color="#2c1d61"/>
+              <stop offset="100%" stop-color="#241c4f"/>
+            </linearGradient>
+          </defs>
+          <path class="lp-footer-wave-light" d="M-40,0 L1480,0 L1480,44 C1220,96 920,18 580,58 C300,90 120,26 -40,62 Z"/>
+          <path d="M-40,48 C180,10 430,82 780,38 C1080,2 1300,66 1480,34 L1480,124 L-40,124 Z" fill="#cdb5fd" opacity="0.52"/>
+          <path d="M-40,64 C220,24 500,92 860,48 C1150,12 1330,72 1480,46 L1480,124 L-40,124 Z" fill="#6d3cd8" opacity="0.68"/>
+          <path d="M-40,80 C240,42 520,104 900,60 C1180,28 1340,82 1480,58 L1480,124 L-40,124 Z" fill="url(#lpFootCrestGrad)"/>
+        </svg>
+      </div>
+      <div class="lp-container">
+        <div class="lp-footer-grid">
+          <div class="lp-footer-brand-col">
+            <a href="#landing-hero" class="lp-footer-brand" data-landing-scroll="landing-hero">
+              <span class="brand-hex-badge" aria-hidden="true">
+                <img src="/static/logo.png" alt="" class="brand-logo-img" width="32" height="32" decoding="async" />
+              </span>
+              <span>Chain of Command</span>
+            </a>
+            <p class="lp-footer-desc">
+              Multi-agent verification runtime combining SQLite SCADG provenance, deterministic Python/SymPy/Z3 execution gates, and context-blind audit consensus.
+            </p>
+            <div class="lp-footer-status">
+              <span class="lp-footer-dot" aria-hidden="true"></span>
+              <span>Offline-First · Local MCP Runtime</span>
+            </div>
+          </div>
+
+          <div class="lp-footer-col">
+            <h4>Platform</h4>
+            <ul>
+              <li><button type="button" class="lp-footer-link" data-landing-scroll="landing-hero">Overview</button></li>
+              <li><button type="button" class="lp-footer-link" data-landing-scroll="landing-how-it-works">5-Stage Pipeline</button></li>
+              <li><button type="button" class="lp-footer-link" data-landing-scroll="landing-architecture">Architecture</button></li>
+              <li><button type="button" class="lp-footer-link" data-landing-scroll="landing-faq">FAQ</button></li>
+            </ul>
+          </div>
+
+          <div class="lp-footer-col">
+            <h4>Workspace</h4>
+            <ul>
+              <li><button type="button" class="lp-footer-link" data-enter-app="workbench">Workbench</button></li>
+              <li><button type="button" class="lp-footer-link" data-enter-app="runs">Runs &amp; DAGs</button></li>
+              <li><button type="button" class="lp-footer-link" data-enter-app="observatory">Observatory</button></li>
+              <li><button type="button" class="lp-footer-link" data-enter-app="compare">Blind A/B Gate</button></li>
+            </ul>
+          </div>
+
+          <div class="lp-footer-col">
+            <h4>Resources</h4>
+            <ul>
+              <li><button type="button" class="lp-footer-link" data-enter-app="demo">Product Demo</button></li>
+              <li><button type="button" class="lp-footer-link" data-enter-app="mcp">MCP &amp; Integrations</button></li>
+              <li><button type="button" class="lp-footer-link" data-enter-app="docs">Documentation</button></li>
+              <li>
+                <a
+                  href="https://github.com/meerpi/Seed_Hackathon_Ari_kab_tej"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="lp-footer-link"
+                >GitHub Repository ↗</a>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="lp-footer-bottom">
+          <span>© 2026 Chain of Command · SEED Brief 02</span>
+          <span>Model-Agnostic · 100% Traceable · Observatory UI :8765 · MCP :8000</span>
+        </div>
+      </div>
+    </footer>
+    </div>
+
+    <!-- ================================================================ -->
+    <!-- STANDALONE PUBLIC DEMO PAGE (Visible to everyone, no sidebar)    -->
+    <!-- ================================================================ -->
+    <section id="page-demo" class="public-view demo-standalone-page" aria-label="Product Demo" hidden>
+      <div class="demo-shell">
+        <header class="obs-page-header demo-page-header">
+          <div>
+            <span class="wb-kicker-badge">Live Public Walkthrough</span>
+            <h1 class="page-title-xl">Chain of Command — Demo</h1>
+            <p class="page-sub-lead">Watch how Lead planning, SQLite SCADG provenance, deterministic Python/SymPy/Z3 checks, and blind audits eliminate hallucinations end-to-end.</p>
+          </div>
+          <div class="obs-header-controls">
+            <button type="button" class="btn-outline" data-enter-app="landing">
+              <span>Overview</span>
             </button>
-            <div class="sheet-summary-actions">
-              <button type="button" id="btn-copy-prompt" class="btn-inline-action" title="Copy prompt text">
+            <button type="button" class="btn-brand-sm" data-enter-app="workbench" data-preload-demo="1">
+              <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-play"/></svg>
+              <span>Try Live in Workbench</span>
+            </button>
+          </div>
+        </header>
+
+        <!-- Compact Centered 16:9 YouTube Video Theater -->
+        <article class="surface-card demo-theater-card">
+          <div class="demo-theater-head">
+            <div class="demo-theater-title-wrap">
+              <span class="demo-live-pill">
+                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-play"/></svg>
+                <span>Product Video</span>
+              </span>
+              <span class="mono-meta">Video Source: <code id="demo-video-id-pill">Offline Preview</code></span>
+            </div>
+            <button type="button" id="btn-demo-reset-video" class="btn-outline-sm">
+              <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-loop"/></svg>
+              <span>Unload Video</span>
+            </button>
+          </div>
+
+          <div class="demo-player-frame">
+            <iframe
+              id="demo-yt-iframe"
+              class="demo-yt-iframe"
+              src="about:blank"
+              title="Chain of Command Product Demo Video"
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              referrerpolicy="strict-origin-when-cross-origin"
+              allowfullscreen
+              loading="lazy"
+            ></iframe>
+            <div id="demo-offline-poster" class="demo-offline-poster">
+              <div class="demo-poster-badge">OFFLINE-FIRST VIDEO BAY</div>
+              <h3>Paste your walkthrough video URL below to stream</h3>
+              <p>Zero external YouTube embeds load automatically so the Observatory remains 100% network-quiet until you choose a video.</p>
+            </div>
+          </div>
+
+          <form id="demo-yt-form" class="demo-embed-bar">
+            <label class="sr-only" for="demo-yt-url-input">YouTube video URL or ID</label>
+            <input
+              type="text"
+              id="demo-yt-url-input"
+              class="field-input demo-url-input"
+              placeholder="Paste your YouTube URL (youtube.com/watch?v=..., youtu.be/..., shorts, or 11-char ID)..."
+              autocomplete="off"
+            />
+            <button type="submit" id="btn-demo-load-video" class="btn-brand-sm">
+              <span>Load Video</span>
+              <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+            </button>
+          </form>
+          <p id="demo-embed-error" class="form-error-inline" role="alert" hidden></p>
+          <p class="demo-embed-hint">
+            Supports any public or unlisted YouTube walkthrough link saved locally in your browser.
+          </p>
+        </article>
+
+        <!-- Walkthrough Chapters & Live Scenarios -->
+        <div class="demo-grid-2col">
+          <section class="surface-card" aria-labelledby="demo-chapters-title">
+            <div class="card-head-row">
+              <h2 id="demo-chapters-title" class="card-title">Walkthrough Chapters</h2>
+              <span class="mono-meta">Click to jump</span>
+            </div>
+            <div class="demo-chapters-list">
+              <button type="button" class="demo-chapter-item" data-demo-seek="0">
+                <span class="demo-ts-pill">00:00</span>
+                <div class="demo-chapter-copy">
+                  <strong>1. Single-LLM Drift vs. Chain of Command</strong>
+                  <span>Why unverified one-shot responses hallucinate figures and drop constraints.</span>
+                </div>
+              </button>
+              <button type="button" class="demo-chapter-item" data-demo-seek="35">
+                <span class="demo-ts-pill">00:35</span>
+                <div class="demo-chapter-copy">
+                  <strong>2. Lead Architect &amp; SQLite SCADG Plan</strong>
+                  <span>Locking verbatim <code>@P#</code> prompt facts and spawning parallel DAG specialists.</span>
+                </div>
+              </button>
+              <button type="button" class="demo-chapter-item" data-demo-seek="75">
+                <span class="demo-ts-pill">01:15</span>
+                <div class="demo-chapter-copy">
+                  <strong>3. Deterministic Gate (Stage 3A Replay)</strong>
+                  <span>Isolated Python, SymPy, and Z3 verification with zero LLM calls and URL guards.</span>
+                </div>
+              </button>
+              <button type="button" class="demo-chapter-item" data-demo-seek="115">
+                <span class="demo-ts-pill">01:55</span>
+                <div class="demo-chapter-copy">
+                  <strong>4. 3× Blind Audit &amp; Targeted ATMS Rework</strong>
+                  <span>Persuasion-stripped consensus auditing and scoped invalidation tickets.</span>
+                </div>
+              </button>
+              <button type="button" class="demo-chapter-item" data-demo-seek="155">
+                <span class="demo-ts-pill">02:35</span>
+                <div class="demo-chapter-copy">
+                  <strong>5. Observatory Tracing &amp; Blind A/B Gate</strong>
+                  <span>Inspecting interactive provenance graphs, analytics, and fair Team vs. Solo scorecards.</span>
+                </div>
+              </button>
+            </div>
+          </section>
+
+          <section class="surface-card" aria-labelledby="demo-scenarios-title">
+            <div class="card-head-row">
+              <h2 id="demo-scenarios-title" class="card-title">Run Live Scenarios in Workbench</h2>
+              <span id="demo-provider-badge" class="mono-meta">Checking runtime…</span>
+            </div>
+            <div class="demo-scenarios-list">
+              <button
+                type="button"
+                class="demo-scenario-card"
+                data-enter-app="workbench"
+                data-demo-prompt="Verify whether monthly cloud costs of $9,200 compute, $4,100 storage, and $2,950 network stay under an $18,000 budget cap and compute the exact traffic surge % that breaks the cap."
+              >
+                <div class="demo-scenario-top">
+                  <strong>Cloud Budget &amp; Surge Cap Audit</strong>
+                  <span class="badge badge-verified">Python Math</span>
+                </div>
+                <span>Tests exact arithmetic replay, percentage surge sensitivity, and grounded figure citation.</span>
+              </button>
+
+              <button
+                type="button"
+                class="demo-scenario-card"
+                data-enter-app="workbench"
+                data-demo-prompt="Check if a database failover SLA of <= 30 seconds is violated by a 45-second timeout and verify an optimal compliant timeout in Python/Z3."
+              >
+                <div class="demo-scenario-top">
+                  <strong>Database Failover Z3 SLA Check</strong>
+                  <span class="badge">Z3 Solver</span>
+                </div>
+                <span>Executes formal constraint satisfiability checks in the isolated Z3 sandbox.</span>
+              </button>
+
+              <button
+                type="button"
+                class="demo-scenario-card"
+                data-enter-app="workbench"
+                data-demo-prompt="Compare migrating a monolith to 3 microservices vs. modularizing in place given a 14-week deadline, 4 engineers, and a $60,000 infrastructure cap. Flag any missing telemetry as a knowledge gap."
+              >
+                <div class="demo-scenario-top">
+                  <strong>Architecture Tradeoff &amp; Gap Detection</strong>
+                  <span class="badge badge-warn">Blind Audit</span>
+                </div>
+                <span>Demonstrates conservative knowledge-gap flagging when empirical metrics are absent.</span>
+              </button>
+            </div>
+          </section>
+        </div>
+
+        <!-- 4 Architecture Highlight Tiles -->
+        <div class="demo-highlights-grid">
+          <article class="analytics-kpi-card">
+            <div class="analytics-kpi-body">
+              <div class="analytics-kpi-lbl">Typed SQLite SCADG</div>
+              <div class="analytics-kpi-sub">Immutable @P#, @E#, @F#, @C# lineage</div>
+            </div>
+            <span class="analytics-kpi-ic" aria-hidden="true"><svg class="ic"><use href="#ic-stack"/></svg></span>
+          </article>
+          <article class="analytics-kpi-card">
+            <div class="analytics-kpi-body">
+              <div class="analytics-kpi-lbl">Stage 3A Replay</div>
+              <div class="analytics-kpi-sub">Zero-LLM Python, SymPy &amp; Z3 checks</div>
+            </div>
+            <span class="analytics-kpi-ic is-emerald" aria-hidden="true"><svg class="ic"><use href="#ic-shield"/></svg></span>
+          </article>
+          <article class="analytics-kpi-card">
+            <div class="analytics-kpi-body">
+              <div class="analytics-kpi-lbl">3× Blind Auditors</div>
+              <div class="analytics-kpi-sub">Prompt-free EVSE &amp; scoped ATMS rework</div>
+            </div>
+            <span class="analytics-kpi-ic is-blue" aria-hidden="true"><svg class="ic"><use href="#ic-target"/></svg></span>
+          </article>
+          <article class="analytics-kpi-card">
+            <div class="analytics-kpi-body">
+              <div class="analytics-kpi-lbl">Offline-First + MCP</div>
+              <div class="analytics-kpi-sub">Streamable HTTP :8000 · UI :8765</div>
+            </div>
+            <span class="analytics-kpi-ic" aria-hidden="true"><svg class="ic"><use href="#ic-plug"/></svg></span>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- STANDALONE PUBLIC DOCUMENTATION PAGE (Accessible without login)  -->
+    <!-- ================================================================ -->
+    <section id="page-docs" class="public-view docs-standalone-page" aria-label="Documentation" hidden>
+      <div class="docs-shell">
+        <header class="obs-page-header docs-page-header">
+          <div>
+            <span class="wb-kicker-badge">Platform Reference &amp; Architecture</span>
+            <h1 class="page-title-xl">Chain of Command Documentation</h1>
+            <p class="page-sub-lead">Everything you need to run the multi-agent verification runtime locally, trace SQLite SCADG proofs, connect MCP clients, and configure providers.</p>
+          </div>
+          <div class="obs-header-controls">
+            <button type="button" class="btn-outline" data-enter-app="landing">
+              <span>Overview</span>
+            </button>
+            <button type="button" class="btn-outline" data-enter-app="demo">
+              <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-play"/></svg>
+              <span>Watch Demo</span>
+            </button>
+            <button type="button" id="btn-docs-workbench" class="btn-brand-sm" data-enter-app="workbench">
+              <span>Open Workbench</span>
+              <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- TOP PRIORITY FOR EVALUATORS: MCP Connection Guide (HTTP URL + Stdio + BYOK) -->
+        <section class="surface-card docs-eval-card" aria-labelledby="docs-eval-title">
+          <div class="docs-eval-top">
+            <div>
+              <span class="wb-kicker-badge">Evaluator &amp; Judge Connection Guide</span>
+              <h2 id="docs-eval-title" class="card-title">Connect Any External MCP Client or Evaluation Harness</h2>
+              <p class="mono-meta">Connect directly over <strong>Streamable HTTP (<code>/mcp</code>)</strong> or <strong>local <code>stdio</code></strong> and override models/keys per request using <code>X-LLM-*</code> headers.</p>
+            </div>
+            <div class="docs-eval-badges">
+              <span class="badge badge-verified">HTTP :8000/mcp</span>
+              <span class="badge">Stdio Supported</span>
+              <span class="badge">4-Layer BYOK</span>
+            </div>
+          </div>
+
+          <div class="docs-eval-grid">
+            <div class="docs-eval-pane">
+              <div class="sub-head-row">
+                <h3 class="sub-heading">1. Streamable HTTP URL (Recommended)</h3>
+                <button type="button" id="btn-copy-eval-http" class="btn-outline-sm">
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-copy"/></svg>
+                  <span>Copy JSON</span>
+                </button>
+              </div>
+              <pre id="docs-eval-http-pre" class="plate-code">{
+  "mcpServers": {
+    "chain-of-command": {
+      "url": "http://127.0.0.1:8000/mcp",
+      "headers": {
+        "Authorization": "Bearer OPTIONAL_COC_HTTP_AUTH_TOKEN",
+        "X-LLM-Provider": "openai",
+        "X-LLM-Model": "gpt-4o-mini",
+        "X-LLM-API-Key": "YOUR_API_KEY"
+      }
+    }
+  }
+}</pre>
+            </div>
+
+            <div class="docs-eval-pane">
+              <div class="sub-head-row">
+                <h3 class="sub-heading">2. Local Stdio Client Config (Cursor / Claude / IDE)</h3>
+                <button type="button" id="btn-copy-eval-stdio" class="btn-outline-sm">
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-copy"/></svg>
+                  <span>Copy JSON</span>
+                </button>
+              </div>
+              <pre id="docs-eval-stdio-pre" class="plate-code">{
+  "mcpServers": {
+    "chain-of-command": {
+      "command": "uv",
+      "args": ["run", "coc", "serve", "--transport", "stdio", "--ui-port", "8765"],
+      "env": {
+        "GEMINI_API_KEY": "your-api-key"
+      }
+    }
+  }
+}</pre>
+            </div>
+          </div>
+
+          <div class="docs-eval-foot">
+            <span><strong>CLI &amp; Eval Suite:</strong> <code>uv run coc run --json "..."</code> · <code>uv run coc eval --fault-injection</code> · <code>uv run coc eval --worlds</code></span>
+            <span><strong>BYOK Headers:</strong> <code>X-LLM-Provider</code>, <code>X-LLM-Model</code>, <code>X-LLM-API-Key</code>, <code>X-LLM-Base-URL</code>, <code>X-LLM-Profile</code></span>
+          </div>
+        </section>
+
+        <!-- Quick Start Card -->
+        <div class="surface-card docs-quickstart-card">
+          <div class="docs-qs-left">
+            <span class="wb-kicker-badge">Quick Start</span>
+            <h2 class="card-title">Launch Local MCP Runtime &amp; Observatory</h2>
+            <ol class="doc-list">
+              <li><strong>Install &amp; Sync:</strong> Run <code>uv sync --frozen</code> with Python 3.12 to lock dependencies reproducibly.</li>
+              <li><strong>Configure Model Provider:</strong> Set <code>GEMINI_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, or <code>OLLAMA_HOST</code> in <code>.env</code> (or pass per-request <code>X-LLM-*</code> BYOK headers).</li>
+              <li><strong>Run Unified Daemon:</strong> Serve Streamable HTTP MCP (<code>:8000</code>) and the Observatory web interface (<code>:8765</code>) side by side sharing one SQLite database.</li>
+            </ol>
+          </div>
+          <div class="docs-qs-code">
+            <div class="sub-head-row">
+              <h3 class="sub-heading">Terminal Commands</h3>
+              <button type="button" id="btn-copy-quickstart" class="btn-outline-sm">
                 <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-copy"/></svg>
                 <span>Copy</span>
               </button>
-              <button type="button" id="btn-relaunch-prompt" class="btn-inline-action" title="Open launcher pre-filled with this prompt">
-                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-loop"/></svg>
-                <span>Re-run</span>
-              </button>
-              <button type="button" id="btn-delete-run" class="btn-inline-action btn-inline-danger" title="Delete recorded run">
-                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-trash"/></svg>
-                <span id="btn-delete-run-label">Delete</span>
-              </button>
             </div>
+            <pre id="docs-quickstart-pre" class="plate-code"># sync dependencies &amp; verify setup
+uv sync --frozen
+
+# start unified MCP (:8000) + Observatory UI (:8765)
+uv run coc serve --transport http --host 127.0.0.1 --port 8000 --ui-port 8765
+
+# optional: share safely via Cloudflare tunnel
+uv run coc serve --transport http --ui-port 8765 --allowed-host your-tunnel.trycloudflare.com</pre>
           </div>
-          <div id="verdict-prompt-body" class="prompt-body"></div>
         </div>
 
-        <article class="sheet sheet-verdict">
-          <div class="sheet-head">
-            <h2 class="sheet-heading">Synthesized Output &amp; Proof Citations</h2>
-            <div class="sheet-head-meta">
-              <span id="verdict-audit-summary" class="mono-meta"></span>
-              <button type="button" id="btn-copy-answer" class="btn-inline-action" title="Copy final answer">
-                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-copy"/></svg>
-                <span>Copy Answer</span>
-              </button>
+        <!-- Pipeline + SCADG -->
+        <div class="mcp-grid">
+          <section class="surface-card">
+            <h2 class="card-title">4-Stage Pipeline &amp; Bounded Rework</h2>
+            <ol class="doc-list doc-list-spacious">
+              <li><strong>1. Plan (Lead Architect):</strong> Extracts verbatim <code>@P#</code> prompt facts, executable <code>@K#</code> constraints, and splits loosely coupled work into parallel specialist waves (shown as 01 Plan + 02 Execute on the Overview).</li>
+              <li><strong>2. Evidence (Quarantined Specialists):</strong> Offloads math, unit conversions, and formal logic to isolated Python / SymPy / Z3 sandboxes (recording SHA-256 hashed <code>@E#</code> &amp; normalized <code>@F#</code> nodes).</li>
+              <li><strong>3. Audit (Deterministic Stage 3A + 3× Blind Stage 3B):</strong> Stage 3A deterministically replays code and checks URLs with zero LLM calls (allowing half-ULP display rounding); Stage 3B runs 3 identity-stripped auditors plus a prompt-free EVSE self-consistency probe.</li>
+              <li><strong>4. Deliver (Bounded ATMS Rework &amp; Synthesis):</strong> Dependency tracking (ATMS) marks only affected downstream claims stale for rework (04 Rework), then compiles a single-voice answer guarded by post-synthesis checks (05 Deliver).</li>
+            </ol>
+          </section>
+
+          <section class="surface-card">
+            <h2 class="card-title">SCADG Provenance Graph Legend <span class="mono-meta">Signed Claim-Assumption-Decision Graph</span></h2>
+            <ul class="doc-list doc-list-spacious">
+              <li><code>@P#</code> <strong>Prompt Fact</strong> — Immutable ground truth extracted verbatim from the prompt</li>
+              <li><code>@E#</code> <strong>Evidence</strong> — Cryptographically hashed sandbox, file read, or logged web outputs</li>
+              <li><code>@F#</code> <strong>Figure</strong> — Unit-normalized quantities tagged with provenance (<code>PROMPT</code>, <code>COMPUTED</code>, <code>WEB</code>)</li>
+              <li><code>@A#</code> <strong>Assumption</strong> — Explicit assumptions tracked with sensitivity flip thresholds</li>
+              <li><code>@C#</code> <strong>Claim</strong> — Proposed, Verified, Disputed, or Rejected statements backed by nodes</li>
+              <li><code>@D#</code> <strong>Decision</strong> — Final or conditional action recommendations</li>
+              <li><code>@K#</code> <strong>Constraint</strong> — Executable Python/Z3 assertions verified directly in sandbox</li>
+            </ul>
+          </section>
+
+          <section class="surface-card">
+            <h2 class="card-title">Sandbox Security &amp; Stage 3A Gates</h2>
+            <ul class="doc-list doc-list-spacious">
+                  <li><strong>Process Isolation:</strong> Child runner uses stripped <code>env={}</code>, lazy <code>sympy</code>/<code>z3</code> imports, virtual address caps, and physical memory (<code>VmRSS</code>) polling.</li>
+                  <li><strong>Blocked Syscalls:</strong> Disallows <code>socket</code>, <code>subprocess</code>, <code>os.system</code>, <code>os.popen</code>, <code>ctypes</code>, and <code>pty</code> inside computation code.</li>
+                  <li><strong>Figure Replay:</strong> Stage 3A re-executes sandbox code deterministically, allowing last-digit display rounding (half-ULP) without re-invoking an LLM.</li>
+              <li><strong>URL Grounding:</strong> Any external URL not present verbatim in the prompt or logged web evidence triggers automatic deterministic rejection.</li>
+            </ul>
+          </section>
+
+          <section class="surface-card">
+            <h2 class="card-title">4-Layer BYOK Precedence &amp; Providers</h2>
+            <ol class="doc-list doc-list-spacious">
+              <li><strong>HTTP Headers / MCP <code>_meta</code>:</strong> <code>X-LLM-Provider</code>, <code>X-LLM-Model</code>, <code>X-LLM-API-Key</code>, <code>X-LLM-Base-URL</code>, <code>X-LLM-Profile</code>.</li>
+              <li><strong>Per-Call Arguments:</strong> Explicit tool args (<code>provider</code>, <code>model_override</code>, <code>base_url</code>, <code>profile</code>, <code>workspace_path</code>).</li>
+              <li><strong>Runtime Overrides:</strong> Dynamic switching via the <code>configure_model(...)</code> MCP tool.</li>
+              <li><strong>Environment / <code>.env</code> Defaults:</strong> Offline-first local fallback (<code>GEMINI_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, <code>OLLAMA_HOST</code>).</li>
+            </ol>
+          </section>
+
+          <section class="surface-card">
+            <h2 class="card-title">Exposed MCP Tools <span class="inline-count">(9)</span></h2>
+            <div class="mcp-items-grid">
+              <div class="mcp-tag"><code>solve_task</code><span>Full verified multi-agent run</span></div>
+              <div class="mcp-tag"><code>start_task</code><span>Async SQLite-backed run</span></div>
+              <div class="mcp-tag"><code>get_task_status</code><span>Live progress &amp; token counts</span></div>
+              <div class="mcp-tag"><code>get_task_result</code><span>Final verified answer</span></div>
+              <div class="mcp-tag"><code>cancel_task</code><span>Cooperative cancellation</span></div>
+              <div class="mcp-tag"><code>rollback_patches</code><span>Restore staged backups</span></div>
+              <div class="mcp-tag"><code>configure_model</code><span>Runtime BYOK switch</span></div>
+              <div class="mcp-tag"><code>run_baseline</code><span>Fair single-agent baseline</span></div>
+              <div class="mcp-tag"><code>compare_runs</code><span>Symmetric prose &amp; blind scorecard</span></div>
             </div>
-          </div>
+          </section>
 
-          <div id="verdict-live-board" class="split-flap-board" hidden></div>
-          <div id="verdict-deliverables" class="deliverables-strip" hidden></div>
-          <div id="verdict-markdown" class="prose-reading"></div>
-
-          <div id="verdict-figures-bar" class="grounded-strip" hidden>
-            <h3 class="sub-heading">Verified Quantities &amp; Proof Anchors</h3>
-            <div id="verdict-figures-list" class="anchor-chip-row"></div>
-          </div>
-        </article>
-      </section>
-
-      <!-- VIEW 2: DAG Corridors -->
-      <section id="view-dag" class="bay-panel" role="tabpanel" aria-labelledby="tab-dag" hidden>
-        <section class="bay-section">
-          <header class="bay-section-head">
-            <h2 class="sheet-heading">Command DAG Corridors</h2>
-            <div class="dag-legend" aria-label="Task status legend">
-              <span class="legend-item"><span class="legend-swatch sw-verified"></span>Verified</span>
-              <span class="legend-item"><span class="legend-swatch sw-running"></span>Running</span>
-              <span class="legend-item"><span class="legend-swatch sw-rework"></span>Rework / Backed Off</span>
-              <span class="legend-item"><span class="legend-swatch sw-failed"></span>Failed</span>
-              <span class="legend-item"><span class="legend-swatch sw-pending"></span>Pending</span>
+          <section class="surface-card">
+            <h2 class="card-title">MCP Resources &amp; Blind A/B Gate</h2>
+            <div class="mcp-items-grid mcp-items-single">
+              <div class="mcp-tag"><code>chain://runs</code><span>Per-workspace recorded verification index</span></div>
+              <div class="mcp-tag"><code>chain://runs/{run_id}/summary</code><span>Status, latency, calls &amp; token metrics</span></div>
+              <div class="mcp-tag"><code>chain://runs/{run_id}/graph</code><span>Full SCADG provenance graph snapshot</span></div>
+              <div class="mcp-tag"><code>chain://runs/{run_id}/messages</code><span>Inter-agent peer mailbox envelopes</span></div>
+              <div class="mcp-tag"><code>chain://runs/{run_id}/audit</code><span>Deterministic &amp; blind audit tickets</span></div>
+              <div class="mcp-tag"><code>chain://runs/{run_id}/patches</code><span>Staged file diffs &amp; rollback backups</span></div>
             </div>
-          </header>
-          <div id="dag-canvas-wrap" class="dag-canvas-wrap">
-            <svg id="dag-svg" class="dag-svg" role="img" aria-label="Task dependency DAG"></svg>
-          </div>
-          <div id="dag-empty" class="empty-bay" hidden></div>
-        </section>
-      </section>
-
-      <!-- VIEW 3: SCADG Proofs -->
-      <section id="view-scadg" class="bay-panel" role="tabpanel" aria-labelledby="tab-scadg" hidden>
-        <div class="sheet">
-          <div class="sheet-head">
-            <h2 class="sheet-heading">SCADG Epistemic Proof Ledger <span id="scadg-disclosure" class="inline-count"></span></h2>
-            <div class="scadg-trace-controls">
-              <button type="button" id="btn-clear-trace" class="btn-inline-action" hidden>
-                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-cross"/></svg>
-                <span>Clear Proof Trace</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="toolbar-row">
-            <label class="search-wrap toolbar-search">
-              <span class="sr-only">Search SCADG nodes</span>
-              <svg class="ic ic-sm search-ic" aria-hidden="true"><use href="#ic-search"/></svg>
-              <input type="search" id="scadg-search" class="field-input" placeholder="Search node ID, text, value, or code…" autocomplete="off" />
-            </label>
-            <select id="scadg-kind-filter" class="field-select" aria-label="Filter by node kind">
-              <option value="all">All Node Kinds</option>
-              <option value="prompt_fact">Prompt Facts (@P)</option>
-              <option value="evidence">Tool Evidence (@E)</option>
-              <option value="figure">Figures (@F)</option>
-              <option value="claim">Claims (@C)</option>
-              <option value="assumption">Assumptions (@A)</option>
-              <option value="decision">Decisions (@D)</option>
-              <option value="constraint">Constraints (@K)</option>
-            </select>
-            <select id="scadg-status-filter" class="field-select" aria-label="Filter by node status">
-              <option value="all">All Statuses</option>
-              <option value="VERIFIED">Verified</option>
-              <option value="PROPOSED">Proposed</option>
-              <option value="SUPERSEDED">Superseded</option>
-              <option value="DISPUTED">Disputed</option>
-              <option value="REJECTED">Rejected</option>
-              <option value="BACKED_OFF">Backed Off</option>
-              <option value="STALE">Stale</option>
-            </select>
-          </div>
-
-          <div id="scadg-active-filters" class="active-filter-row" hidden></div>
-          <div id="scadg-lanes" class="scadg-lanes"></div>
-        </div>
-      </section>
-
-      <!-- VIEW 4: P2P Comms & Event Log -->
-      <section id="view-comms" class="bay-panel" role="tabpanel" aria-labelledby="tab-comms" hidden>
-        <div class="sheet">
-          <div class="sheet-head">
-            <h2 class="sheet-heading">Peer-to-Peer Mailbox Corridors <span id="comms-disclosure" class="inline-count"></span></h2>
-          </div>
-          <div id="comms-feed" class="comms-feed"></div>
-        </div>
-
-        <div class="sheet">
-          <div class="sheet-head">
-            <h2 class="sheet-heading">Runtime Event Telemetry <span id="events-disclosure" class="inline-count"></span></h2>
-          </div>
-          <div id="events-board" class="events-board"></div>
-        </div>
-      </section>
-
-      <!-- VIEW 5: Rework & Patch Diffs -->
-      <section id="view-rework" class="bay-panel" role="tabpanel" aria-labelledby="tab-rework" hidden>
-        <section class="bay-section">
-          <header class="bay-section-head">
-            <h2 class="sheet-heading">Stage 3A / 3B Rejection Tickets <span id="tickets-disclosure" class="inline-count"></span></h2>
-          </header>
-          <div id="rework-tickets" class="ticket-list"></div>
-        </section>
-
-        <section class="bay-section">
-          <header class="bay-section-head">
-            <h2 class="sheet-heading">Workspace Patches &amp; Unified Diffs <span id="patches-disclosure" class="inline-count"></span></h2>
-          </header>
-          <div id="patch-diff-list" class="diff-list"></div>
-        </section>
-      </section>
-
-      <!-- VIEW 6: Blind A/B Gate -->
-      <section id="view-compare" class="bay-panel" role="tabpanel" aria-labelledby="tab-compare" hidden>
-        <div class="sheet">
-          <div class="sheet-head">
-            <h2 class="sheet-heading">Blind A/B Verification Gate</h2>
-            <div class="sheet-head-meta">
-              <button type="button" id="btn-compare-shuffle" class="btn-inline-action" title="Load a fresh randomized A/B order">
-                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-shuffle"/></svg>
-                <span>Fresh Random Shuffle</span>
-              </button>
-            </div>
-          </div>
-
-          <div id="compare-suggested-pairs" class="suggested-pairs" hidden></div>
-
-          <div class="compare-picker-grid">
-            <label class="field-group">
-              <span class="field-label">Multi-Agent Team Run</span>
-              <select id="compare-team-select" class="field-select"></select>
-            </label>
-            <label class="field-group">
-              <span class="field-label">Single-Agent Baseline Run</span>
-              <select id="compare-base-select" class="field-select"></select>
-            </label>
-            <div class="compare-picker-actions">
-              <button type="button" id="btn-load-compare" class="btn-sign btn-primary">
-                <span class="btn-picto-inline" aria-hidden="true"><svg class="ic ic-sm"><use href="#ic-arrow-right"/></svg></span>
-                <span>Load Blind Pair</span>
-              </button>
-            </div>
-          </div>
-
-          <div id="compare-warning" class="alert-band alert-warn" hidden></div>
-          <div id="compare-prompt-box" class="compare-prompt-box" hidden></div>
-
-          <!-- Blind Ballot Bar (withholds identities & metrics until revealed) -->
-          <div id="compare-ballot-bar" class="ballot-bar" hidden>
-            <div class="ballot-group" role="group" aria-label="Cast blind preference vote">
-              <span class="ballot-prompt">Blind Judgment:</span>
-              <button type="button" class="btn-vote" data-vote="A">Prefer Response A</button>
-              <button type="button" class="btn-vote" data-vote="TIE">Tie</button>
-              <button type="button" class="btn-vote" data-vote="B">Prefer Response B</button>
-            </div>
-            <button
-              type="button"
-              id="btn-reveal-identities"
-              class="btn-sign btn-secondary"
-              aria-label="Reveal or hide Blind A/B identities and scorecard"
-            >
-              <span class="btn-picto-inline" aria-hidden="true"><svg class="ic ic-sm"><use href="#ic-eye"/></svg></span>
-              <span id="btn-reveal-label">Reveal Identities &amp; Scorecard</span>
-            </button>
-          </div>
-
-          <div id="compare-scorecard" class="scorecard-wrap" hidden></div>
-          <div id="compare-stage" class="compare-columns"></div>
-        </div>
-      </section>
-    </main>
-
-    <!-- Right Rail: Sticky Proof Plate Inspector -->
-    <aside id="proof-rail" class="proof-rail" aria-label="Proof plate inspector">
-      <div class="rail-header">
-        <h2 id="inspector-title" class="rail-title">Proof Plate Inspector</h2>
-        <div class="rail-header-actions">
-          <button type="button" id="btn-inspector-close" class="btn-ghost-sm tablet-only" aria-label="Close inspector">
-            <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-cross"/></svg>
-          </button>
+          </section>
         </div>
       </div>
-      <div id="inspector-body" class="inspector-body">
-        <div class="empty-inspector">
-          <p class="empty-lead">Click any inline citation (<code>@F1</code>, <code>@E_sbx</code>), DAG task, SCADG node, or rejection target to inspect its verbatim evidence plate and trace its proof chain.</p>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- STANDALONE SIGN IN / SIGN UP PAGE (Matches Landing Aesthetic)    -->
+    <!-- ================================================================ -->
+    <section id="page-auth" class="public-view auth-standalone-page" aria-label="Sign In or Sign Up" hidden>
+      <!-- Atmospheric Violet Silk Waves & Fine Contour Lines Backdrop -->
+      <div class="auth-bg-art" aria-hidden="true">
+        <svg viewBox="0 0 1440 820" preserveAspectRatio="xMidYMid slice">
+          <defs>
+            <linearGradient id="authWaveGradA" x1="0%" y1="60%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#6f28e8" stop-opacity="0.92"/>
+              <stop offset="48%" stop-color="#9e6bfd" stop-opacity="0.72"/>
+              <stop offset="100%" stop-color="#cbb1ff" stop-opacity="0.45"/>
+            </linearGradient>
+            <linearGradient id="authWaveGradB" x1="0%" y1="100%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#bc95fe" stop-opacity="0.52"/>
+              <stop offset="55%" stop-color="#dfd0ff" stop-opacity="0.48"/>
+              <stop offset="100%" stop-color="#f3ecff" stop-opacity="0.1"/>
+            </linearGradient>
+            <linearGradient id="authTopWaveGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#c39eff" stop-opacity="0.45"/>
+              <stop offset="100%" stop-color="#7c3aed" stop-opacity="0.82"/>
+            </linearGradient>
+          </defs>
+          <!-- Top-right soft silk swoosh -->
+          <path d="M1060,-20 C1180,68 1280,145 1470,185 L1470,-20 Z" fill="url(#authTopWaveGrad)"/>
+          <path d="M980,-10 C1120,76 1265,130 1465,126" fill="none" stroke="#c4b5fd" stroke-width="1.2" opacity="0.55"/>
+          <path d="M950,-10 C1100,88 1260,144 1465,142" fill="none" stroke="#c4b5fd" stroke-width="1.1" opacity="0.4"/>
+          <path d="M920,-10 C1085,100 1255,158 1465,158" fill="none" stroke="#c4b5fd" stroke-width="1" opacity="0.28"/>
+
+          <!-- Fine flowing silk contour lines across lower band -->
+          <path d="M-40,685 C260,810 620,815 980,715 C1180,660 1330,618 1480,636" fill="none" stroke="#b794f4" stroke-width="1.2" opacity="0.46"/>
+          <path d="M-40,702 C280,822 650,822 1010,728 C1200,678 1340,638 1480,656" fill="none" stroke="#b794f4" stroke-width="1.1" opacity="0.38"/>
+          <path d="M-40,719 C300,834 680,828 1040,740 C1220,695 1350,658 1480,676" fill="none" stroke="#b794f4" stroke-width="1" opacity="0.28"/>
+          <path d="M-40,736 C320,845 710,834 1070,752 C1240,710 1360,676 1480,695" fill="none" stroke="#b794f4" stroke-width="1" opacity="0.22"/>
+
+          <!-- Layered bottom radiant violet waves -->
+          <path d="M-40,735 C210,675 510,805 840,745 C1110,695 1310,645 1480,710 L1480,840 L-40,840 Z" fill="url(#authWaveGradB)"/>
+          <path d="M-40,762 C190,692 430,835 760,782 C1060,735 1290,710 1480,755 L1480,840 L-40,840 Z" fill="url(#authWaveGradA)"/>
+        </svg>
+      </div>
+
+      <div class="auth-shell">
+        <div class="auth-grid">
+          <!-- Left Open Editorial Brand & Workflow Pillars -->
+          <div class="auth-editorial">
+            <a href="#landing-hero" class="auth-brand-bar" data-enter-app="landing" data-landing-scroll="landing-hero">
+              <span class="brand-hex-badge" aria-hidden="true">
+                <img src="/static/logo.png" alt="" class="brand-logo-img" width="38" height="38" decoding="async" />
+              </span>
+              <span class="auth-brand-wordmark">Chain of Command</span>
+              <span class="auth-brand-sep" aria-hidden="true"></span>
+              <span class="auth-platform-pill">Multi-Agent Platform</span>
+            </a>
+
+            <h1 class="auth-hero-title">
+              Orchestrate AI agents.<br />
+              <span class="auth-hero-accent">Verify every <span class="auth-underline-wrap">decision.<svg class="auth-swoosh-svg" viewBox="0 0 180 18" preserveAspectRatio="none" aria-hidden="true"><path d="M3 13 C56 3, 124 3, 177 8" fill="none" stroke="url(#authSwooshGrad)" stroke-width="4.2" stroke-linecap="round"/><defs><linearGradient id="authSwooshGrad" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#9b51ff"/><stop offset="100%" stop-color="#6016eb"/></linearGradient></defs></svg></span></span>
+            </h1>
+
+            <p class="auth-hero-sub">
+              Plan, verify, audit, and deliver reliable answers with a coordinated team of AI agents.
+            </p>
+
+            <div class="auth-pillars-row" aria-label="Core verification stages">
+              <div class="auth-pillar-item">
+                <span class="auth-pillar-icon" aria-hidden="true">
+                  <svg class="ic" viewBox="0 0 24 24">
+                    <rect x="6" y="4" width="12" height="16" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.85"/>
+                    <path d="M9.5 4V3h5v1M9 9.5h6M9 13h6M9 16.5h4" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"/>
+                  </svg>
+                </span>
+                <span class="auth-pillar-label">Plan</span>
+              </div>
+              <div class="auth-pillar-item">
+                <span class="auth-pillar-icon" aria-hidden="true">
+                  <svg class="ic"><use href="#ic-shield"/></svg>
+                </span>
+                <span class="auth-pillar-label">Verify</span>
+              </div>
+              <div class="auth-pillar-item">
+                <span class="auth-pillar-icon" aria-hidden="true">
+                  <svg class="ic"><use href="#ic-search"/></svg>
+                </span>
+                <span class="auth-pillar-label">Audit</span>
+              </div>
+              <div class="auth-pillar-item">
+                <span class="auth-pillar-icon" aria-hidden="true">
+                  <svg class="ic" viewBox="0 0 24 24">
+                    <path d="M12 4 4.5 8.2 12 12.4l7.5-4.2L12 4ZM4.5 12l7.5 4.2 7.5-4.2M4.5 15.8 12 20l7.5-4.2" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </span>
+                <span class="auth-pillar-label">Deliver</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Floating Crisp White Auth Card -->
+          <div class="auth-form-card">
+            <div class="auth-tabs" role="tablist" aria-label="Authentication mode">
+              <button
+                type="button"
+                id="tab-auth-signin"
+                class="auth-tab active"
+                role="tab"
+                aria-selected="true"
+                data-auth-tab="signin"
+              >Sign In</button>
+              <button
+                type="button"
+                id="tab-auth-register"
+                class="auth-tab"
+                role="tab"
+                aria-selected="false"
+                data-auth-tab="register"
+              >Sign Up</button>
+            </div>
+
+            <div id="auth-feedback" class="alert-band alert-warn" role="alert" hidden></div>
+
+            <!-- Sign In Form -->
+            <form id="auth-signin-form" class="auth-form">
+              <div class="auth-form-intro">
+                <h2 class="auth-card-title">Welcome Back</h2>
+                <span class="auth-title-bar" aria-hidden="true"></span>
+                <p class="auth-card-sub">Sign in to continue to Chain of Command</p>
+              </div>
+
+              <label class="auth-field-row" aria-label="Email address">
+                <span class="auth-input-ic" aria-hidden="true">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24">
+                    <rect x="3.5" y="5.5" width="17" height="13" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/>
+                    <path d="m4.5 7 7.5 5.5L19.5 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </span>
+                <input
+                  type="email"
+                  id="signin-email"
+                  name="email"
+                  class="auth-input"
+                  placeholder="Enter your email"
+                  autocomplete="email"
+                  required
+                />
+              </label>
+
+              <label class="auth-field-row" aria-label="Password">
+                <span class="auth-input-ic" aria-hidden="true">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24">
+                    <rect x="5" y="10.5" width="14" height="9.5" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/>
+                    <path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                    <circle cx="12" cy="15.2" r="1.2" fill="currentColor"/>
+                  </svg>
+                </span>
+                <input
+                  type="password"
+                  id="signin-password"
+                  name="password"
+                  class="auth-input"
+                  placeholder="Enter your password"
+                  autocomplete="current-password"
+                  required
+                />
+                <button
+                  type="button"
+                  class="pw-toggle-btn"
+                  data-pw-toggle="signin-password"
+                  aria-label="Toggle password visibility"
+                  aria-pressed="false"
+                >
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-eye"/></svg>
+                </button>
+              </label>
+
+              <div class="auth-meta-row">
+                <label class="check-row auth-remember-label">
+                  <input type="checkbox" id="signin-remember" checked />
+                  <span>Remember me</span>
+                </label>
+                <button type="button" id="btn-auth-forgot" class="auth-forgot-link">Forgot password?</button>
+              </div>
+
+              <button type="submit" id="btn-signin-submit" class="btn-brand-cta auth-submit-btn">
+                <span>Sign In</span>
+                <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+              </button>
+            </form>
+
+            <!-- Sign Up / Register Form -->
+            <form id="auth-register-form" class="auth-form" hidden>
+              <div class="auth-form-intro">
+                <h2 class="auth-card-title">Create Account</h2>
+                <span class="auth-title-bar" aria-hidden="true"></span>
+                <p class="auth-card-sub">Sign up to start verifying with Chain of Command</p>
+              </div>
+
+              <label class="auth-field-row" aria-label="Full Name">
+                <span class="auth-input-ic" aria-hidden="true">
+                  <svg class="ic ic-sm"><use href="#ic-user"/></svg>
+                </span>
+                <input
+                  type="text"
+                  id="reg-name"
+                  name="name"
+                  class="auth-input"
+                  placeholder="Enter your full name"
+                  autocomplete="name"
+                  required
+                />
+              </label>
+
+              <label class="auth-field-row" aria-label="Email address">
+                <span class="auth-input-ic" aria-hidden="true">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24">
+                    <rect x="3.5" y="5.5" width="17" height="13" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/>
+                    <path d="m4.5 7 7.5 5.5L19.5 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </span>
+                <input
+                  type="email"
+                  id="reg-email"
+                  name="email"
+                  class="auth-input"
+                  placeholder="Enter your email"
+                  autocomplete="email"
+                  required
+                />
+              </label>
+
+              <label class="auth-field-row" aria-label="Create password">
+                <span class="auth-input-ic" aria-hidden="true">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24">
+                    <rect x="5" y="10.5" width="14" height="9.5" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/>
+                    <path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                    <circle cx="12" cy="15.2" r="1.2" fill="currentColor"/>
+                  </svg>
+                </span>
+                <input
+                  type="password"
+                  id="reg-password"
+                  name="password"
+                  class="auth-input"
+                  placeholder="Create password (min 6 chars)"
+                  autocomplete="new-password"
+                  minlength="6"
+                  required
+                />
+                <button
+                  type="button"
+                  class="pw-toggle-btn"
+                  data-pw-toggle="reg-password"
+                  aria-label="Toggle password visibility"
+                  aria-pressed="false"
+                >
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-eye"/></svg>
+                </button>
+              </label>
+
+              <label class="auth-field-row" aria-label="Confirm password">
+                <span class="auth-input-ic" aria-hidden="true">
+                  <svg class="ic ic-sm" viewBox="0 0 24 24">
+                    <rect x="5" y="10.5" width="14" height="9.5" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/>
+                    <path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                    <circle cx="12" cy="15.2" r="1.2" fill="currentColor"/>
+                  </svg>
+                </span>
+                <input
+                  type="password"
+                  id="reg-confirm"
+                  name="confirm"
+                  class="auth-input"
+                  placeholder="Confirm your password"
+                  autocomplete="new-password"
+                  minlength="6"
+                  required
+                />
+                <button
+                  type="button"
+                  class="pw-toggle-btn"
+                  data-pw-toggle="reg-confirm"
+                  aria-label="Toggle confirm password visibility"
+                  aria-pressed="false"
+                >
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-eye"/></svg>
+                </button>
+              </label>
+
+              <button type="submit" id="btn-register-submit" class="btn-brand-cta auth-submit-btn">
+                <span>Sign Up</span>
+                <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+              </button>
+            </form>
+
+            <!-- Direct Evaluator & Demo Operator Access -->
+            <div class="auth-eval-box" aria-label="Evaluator and demo access">
+              <div class="auth-eval-info">
+                <div class="auth-eval-title-row">
+                  <strong>Evaluator &amp; Demo Access</strong>
+                  <span class="auth-eval-badge">1-Click Access</span>
+                </div>
+                <span class="auth-eval-creds"><code>evaluator@chainofcommand.local</code> · <code>demo2026</code></span>
+              </div>
+              <button type="button" id="btn-auth-eval-login" class="btn-outline-sm auth-eval-btn">
+                <span>Enter as Evaluator</span>
+                <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="app-shell" class="app-shell" hidden>
+    <!-- Left Persistent Cosmic Obsidian Sidebar -->
+    <aside id="app-sidebar" class="app-sidebar" aria-label="Workspace sidebar">
+      <!-- Cosmic Silk Violet Wave Accent Backdrop -->
+      <svg class="sidebar-silk-wave" viewBox="0 0 260 280" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="sideWaveBack" x1="0%" y1="100%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#6d28d9" stop-opacity="0.48"/>
+            <stop offset="55%" stop-color="#9333ea" stop-opacity="0.28"/>
+            <stop offset="100%" stop-color="#4c1d95" stop-opacity="0.1"/>
+          </linearGradient>
+          <linearGradient id="sideWaveFront" x1="0%" y1="100%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#a855f7" stop-opacity="0.45"/>
+            <stop offset="60%" stop-color="#7c3aed" stop-opacity="0.52"/>
+            <stop offset="100%" stop-color="#3b0764" stop-opacity="0.22"/>
+          </linearGradient>
+        </defs>
+        <path d="M-20,110 C55,155 125,215 275,95 L275,285 L-20,285 Z" fill="url(#sideWaveBack)"/>
+        <path d="M-20,175 C70,130 165,205 275,165 L275,285 L-20,285 Z" fill="url(#sideWaveFront)"/>
+        <path d="M-20,175 C70,130 165,205 275,165" fill="none" stroke="rgba(216, 180, 254, 0.25)" stroke-width="1.2"/>
+      </svg>
+
+      <div class="sidebar-top">
+        <a href="#landing" class="sidebar-brand" data-nav-page="landing" title="Chain of Command Home">
+          <span class="brand-hex-badge" aria-hidden="true">
+            <img src="/static/logo.png" alt="" class="brand-logo-img" width="32" height="32" decoding="async" />
+          </span>
+          <span class="brand-wordmark">Chain of<br />Command</span>
+        </a>
+        <button
+          type="button"
+          id="btn-sidebar-toggle"
+          class="btn-sidebar-collapse"
+          aria-label="Collapse sidebar"
+          aria-controls="app-sidebar"
+          aria-expanded="true"
+          title="Collapse sidebar"
+        >
+          <svg class="ic ic-xs sidebar-collapse-ic" aria-hidden="true"><use href="#ic-chevrons-left"/></svg>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="Primary">
+        <div class="sidebar-section-label">Platform</div>
+        <ul class="sidebar-nav-list">
+          <li>
+            <button type="button" class="nav-item active" data-nav-page="workbench" title="Workbench" aria-current="page">
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-home"/></svg>
+              <span class="nav-label">Workbench</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-item" data-nav-page="runs" title="Runs">
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-stack"/></svg>
+              <span class="nav-label">Runs</span>
+              <span id="nav-runs-badge" class="nav-pill-count" hidden>0</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-item" data-nav-page="observatory" title="Observatory">
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-target"/></svg>
+              <span class="nav-label">Observatory</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-item" data-nav-page="compare" title="A/B Gate">
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-split"/></svg>
+              <span class="nav-label">A/B Gate</span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-item" data-nav-page="analytics" title="Analytics">
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-chart"/></svg>
+              <span class="nav-label">Analytics</span>
+            </button>
+          </li>
+        </ul>
+
+        <div class="sidebar-group-sep" aria-hidden="true"></div>
+        <div class="sidebar-section-label">Extensions</div>
+        <ul class="sidebar-nav-list">
+          <li>
+            <button type="button" class="nav-item" data-nav-page="mcp" title="MCP &amp; Integrations">
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-plug"/></svg>
+              <span class="nav-label">MCP &amp; Integrations</span>
+            </button>
+          </li>
+        </ul>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-footer-card">
+          <nav aria-label="Secondary">
+            <ul class="sidebar-nav-list">
+              <li>
+                <button type="button" class="nav-item" data-nav-page="docs" title="Documentation">
+                  <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-book"/></svg>
+                  <span class="nav-label">Documentation</span>
+                </button>
+              </li>
+              <li>
+                <button type="button" id="btn-open-settings" class="nav-item" title="Settings">
+                  <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-settings"/></svg>
+                  <span class="nav-label">Settings</span>
+                </button>
+              </li>
+            </ul>
+          </nav>
         </div>
       </div>
     </aside>
+
+    <!-- Main Content Column -->
+    <div class="app-main-col">
+      <!-- Top Utility Bar -->
+      <header class="topbar" role="banner">
+        <div class="topbar-left">
+          <nav id="topbar-breadcrumb" class="breadcrumb" aria-label="Breadcrumb" hidden>
+            <button type="button" class="crumb-link" data-nav-page="workbench">Workbench</button>
+            <svg class="ic ic-xs crumb-sep" aria-hidden="true"><use href="#ic-chevron-right"/></svg>
+            <button type="button" class="crumb-link" id="crumb-section" data-nav-page="runs">Runs</button>
+            <span id="crumb-leaf-wrap" class="crumb-leaf-wrap" hidden>
+              <svg class="ic ic-xs crumb-sep" aria-hidden="true"><use href="#ic-chevron-right"/></svg>
+              <span id="crumb-leaf" class="crumb-current">T01</span>
+            </span>
+          </nav>
+        </div>
+
+        <div class="topbar-right">
+          <span id="topbar-status-pill" class="topbar-status-pill" role="status" aria-live="polite">
+            <span class="status-dot-live" aria-hidden="true"></span>
+            <span id="topbar-status-text">Offline-First</span>
+          </span>
+
+          <div class="notif-wrap">
+            <button
+              type="button"
+              id="btn-notifications"
+              class="btn-icon-top"
+              aria-label="Runtime notifications"
+              aria-expanded="false"
+              aria-controls="notif-popover"
+            >
+              <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-bell"/></svg>
+              <span id="notif-dot" class="notif-dot" hidden></span>
+            </button>
+            <div id="notif-popover" class="notif-popover" hidden>
+              <div class="notif-head">
+                <strong>Runtime Notifications</strong>
+                <span id="notif-sse-status" class="mono-meta">IDLE</span>
+              </div>
+              <div id="notif-list" class="notif-list">
+                <p class="notif-empty">No alerts yet. Live verification events appear here.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="profile-wrap">
+            <button
+              type="button"
+              id="btn-profile-settings"
+              class="profile-chip"
+              aria-label="Account profile"
+              aria-expanded="false"
+              aria-controls="profile-popover"
+            >
+              <span id="topbar-profile-avatar" class="profile-avatar" aria-hidden="true">O</span>
+              <span id="topbar-profile-name" class="profile-name">Operator</span>
+              <svg class="caret-inline" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M4.5 6.5 8 10l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <div id="profile-popover" class="profile-popover" hidden>
+              <div class="profile-pop-head">
+                <span id="profile-pop-avatar" class="profile-avatar" aria-hidden="true">O</span>
+                <div class="profile-pop-meta">
+                  <strong id="profile-pop-name">Operator</strong>
+                  <span id="profile-pop-email" class="mono-meta">Signed in locally</span>
+                </div>
+              </div>
+              <div class="profile-pop-sep" aria-hidden="true"></div>
+              <div class="profile-pop-actions">
+                <button type="button" id="btn-profile-switch" class="profile-pop-btn">
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-user"/></svg>
+                  <span>Switch Account</span>
+                </button>
+                <button type="button" id="btn-profile-signout" class="profile-pop-btn is-danger">
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+                  <span>Sign Out</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <main id="main-content" class="main-canvas" tabindex="-1">
+        <!-- ================================================================ -->
+        <!-- PAGE 1: WORKBENCH (Hero + Prompt Bar + Recent Runs)              -->
+        <!-- ================================================================ -->
+        <section id="page-workbench" class="app-page active" aria-label="Workbench">
+          <div class="wb-container">
+            <!-- Hero Banner -->
+            <div class="wb-hero">
+              <div class="wb-hero-copy">
+                <span class="wb-kicker-badge">Multi-Agent Verification Platform</span>
+                <h1 class="wb-hero-title">
+                  Command a team that<br />
+                  <span class="brand-accent-text">proves every word.</span>
+                </h1>
+                <p class="wb-hero-sub">
+                  Plan, verify, audit, and deliver reliable answers with a coordinated team of specialist agents.
+                </p>
+              </div>
+
+              <!-- 3D Isometric Animated Stacked Violet Layers GIF -->
+              <div class="wb-hero-art" aria-hidden="true">
+                <div class="wb-hero-gif-stage">
+                  <img
+                    src="/static/workbench-stack.gif"
+                    alt=""
+                    class="wb-hero-gif"
+                    width="640"
+                    height="360"
+                    decoding="async"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <!-- Prompt Input & Options Card -->
+            <form id="user-prompt-form" class="wb-prompt-card">
+              <div class="wb-prompt-row">
+                <span class="wb-search-ic" aria-hidden="true">
+                  <svg class="ic"><use href="#ic-search"/></svg>
+                </span>
+                <textarea
+                  id="user-prompt-input"
+                  class="wb-prompt-input"
+                  rows="1"
+                  placeholder="Ask a complex question, budget audit, SLA verification, or codebase review..."
+                  aria-label="Enter verification prompt"
+                ></textarea>
+                <button type="submit" id="btn-user-ask" class="btn-brand-cta">
+                  <span id="btn-user-ask-label">Run Verification</span>
+                  <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+                </button>
+              </div>
+
+              <div class="wb-prompt-toolbar">
+                <div class="wb-mode-group" role="group" aria-label="Execution mode">
+                  <button type="button" class="wb-mode-pill active" data-user-mode="team" aria-pressed="true">
+                    <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-team"/></svg>
+                    <span>Multi-Agent Team</span>
+                  </button>
+                  <button type="button" class="wb-mode-pill" data-user-mode="baseline" aria-pressed="false">
+                    <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-user"/></svg>
+                    <span>Single Agent</span>
+                  </button>
+                  <button type="button" class="wb-mode-pill" data-user-mode="ab_pair" aria-pressed="false">
+                    <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-split"/></svg>
+                    <span>A/B Race</span>
+                  </button>
+                </div>
+
+                <div class="wb-toolbar-right">
+                  <button
+                    type="button"
+                    id="btn-wb-model-pill"
+                    class="wb-model-pill"
+                    aria-expanded="false"
+                    aria-controls="user-settings-tray"
+                  >
+                    <span>Model: <strong id="wb-model-label">Server default</strong></span>
+                    <svg class="caret-inline" viewBox="0 0 16 16" aria-hidden="true">
+                      <path d="M4.5 6.5 8 10l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-user-settings-toggle"
+                    class="btn-icon-square"
+                    aria-label="Model and execution options"
+                    aria-expanded="false"
+                    aria-controls="user-settings-tray"
+                  >
+                    <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-settings"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Collapsible Model & Options Tray -->
+              <div id="user-settings-tray" class="wb-settings-tray" hidden>
+                <div class="wb-settings-grid">
+                  <label class="field-group">
+                    <span class="field-label">Provider</span>
+                    <select id="user-provider" class="field-select">
+                      <option value="gemini">gemini</option>
+                      <option value="openai">openai</option>
+                      <option value="anthropic">anthropic</option>
+                      <option value="openrouter">openrouter</option>
+                      <option value="ollama">ollama</option>
+                      <option value="vllm">vllm</option>
+                      <option value="sglang">sglang</option>
+                    </select>
+                  </label>
+                  <label class="field-group">
+                    <span class="field-label">Model</span>
+                    <input type="text" id="user-model" class="field-input" placeholder="Provider default" />
+                  </label>
+                  <label class="field-group">
+                    <span class="field-label">Profile</span>
+                    <select id="user-profile" class="field-select">
+                      <option value="low_mem">low_mem</option>
+                      <option value="slm">slm</option>
+                      <option value="standard">standard</option>
+                    </select>
+                  </label>
+                  <label class="field-group">
+                    <span class="field-label">Workspace Path (Optional)</span>
+                    <input type="text" id="user-workspace" class="field-input" placeholder="Optional project folder" />
+                  </label>
+                </div>
+
+                <div class="wb-settings-footer">
+                  <div class="checkbox-row">
+                    <label class="checkbox-item">
+                      <input type="checkbox" id="user-apply-patches" checked />
+                      <span>Apply verified file patches</span>
+                    </label>
+                    <label class="checkbox-item">
+                      <input type="checkbox" id="user-web-search" />
+                      <span>Enable opt-in web search (offline by default)</span>
+                    </label>
+                  </div>
+
+                  <div class="wb-samples-inline">
+                    <span class="mono-meta">Try sample:</span>
+                    <button type="button" class="sample-chip" data-sample-prompt="Verify whether monthly cloud costs of $9,200 compute, $4,100 storage, and $2,950 network stay under an $18,000 budget cap and compute the exact traffic surge % that breaks the cap.">Cloud Budget</button>
+                    <button type="button" class="sample-chip" data-sample-prompt="Compare migrating a monolith to 3 microservices vs. modularizing in place given a 14-week deadline, 4 engineers, and a $60,000 infrastructure cap. Flag any missing telemetry as a knowledge gap.">Architecture Gap</button>
+                    <button type="button" class="sample-chip" data-sample-prompt="Check if a database failover SLA of <= 30 seconds is violated by a 45-second timeout and verify an optimal compliant timeout in Python/Z3.">Z3 SLA Check</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="user-launch-error" class="alert-band alert-error" role="alert" hidden></div>
+            </form>
+
+            <!-- Inline Chatbot Live Progress & Verified Answer Card -->
+            <section id="wb-active-thread" class="surface-card wb-thread-card" aria-label="Verification Response" hidden>
+              <header class="wb-thread-prompt">
+                <div class="wb-thread-q-left">
+                  <span id="wb-thread-user-avatar" class="profile-avatar" aria-hidden="true">O</span>
+                  <div class="wb-thread-q-copy">
+                    <span class="mono-meta" id="wb-thread-q-meta">Verified Conversation · Team Run</span>
+                    <p id="wb-thread-prompt-text" class="wb-thread-prompt-text"></p>
+                  </div>
+                </div>
+                <div class="wb-thread-q-right">
+                  <span id="wb-thread-gate" class="gate-code">--</span>
+                  <span id="wb-thread-status-pill" class="status-badge">
+                    <span class="status-dot-live" aria-hidden="true"></span>
+                    <span id="wb-thread-status-text">PLANNING</span>
+                  </span>
+                </div>
+              </header>
+
+              <!-- Live Pipeline Stage Tracker (updates over SSE while running) -->
+              <div id="wb-thread-progress" class="wb-live-progress" hidden>
+                <div class="wb-live-top">
+                  <div class="wb-live-phase-wrap">
+                    <span class="status-dot-live" aria-hidden="true"></span>
+                    <span id="wb-thread-phase-text">Initializing verification DAG…</span>
+                  </div>
+                  <div class="wb-live-controls">
+                    <span id="wb-thread-live-metrics" class="mono-meta">0s · 0 calls</span>
+                    <button type="button" id="btn-wb-thread-cancel" class="btn-outline-sm" hidden>Cancel</button>
+                  </div>
+                </div>
+                <div id="wb-thread-steps" class="wb-live-steps" role="list"></div>
+              </div>
+
+              <!-- Verified Assistant Answer Body -->
+              <div class="wb-thread-answer-wrap">
+                <div class="wb-thread-assistant-head">
+                  <div class="wb-thread-bot-id">
+                    <img src="/static/logo.png" alt="" width="22" height="22" class="wb-thread-logo" />
+                    <strong id="wb-thread-answer-title">Verified Answer</strong>
+                  </div>
+                  <span id="wb-thread-proof-summary" class="mono-meta">Waiting for synthesis…</span>
+                </div>
+                <div id="wb-thread-answer-body" class="wb-thread-answer prose"></div>
+              </div>
+
+              <!-- Quick Inspection Links Below Answer -->
+              <footer class="wb-thread-actions">
+                <div class="wb-thread-links">
+                  <button type="button" id="btn-wb-goto-run" class="btn-brand-sm">
+                    <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-stack"/></svg>
+                    <span>View Run &amp; Execution DAG</span>
+                    <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+                  </button>
+                  <button type="button" id="btn-wb-goto-scadg" class="btn-outline-sm">
+                    <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-target"/></svg>
+                    <span>SCADG Graph</span>
+                  </button>
+                  <button type="button" id="btn-wb-goto-proofs" class="btn-outline-sm">
+                    <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-shield"/></svg>
+                    <span>Proofs &amp; Audit</span>
+                  </button>
+                  <button type="button" id="btn-wb-goto-compare" class="btn-outline-sm" hidden>
+                    <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-split"/></svg>
+                    <span>Blind A/B Gate</span>
+                  </button>
+                </div>
+                <div class="wb-thread-utils">
+                  <button type="button" id="btn-wb-copy-answer" class="btn-outline-sm" hidden>
+                    <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-copy"/></svg>
+                    <span>Copy</span>
+                  </button>
+                  <button type="button" id="btn-wb-thread-dismiss" class="btn-outline-sm" title="Close response">
+                    <span>Close</span>
+                  </button>
+                </div>
+              </footer>
+            </section>
+
+            <!-- Recent Runs Section -->
+            <section class="wb-recent-section" aria-labelledby="wb-recent-heading">
+              <div class="section-head-row">
+                <h2 id="wb-recent-heading" class="section-heading-sm">Recent Runs</h2>
+                <button type="button" id="btn-wb-view-all" class="link-action">
+                  <span>View All</span>
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+                </button>
+              </div>
+              <div id="user-recent-list" class="recent-runs-card"></div>
+            </section>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- PAGE 2: RUNS (Run Detail Header + Overview / Sub-tabs)           -->
+        <!-- ================================================================ -->
+        <section id="page-runs" class="app-page" aria-label="Run details" hidden>
+          <div class="page-shell">
+            <!-- Run Title & Action Header -->
+            <header class="run-detail-header">
+              <div class="run-title-block">
+                <div class="run-title-top">
+                  <span id="run-title-icon" class="run-circle-ic is-verified" aria-hidden="true">
+                    <svg class="ic ic-sm"><use href="#ic-check"/></svg>
+                  </span>
+                  <span id="header-gate-code" class="gate-code-pill">--</span>
+                  <h1 id="header-run-title" class="page-title-lg">No Run Selected</h1>
+                </div>
+                <p id="header-run-meta" class="page-sub-meta">Launch a verification from Workbench or choose a run from the archive.</p>
+              </div>
+
+              <div class="run-header-actions">
+                <span id="header-verdict-pill" class="status-badge" role="status" aria-live="polite">
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-check"/></svg>
+                  <span id="header-verdict-text">IDLE</span>
+                </span>
+                <button type="button" id="btn-cancel-run" class="btn-outline btn-danger-outline" hidden>
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-stop"/></svg>
+                  <span>Stop</span>
+                </button>
+                <button type="button" id="btn-runs-archive-open" class="btn-outline">
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-stack"/></svg>
+                  <span>All Runs</span>
+                </button>
+                <button type="button" id="btn-launch-open" class="btn-brand-sm">
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-plus"/></svg>
+                  <span>New Run</span>
+                </button>
+              </div>
+            </header>
+
+            <section id="run-alert-banner" class="alert-band" role="alert" hidden></section>
+
+            <!-- 5 Underline Tabs (Overview, Execution, SCADG, Proofs, Logs) -->
+            <div class="underline-tabs-bar">
+              <div class="underline-tabs" role="tablist" aria-label="Run inspection views">
+                <button type="button" role="tab" id="rtab-overview" class="u-tab active" data-run-tab="overview" aria-selected="true">
+                  <span>Overview</span>
+                </button>
+                <button type="button" role="tab" id="rtab-execution" class="u-tab" data-run-tab="execution" aria-selected="false">
+                  <span>Execution</span>
+                </button>
+                <button type="button" role="tab" id="rtab-scadg" class="u-tab" data-run-tab="scadg" aria-selected="false">
+                  <span>SCADG</span>
+                </button>
+                <button type="button" role="tab" id="rtab-proofs" class="u-tab" data-run-tab="proofs" aria-selected="false">
+                  <span>Proofs</span>
+                </button>
+                <button type="button" role="tab" id="rtab-logs" class="u-tab" data-run-tab="logs" aria-selected="false">
+                  <span>Logs</span>
+                </button>
+              </div>
+
+              <div class="sub-bar-meta">
+                <span id="sse-indicator" class="board-telemetry" role="status" aria-live="polite">
+                  <span class="telemetry-dot" aria-hidden="true"></span>
+                  <span id="sse-text">SNAPSHOT SYNCED</span>
+                </span>
+                <span id="backup-indicator" class="board-telemetry board-telemetry-accent" hidden>
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-loop"/></svg>
+                  <span id="backup-text">BACKUP READY</span>
+                </span>
+              </div>
+            </div>
+
+            <!-- Runs Tab 1: Overview (Exact match to Screen 2) -->
+            <div id="run-panel-overview" class="run-overview-panel" role="tabpanel" aria-labelledby="rtab-overview">
+              <!-- 4-Step Horizontal Stepper -->
+              <section id="runs-stepper-card" class="surface-card stepper-card" aria-label="Verification pipeline stages">
+                <div id="runs-stepper" class="stepper-track"></div>
+              </section>
+
+              <!-- 2-Column Main Grid -->
+              <div class="runs-overview-grid">
+                <div class="runs-col-left">
+                  <!-- Execution DAG (Specialist Tasks) -->
+                  <section class="surface-card" aria-labelledby="mini-dag-title">
+                    <div class="card-head-row">
+                      <h2 id="mini-dag-title" class="card-title">Execution DAG (Specialist Tasks)</h2>
+                      <button type="button" id="btn-expand-dag" class="btn-icon-subtle" aria-label="Open full Execution DAG" data-jump-run-tab="execution">
+                        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-expand"/></svg>
+                      </button>
+                    </div>
+                    <div id="runs-mini-dag" class="mini-dag-stage"></div>
+                  </section>
+
+                  <!-- Live Events -->
+                  <section class="surface-card" aria-labelledby="live-events-title">
+                    <div class="card-head-row">
+                      <h2 id="live-events-title" class="card-title">Live Events</h2>
+                      <button type="button" class="link-action" data-jump-run-tab="logs">
+                        <span>View Logs</span>
+                        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+                      </button>
+                    </div>
+                    <div id="runs-live-events" class="live-events-feed"></div>
+                  </section>
+                </div>
+
+                <div class="runs-col-right">
+                  <!-- Run Summary -->
+                  <section class="surface-card" aria-labelledby="run-summary-title">
+                    <h2 id="run-summary-title" class="card-title">Run Summary</h2>
+                    <dl id="runs-summary-dl" class="kv-list"></dl>
+                  </section>
+
+                  <!-- Model & Tools -->
+                  <section class="surface-card" aria-labelledby="model-tools-title">
+                    <h2 id="model-tools-title" class="card-title">Model &amp; Tools</h2>
+                    <dl id="runs-model-dl" class="kv-list"></dl>
+                  </section>
+                </div>
+              </div>
+
+              <!-- Verified Output Preview Card (Full width when answer exists) -->
+              <article id="runs-overview-answer-card" class="surface-card answer-preview-card" hidden>
+                <div class="card-head-row">
+                  <div class="answer-head-left">
+                    <h2 class="card-title">Synthesized Verified Answer</h2>
+                    <div id="overview-trust-badges" class="chip-row"></div>
+                  </div>
+                  <div class="card-head-actions">
+                    <button type="button" id="btn-overview-copy-answer" class="btn-outline-sm">
+                      <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-copy"/></svg>
+                      <span>Copy</span>
+                    </button>
+                    <button type="button" class="link-action" data-jump-run-tab="proofs">
+                      <span>Full Proof Sheet</span>
+                      <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+                    </button>
+                  </div>
+                </div>
+                <div id="overview-answer-markdown" class="prose-reading"></div>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- PAGE 3: OBSERVATORY HEADER (Forensic header + 4 tabs)            -->
+        <!-- ================================================================ -->
+        <section id="page-observatory-head" class="app-page-header-wrap" aria-label="Observatory" hidden>
+          <div class="page-shell page-shell-header-only">
+            <header class="obs-page-header">
+              <div>
+                <h1 class="page-title-xl">Observatory</h1>
+                <p class="page-sub-lead">Forensic analysis of claims, evidence, decisions, and agent interactions.</p>
+              </div>
+              <div class="obs-header-controls">
+                <label class="obs-run-picker">
+                  <span class="sr-only">Select run to inspect</span>
+                  <select id="obs-run-select" class="field-select field-select-sm"></select>
+                </label>
+              </div>
+            </header>
+
+            <div class="underline-tabs-bar">
+              <div class="underline-tabs" role="tablist" aria-label="Observatory forensic views">
+                <button type="button" role="tab" id="tab-scadg" class="nav-tab u-tab active" data-view="scadg" aria-selected="true">
+                  <span>SCADG Graph</span>
+                  <span id="count-scadg" class="tab-count">(0)</span>
+                </button>
+                <button type="button" role="tab" id="tab-dag" class="nav-tab u-tab" data-view="dag" aria-selected="false">
+                  <span>Command DAG</span>
+                  <span id="count-dag" class="tab-count">(0)</span>
+                </button>
+                <button type="button" role="tab" id="tab-comms" class="nav-tab u-tab" data-view="comms" aria-selected="false">
+                  <span>P2P Communications</span>
+                  <span id="count-comms" class="tab-count">(0)</span>
+                </button>
+                <button type="button" role="tab" id="tab-rework" class="nav-tab u-tab" data-view="rework" aria-selected="false">
+                  <span>Rework &amp; Patches</span>
+                  <span id="count-rework" class="tab-count">(0)</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- SHARED FORENSIC BAY VIEWS (Used by both Runs & Observatory)      -->
+        <!-- Preserves canonical view-verdict / view-scadg / view-dag /       -->
+        <!-- view-comms / view-rework IDs with zero duplication!              -->
+        <!-- ================================================================ -->
+        <div id="forensic-views-host" class="page-shell page-shell-body" hidden>
+          <!-- VIEW: Verdict / Proofs Bay (`view-verdict`) -->
+          <section id="view-verdict" class="bay-panel" role="tabpanel" hidden>
+            <div class="verdict-layout-grid">
+              <div class="verdict-main-col">
+                <div id="prompt-sheet" class="surface-card">
+                  <div class="card-head-row">
+                    <button
+                      type="button"
+                      id="btn-prompt-toggle"
+                      class="btn-prompt-toggle"
+                      aria-expanded="true"
+                      aria-controls="verdict-prompt-body"
+                    >
+                      <span class="card-title">Task Prompt</span>
+                      <span id="prompt-toggle-hint" class="mono-meta">Hide</span>
+                    </button>
+                    <div class="card-head-actions">
+                      <button type="button" id="btn-copy-prompt" class="btn-outline-sm">
+                        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-copy"/></svg>
+                        <span>Copy</span>
+                      </button>
+                      <button type="button" id="btn-relaunch-prompt" class="btn-outline-sm">
+                        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-loop"/></svg>
+                        <span>Re-run</span>
+                      </button>
+                      <button type="button" id="btn-delete-run" class="btn-outline-sm btn-danger-outline">
+                        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-trash"/></svg>
+                        <span id="btn-delete-run-label">Delete</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div id="verdict-prompt-body" class="prompt-body"></div>
+                </div>
+
+                <article class="surface-card">
+                  <div class="card-head-row">
+                    <h2 class="card-title">Synthesized Output &amp; Proof Citations</h2>
+                    <div class="card-head-actions">
+                      <span id="verdict-audit-summary" class="mono-meta"></span>
+                      <button type="button" id="btn-copy-answer" class="btn-outline-sm">
+                        <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-copy"/></svg>
+                        <span>Copy Answer</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div id="verdict-live-board" class="live-board-box" hidden></div>
+                  <div id="verdict-deliverables" class="deliverables-strip" hidden></div>
+                  <div id="verdict-markdown" class="prose-reading"></div>
+
+                  <div id="verdict-figures-bar" class="grounded-strip" hidden>
+                    <h3 class="sub-heading">Verified Quantities &amp; Proof Anchors</h3>
+                    <div id="verdict-figures-list" class="anchor-chip-row"></div>
+                  </div>
+                </article>
+              </div>
+
+              <!-- Side Proof Plate Inspector -->
+              <aside id="proof-rail" class="surface-card proof-rail" aria-label="Proof plate inspector">
+                <div class="card-head-row">
+                  <h2 id="inspector-title" class="card-title">Proof Plate Inspector</h2>
+                </div>
+                <div id="inspector-body" class="inspector-body">
+                  <div class="empty-inspector">
+                    <p class="empty-lead">Click any inline citation (<code>@F1</code>, <code>@E_sbx</code>), DAG task, or SCADG node to inspect its verbatim proof plate.</p>
+                  </div>
+                </div>
+              </aside>
+            </div>
+          </section>
+
+          <!-- VIEW: SCADG Interactive Graph & Ledger (`view-scadg`) -->
+          <section id="view-scadg" class="bay-panel" role="tabpanel" hidden>
+            <!-- Top 2-Column Interactive Graph + Selected Node Card (Screen 3) -->
+            <div class="scadg-hero-grid">
+              <div class="surface-card scadg-canvas-card">
+                <div class="scadg-canvas-toolbar">
+                  <div class="zoom-controls" role="group" aria-label="Graph zoom controls">
+                    <button type="button" id="btn-scadg-zoom-in" class="btn-zoom" aria-label="Zoom in SCADG graph">
+                      <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-plus"/></svg>
+                    </button>
+                    <button type="button" id="btn-scadg-zoom-out" class="btn-zoom" aria-label="Zoom out SCADG graph">
+                      <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-minus"/></svg>
+                    </button>
+                    <button type="button" id="btn-scadg-zoom-reset" class="btn-zoom" aria-label="Reset SCADG zoom to 100%" title="Reset 100%">
+                      <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-loop"/></svg>
+                    </button>
+                    <button type="button" id="btn-scadg-fit" class="btn-zoom btn-zoom-fit" aria-label="Fit SCADG graph to viewport" title="Fit to view">Fit</button>
+                  </div>
+                  <button type="button" id="btn-scadg-ledger-jump" class="btn-icon-subtle" aria-label="Toggle full node ledger">
+                    <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-expand"/></svg>
+                  </button>
+                </div>
+
+                <div id="scadg-graph-wrap" class="scadg-graph-wrap">
+                  <svg id="scadg-graph-svg" class="scadg-graph-svg" role="img" aria-label="Interactive SCADG provenance graph"></svg>
+                </div>
+                <div id="scadg-graph-empty" class="empty-bay" hidden></div>
+
+                <div class="scadg-legend-bar" aria-label="SCADG node legend">
+                  <span class="legend-dot-item"><span class="ldot ldot-claim"></span>Claim</span>
+                  <span class="legend-dot-item"><span class="ldot ldot-evidence"></span>Evidence</span>
+                  <span class="legend-dot-item"><span class="ldot ldot-assumption"></span>Assumption</span>
+                  <span class="legend-dot-item"><span class="ldot ldot-decision"></span>Decision</span>
+                  <span class="legend-dot-item"><span class="lline-verified"></span>Verified Path</span>
+                </div>
+              </div>
+
+              <!-- Right Card: Selected SCADG Node Inspector (Matches Screen 3) -->
+              <aside class="surface-card scadg-detail-card" aria-label="Selected SCADG node details">
+                <div id="scadg-selected-card" class="scadg-selected-card">
+                  <div class="empty-inspector">
+                    <p class="empty-lead">Click any node in the SCADG graph to inspect its claim, evidence links, verification script, and dependencies.</p>
+                  </div>
+                </div>
+              </aside>
+            </div>
+
+            <!-- Searchable 7-Lane Proof Ledger -->
+            <div id="scadg-ledger-section" class="surface-card scadg-ledger-card">
+              <div class="card-head-row">
+                <h2 class="card-title">SCADG Epistemic Proof Ledger <span id="scadg-disclosure" class="inline-count"></span></h2>
+                <button type="button" id="btn-clear-trace" class="btn-outline-sm" hidden>
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-cross"/></svg>
+                  <span>Clear Proof Trace</span>
+                </button>
+              </div>
+
+              <div class="toolbar-row">
+                <label class="search-wrap toolbar-search">
+                  <span class="sr-only">Search SCADG nodes</span>
+                  <svg class="ic ic-sm search-ic" aria-hidden="true"><use href="#ic-search"/></svg>
+                  <input type="search" id="scadg-search" class="field-input" placeholder="Search node ID, text, value, or code…" autocomplete="off" />
+                </label>
+                <select id="scadg-kind-filter" class="field-select" aria-label="Filter by node kind">
+                  <option value="all">All Node Kinds</option>
+                  <option value="prompt_fact">Prompt Facts (@P)</option>
+                  <option value="evidence">Tool Evidence (@E)</option>
+                  <option value="figure">Figures (@F)</option>
+                  <option value="claim">Claims (@C)</option>
+                  <option value="assumption">Assumptions (@A)</option>
+                  <option value="decision">Decisions (@D)</option>
+                  <option value="constraint">Constraints (@K)</option>
+                </select>
+                <select id="scadg-status-filter" class="field-select" aria-label="Filter by node status">
+                  <option value="all">All Statuses</option>
+                  <option value="VERIFIED">Verified</option>
+                  <option value="PROPOSED">Proposed</option>
+                  <option value="SUPERSEDED">Superseded</option>
+                  <option value="DISPUTED">Disputed</option>
+                  <option value="REJECTED">Rejected</option>
+                  <option value="BACKED_OFF">Backed Off</option>
+                  <option value="STALE">Stale</option>
+                </select>
+              </div>
+
+              <div id="scadg-active-filters" class="active-filter-row" hidden></div>
+              <div id="scadg-lanes" class="scadg-lanes"></div>
+            </div>
+          </section>
+
+          <!-- VIEW: Command DAG (`view-dag`) -->
+          <section id="view-dag" class="bay-panel" role="tabpanel" hidden>
+            <div class="surface-card">
+              <div class="card-head-row">
+                <h2 class="card-title">Command DAG Corridors</h2>
+                <div class="dag-legend" aria-label="Task status legend">
+                  <span class="legend-item"><span class="legend-swatch sw-verified"></span>Verified</span>
+                  <span class="legend-item"><span class="legend-swatch sw-running"></span>Running</span>
+                  <span class="legend-item"><span class="legend-swatch sw-rework"></span>Rework / Backed Off</span>
+                  <span class="legend-item"><span class="legend-swatch sw-failed"></span>Failed</span>
+                  <span class="legend-item"><span class="legend-swatch sw-pending"></span>Pending</span>
+                </div>
+              </div>
+              <div id="dag-canvas-wrap" class="dag-canvas-wrap">
+                <svg id="dag-svg" class="dag-svg" role="img" aria-label="Task dependency DAG"></svg>
+              </div>
+              <div id="dag-empty" class="empty-bay" hidden></div>
+            </div>
+            <div id="dag-task-detail-card" class="surface-card" hidden></div>
+          </section>
+
+          <!-- VIEW: P2P Communications & Event Log (`view-comms`) -->
+          <section id="view-comms" class="bay-panel" role="tabpanel" hidden>
+            <div class="surface-card">
+              <div class="card-head-row">
+                <h2 class="card-title">Peer-to-Peer Mailbox Corridors <span id="comms-disclosure" class="inline-count"></span></h2>
+              </div>
+              <div id="comms-feed" class="comms-feed"></div>
+            </div>
+
+            <div class="surface-card">
+              <div class="card-head-row">
+                <h2 class="card-title">Runtime Event Telemetry <span id="events-disclosure" class="inline-count"></span></h2>
+              </div>
+              <div id="events-board" class="events-board"></div>
+            </div>
+          </section>
+
+          <!-- VIEW: Rework & Patch Diffs (`view-rework`) -->
+          <section id="view-rework" class="bay-panel" role="tabpanel" hidden>
+            <div class="surface-card">
+              <div class="card-head-row">
+                <h2 class="card-title">Stage 3A / 3B Rejection Tickets <span id="tickets-disclosure" class="inline-count"></span></h2>
+              </div>
+              <div id="rework-tickets" class="ticket-list"></div>
+            </div>
+
+            <div class="surface-card">
+              <div class="card-head-row">
+                <h2 class="card-title">Workspace Patches &amp; Unified Diffs <span id="patches-disclosure" class="inline-count"></span></h2>
+              </div>
+              <div id="patch-diff-list" class="diff-list"></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- ================================================================ -->
+        <!-- PAGE 4: BLIND A/B GATE (`view-compare` — Exact match to Screen 4)-->
+        <!-- ================================================================ -->
+        <section id="view-compare" class="app-page bay-panel" aria-label="Blind A/B Gate" hidden>
+          <div class="page-shell">
+            <header class="obs-page-header">
+              <div>
+                <h1 class="page-title-xl">Blind A/B Gate</h1>
+                <p class="page-sub-lead">Compare two independently generated, verified responses without identity bias.</p>
+              </div>
+              <div class="obs-header-controls">
+                <button type="button" id="btn-toggle-compare-picker" class="btn-outline" aria-expanded="false" aria-controls="compare-picker-panel">
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-stack"/></svg>
+                  <span>Select Pair</span>
+                </button>
+                <button type="button" id="btn-compare-shuffle" class="btn-outline">
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-shuffle"/></svg>
+                  <span>Fresh Shuffle</span>
+                </button>
+              </div>
+            </header>
+
+            <!-- Collapsible Pair Selector Panel -->
+            <div id="compare-picker-panel" class="surface-card compare-picker-panel" hidden>
+              <div id="compare-suggested-pairs" class="suggested-pairs" hidden></div>
+              <div class="compare-picker-grid">
+                <label class="field-group">
+                  <span class="field-label">Multi-Agent Team Run</span>
+                  <select id="compare-team-select" class="field-select"></select>
+                </label>
+                <label class="field-group">
+                  <span class="field-label">Single-Agent Baseline Run</span>
+                  <select id="compare-base-select" class="field-select"></select>
+                </label>
+                <div class="compare-picker-actions">
+                  <button type="button" id="btn-load-compare" class="btn-brand-sm">
+                    <span>Load Blind Pair</span>
+                    <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div id="compare-warning" class="alert-band alert-warn" hidden></div>
+
+            <!-- Prompt Banner Card -->
+            <div id="compare-prompt-box" class="surface-card compare-prompt-card" hidden></div>
+
+            <!-- Side-by-Side Anonymous Response Cards -->
+            <div id="compare-stage" class="compare-columns"></div>
+
+            <!-- Bottom Ballot & Reveal Bar Card -->
+            <div id="compare-ballot-bar" class="surface-card ballot-card" hidden>
+              <div class="ballot-left">
+                <p class="ballot-question">
+                  <svg class="ic ic-sm ballot-q-ic" aria-hidden="true"><use href="#ic-info"/></svg>
+                  <span>Which response is <strong>better</strong> (more correct, complete, and well-supported)?</span>
+                </p>
+                <div class="ballot-btn-row" role="group" aria-label="Cast blind preference vote">
+                  <button type="button" class="btn-vote" data-vote="A">Prefer A</button>
+                  <button type="button" class="btn-vote" data-vote="TIE">Tie</button>
+                  <button type="button" class="btn-vote" data-vote="B">Prefer B</button>
+                </div>
+              </div>
+
+              <button type="button" id="btn-reveal-identities" class="btn-outline">
+                <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-eye"/></svg>
+                <span id="btn-reveal-label">Reveal Identities &amp; Scorecard</span>
+              </button>
+            </div>
+
+            <div id="compare-scorecard" class="surface-card scorecard-wrap" hidden></div>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- PAGE 5: ANALYTICS (KPIs, Verification Outcomes & Runtime Trend)  -->
+        <!-- ================================================================ -->
+        <section id="page-analytics" class="app-page" aria-label="Analytics" hidden>
+          <div class="page-shell">
+            <header class="obs-page-header">
+              <div>
+                <h1 class="page-title-xl">Analytics</h1>
+                <p class="page-sub-lead">Performance, verification quality, and system insights across recorded runs.</p>
+              </div>
+              <div class="obs-header-controls">
+                <label class="sr-only" for="analytics-range-filter">Analytics filter</label>
+                <select id="analytics-range-filter" class="field-select analytics-select">
+                  <option value="all">All Recorded Runs</option>
+                  <option value="7d">Last 7 Days</option>
+                  <option value="30d">Last 30 Days</option>
+                  <option value="team">Multi-Agent Team Only</option>
+                  <option value="baseline">Single-Agent Baseline Only</option>
+                </select>
+              </div>
+            </header>
+
+            <div id="analytics-kpis" class="analytics-kpi-grid"></div>
+
+            <div class="analytics-charts-grid">
+              <section class="surface-card analytics-chart-card" aria-labelledby="analytics-outcomes-title">
+                <div class="card-head-row">
+                  <h2 id="analytics-outcomes-title" class="card-title">Verification Outcomes</h2>
+                  <span id="analytics-outcomes-total" class="mono-meta"></span>
+                </div>
+                <div id="analytics-donut-wrap" class="analytics-donut-wrap"></div>
+              </section>
+
+              <section class="surface-card analytics-chart-card" aria-labelledby="analytics-trend-title">
+                <div class="card-head-row">
+                  <h2 id="analytics-trend-title" class="card-title">Runtime Trend</h2>
+                  <span id="analytics-trend-avg" class="mono-meta"></span>
+                </div>
+                <div id="analytics-trend-wrap" class="analytics-trend-wrap"></div>
+              </section>
+            </div>
+
+            <section class="surface-card" aria-labelledby="analytics-breakdown-title">
+              <div class="card-head-row">
+                <h2 id="analytics-breakdown-title" class="card-title">
+                  Run Performance Breakdown <span id="analytics-runs-count" class="inline-count">(0)</span>
+                </h2>
+                <button type="button" class="link-action" data-nav-page="compare">
+                  <span>Open A/B Gate</span>
+                  <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
+                </button>
+              </div>
+              <div id="analytics-runs-table" class="analytics-table-wrap"></div>
+            </section>
+          </div>
+        </section>
+
+        <!-- ================================================================ -->
+        <!-- PAGE 6: MCP & INTEGRATIONS                                       -->
+        <!-- ================================================================ -->
+        <section id="page-mcp" class="app-page" aria-label="MCP and Integrations" hidden>
+          <div class="page-shell">
+            <header class="obs-page-header">
+              <div>
+                <h1 class="page-title-xl">MCP &amp; Integrations</h1>
+                <p class="page-sub-lead">Connect external MCP clients, configure 4-layer BYOK headers, and inspect exposed tools and resources.</p>
+              </div>
+            </header>
+
+            <div class="mcp-grid">
+              <section class="surface-card">
+                <h2 class="card-title">Transport Endpoints</h2>
+                <dl class="kv-list">
+                  <div class="kv-row">
+                    <dt>Streamable HTTP</dt>
+                    <dd><code>http://127.0.0.1:8000/mcp</code></dd>
+                  </div>
+                  <div class="kv-row">
+                    <dt>Observatory Web UI</dt>
+                    <dd><code>http://127.0.0.1:8765</code></dd>
+                  </div>
+                  <div class="kv-row">
+                    <dt>Stdio Transport</dt>
+                    <dd><code>uv run coc serve --transport stdio</code></dd>
+                  </div>
+                </dl>
+                <div class="sub-head-row">
+                  <h3 class="sub-heading">Client Config (stdio)</h3>
+                  <button type="button" id="btn-copy-mcp-config" class="btn-outline-sm">
+                    <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-copy"/></svg>
+                    <span>Copy JSON</span>
+                  </button>
+                </div>
+                <pre id="mcp-client-config-pre" class="plate-code">{
+  "mcpServers": {
+    "chain-of-command": {
+      "command": "uv",
+      "args": ["run", "coc", "serve", "--transport", "stdio", "--ui-port", "8765"],
+      "env": { "GEMINI_API_KEY": "your-api-key" }
+    }
+  }
+}</pre>
+              </section>
+
+              <section class="surface-card">
+                <h2 class="card-title">4-Layer BYOK Precedence</h2>
+                <ol class="doc-list doc-list-spacious">
+                  <li><strong>HTTP Headers / MCP <code>_meta</code>:</strong> <code>X-LLM-Provider</code>, <code>X-LLM-Model</code>, <code>X-LLM-API-Key</code>, <code>X-LLM-Base-URL</code>, <code>X-LLM-Profile</code></li>
+                  <li><strong>Per-Call Arguments:</strong> <code>provider</code>, <code>model_override</code>, <code>base_url</code>, <code>profile</code>, <code>workspace_path</code></li>
+                  <li><strong>Runtime Overrides:</strong> <code>configure_model(...)</code> MCP tool</li>
+                  <li><strong>Environment Variables:</strong> <code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, <code>OLLAMA_HOST</code></li>
+                </ol>
+              </section>
+
+              <section class="surface-card">
+                <div class="card-head-row">
+                  <h2 class="card-title">Exposed MCP Tools <span class="inline-count">(9)</span></h2>
+                </div>
+                <div class="mcp-items-grid">
+                  <div class="mcp-tag"><code>solve_task</code><span>Full verified multi-agent run</span></div>
+                  <div class="mcp-tag"><code>start_task</code><span>Async SQLite-backed run</span></div>
+                  <div class="mcp-tag"><code>get_task_status</code><span>Live progress &amp; tokens</span></div>
+                  <div class="mcp-tag"><code>get_task_result</code><span>Final verified answer</span></div>
+                  <div class="mcp-tag"><code>cancel_task</code><span>Clean task cancellation</span></div>
+                  <div class="mcp-tag"><code>rollback_patches</code><span>Restore workspace backups</span></div>
+                  <div class="mcp-tag"><code>configure_model</code><span>Runtime BYOK switch</span></div>
+                  <div class="mcp-tag"><code>run_baseline</code><span>Fair single-agent ReAct run</span></div>
+                  <div class="mcp-tag"><code>compare_runs</code><span>Symmetric prose &amp; blind judge</span></div>
+                </div>
+              </section>
+
+              <section class="surface-card">
+                <div class="card-head-row">
+                  <h2 class="card-title">Exposed MCP Resources <span class="inline-count">(6)</span></h2>
+                </div>
+                <div class="mcp-items-grid mcp-items-single">
+                  <div class="mcp-tag"><code>chain://runs</code><span>Recorded verification runs index</span></div>
+                  <div class="mcp-tag"><code>chain://runs/{run_id}/summary</code><span>Status, progress &amp; token metrics</span></div>
+                  <div class="mcp-tag"><code>chain://runs/{run_id}/graph</code><span>Full SCADG provenance snapshot</span></div>
+                  <div class="mcp-tag"><code>chain://runs/{run_id}/messages</code><span>Inter-agent mailbox envelopes</span></div>
+                  <div class="mcp-tag"><code>chain://runs/{run_id}/audit</code><span>Deterministic &amp; blind audit tickets</span></div>
+                  <div class="mcp-tag"><code>chain://runs/{run_id}/patches</code><span>Staged diffs &amp; rollback backups</span></div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
   </div>
 
-  <!-- Accessible Modal Dialog: Launch Live Run -->
-  <dialog id="launch-dialog" class="launch-dialog" aria-labelledby="launch-dialog-title">
-    <form id="launch-form" class="launch-form" method="dialog">
+  <!-- Runs Archive Switcher Modal / Drawer -->
+  <dialog id="runs-archive-dialog" class="coc-dialog coc-dialog-wide" aria-labelledby="archive-dialog-title">
+    <div class="dialog-panel">
       <header class="dialog-header">
-        <h2 id="launch-dialog-title" class="dialog-title">Launch Verification Run</h2>
-        <button type="button" id="btn-launch-close" class="btn-picto" aria-label="Close launch dialog">
-          <svg class="ic" aria-hidden="true"><use href="#ic-cross"/></svg>
+        <div>
+          <h1 id="archive-dialog-title" class="dialog-title">Run Concourse <span id="runs-total-count" class="inline-count">(0)</span></h1>
+          <p class="mono-meta">Select any recorded run to inspect, re-run, or remove</p>
+        </div>
+        <div class="dialog-head-actions">
+          <button type="button" id="btn-refresh-runs" class="btn-outline-sm" aria-label="Refresh runs">
+            <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-loop"/></svg>
+            <span>Refresh</span>
+          </button>
+          <button type="button" id="btn-archive-close" class="btn-icon-subtle" aria-label="Close run concourse">
+            <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-cross"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="dialog-body">
+        <div class="concourse-controls">
+          <label class="search-wrap">
+            <span class="sr-only">Filter runs by prompt, model, or run ID</span>
+            <svg class="ic ic-sm search-ic" aria-hidden="true"><use href="#ic-search"/></svg>
+            <input type="search" id="run-search" class="field-input" placeholder="Filter prompt, ID, or model…" autocomplete="off" />
+          </label>
+          <div class="filter-pills" role="group" aria-label="Run type filter">
+            <button type="button" class="filter-pill active" data-run-filter="all">All</button>
+            <button type="button" class="filter-pill" data-run-filter="team">Team</button>
+            <button type="button" class="filter-pill" data-run-filter="baseline">Baseline</button>
+          </div>
+        </div>
+        <ul id="run-list" class="run-list" aria-label="Recorded runs"></ul>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Settings Dialog -->
+  <dialog id="settings-dialog" class="coc-dialog" aria-labelledby="settings-dialog-title">
+    <div class="dialog-panel">
+      <header class="dialog-header">
+        <h1 id="settings-dialog-title" class="dialog-title">Workspace Settings</h1>
+        <button type="button" id="btn-settings-close" class="btn-icon-subtle" aria-label="Close settings">
+          <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-cross"/></svg>
+        </button>
+      </header>
+      <div class="dialog-body">
+        <div class="settings-section">
+          <span class="field-label">Active Server Defaults</span>
+          <dl id="settings-defaults-dl" class="kv-list"></dl>
+        </div>
+
+        <p class="mono-meta">Provider API keys (<code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, or <code>OLLAMA_HOST</code>) are read securely from the server environment or BYOK HTTP headers. You can override the active provider or model per run from Workbench.</p>
+      </div>
+      <footer class="dialog-footer">
+        <button type="button" id="btn-settings-edit-model" class="btn-outline">Switch Model in Workbench</button>
+        <button type="button" id="btn-settings-done" class="btn-brand-sm">Done</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Node Detail Dialog (View Details -> from Observatory SCADG Graph) -->
+  <dialog id="node-detail-dialog" class="coc-dialog coc-dialog-wide" aria-labelledby="node-detail-dialog-title">
+    <div class="dialog-panel">
+      <header class="dialog-header">
+        <h1 id="node-detail-dialog-title" class="dialog-title">Proof Plate Details</h1>
+        <button type="button" id="btn-node-detail-close" class="btn-icon-subtle" aria-label="Close proof plate details">
+          <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-cross"/></svg>
+        </button>
+      </header>
+      <div id="node-detail-dialog-body" class="dialog-body"></div>
+    </div>
+  </dialog>
+
+  <!-- Launch Live Run Dialog -->
+  <dialog id="launch-dialog" class="coc-dialog coc-dialog-wide" aria-labelledby="launch-dialog-title">
+    <form id="launch-form" class="dialog-panel" method="dialog">
+      <header class="dialog-header">
+        <h1 id="launch-dialog-title" class="dialog-title">Launch Verification Run</h1>
+        <button type="button" id="btn-launch-close" class="btn-icon-subtle" aria-label="Close launch dialog">
+          <svg class="ic ic-sm" aria-hidden="true"><use href="#ic-cross"/></svg>
         </button>
       </header>
 
@@ -581,12 +2506,12 @@
             <label class="mode-card">
               <input type="radio" name="mode" value="team" checked />
               <strong>Multi-Agent Team</strong>
-              <span>Full SCADG + Sandbox + Stage 3A/3B Auditors</span>
+              <span>SCADG + Sandbox + Stage 3A/3B Auditors</span>
             </label>
             <label class="mode-card">
               <input type="radio" name="mode" value="baseline" />
               <strong>Single-Agent Baseline</strong>
-              <span>Fair same-model ReAct runner for comparison</span>
+              <span>Fair same-model ReAct runner</span>
             </label>
             <label class="mode-card">
               <input type="radio" name="mode" value="ab_pair" />
@@ -602,7 +2527,7 @@
             id="launch-prompt"
             name="prompt"
             class="field-textarea"
-            rows="5"
+            rows="4"
             required
             placeholder="Describe the analytical, mathematical, code, or policy verification task…"
           ></textarea>
@@ -655,16 +2580,15 @@
       </div>
 
       <footer class="dialog-footer">
-        <button type="button" id="btn-launch-cancel-dialog" class="btn-sign btn-secondary">Cancel</button>
-        <button type="submit" id="btn-launch-submit" class="btn-sign btn-primary">
-          <span class="btn-picto-inline" aria-hidden="true"><svg class="ic ic-sm"><use href="#ic-arrow-right"/></svg></span>
+        <button type="button" id="btn-launch-cancel-dialog" class="btn-outline">Cancel</button>
+        <button type="submit" id="btn-launch-submit" class="btn-brand-sm">
           <span>Dispatch Run</span>
+          <svg class="ic ic-xs" aria-hidden="true"><use href="#ic-arrow-right"/></svg>
         </button>
       </footer>
     </form>
   </dialog>
 
-  <!-- Toast notifications -->
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 
   <script type="module" src="/static/app.js?v=4"></script>

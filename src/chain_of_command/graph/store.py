@@ -213,7 +213,10 @@ class RunStore:
                 (run_id, event_type, payload_json, now),
             )
 
-        self._run_write(_op)
+        with self._lock:
+            if run_id in self._deleted_runs:
+                return
+            self._run_write(_op)
         event = {"type": event_type, "payload": payload, "created_at": now}
         self._broadcast(run_id, event)
 
@@ -267,12 +270,17 @@ class RunStore:
                     self._snapshot_cache.popitem(last=False)
 
     def load_graph_snapshot(self, run_id: str) -> GraphSnapshot | None:
-        """Load `GraphSnapshot` from bounded cache or SQLite."""
+        """Load `GraphSnapshot` from bounded cache or SQLite (invalidating on newer DB versions)."""
         with self._lock:
             cached = self._snapshot_cache.get(run_id)
             if cached is not None:
-                self._snapshot_cache.move_to_end(run_id)
-                return cached.model_copy(deep=True)
+                ver_row = self._conn.execute(
+                    "SELECT version FROM snapshots WHERE run_id = ?", (run_id,)
+                ).fetchone()
+                if ver_row is not None and int(ver_row["version"]) == cached.version:
+                    self._snapshot_cache.move_to_end(run_id)
+                    return cached.model_copy(deep=True)
+                self._snapshot_cache.pop(run_id, None)
             row = self._conn.execute(
                 "SELECT snapshot_json FROM snapshots WHERE run_id = ?", (run_id,)
             ).fetchone()
@@ -296,7 +304,10 @@ class RunStore:
                 (envelope.run_id, envelope.msg_id, env_json, now),
             )
 
-        self._run_write(_op)
+        with self._lock:
+            if envelope.run_id in self._deleted_runs:
+                return
+            self._run_write(_op)
 
     def list_messages(self, run_id: str) -> list[PeerEnvelope]:
         """Return all persisted P2P messages for `run_id` in chronological order."""
@@ -312,19 +323,29 @@ class RunStore:
         if not backups:
             return
 
-        def _op(conn: sqlite3.Connection) -> None:
-            conn.executemany(
-                """
-                INSERT INTO patch_backups (run_id, relative_path, existed_before, previous_content)
-                VALUES (?, ?, ?, ?)
-                """,
-                [
-                    (b.run_id, b.relative_path, 1 if b.existed_before else 0, b.previous_content)
-                    for b in backups
-                ],
-            )
+        with self._lock:
+            active_backups = [b for b in backups if b.run_id not in self._deleted_runs]
+            if not active_backups:
+                return
 
-        self._run_write(_op)
+            def _op(conn: sqlite3.Connection) -> None:
+                conn.executemany(
+                    """
+                    INSERT INTO patch_backups (run_id, relative_path, existed_before, previous_content)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            b.run_id,
+                            b.relative_path,
+                            1 if b.existed_before else 0,
+                            b.previous_content,
+                        )
+                        for b in active_backups
+                    ],
+                )
+
+            self._run_write(_op)
 
     def load_patch_backups(self, run_id: str) -> list[PatchBackup]:
         """Load persisted pre-edit backups for `run_id`."""

@@ -24,25 +24,38 @@ def _dedupe_repeated_pass(text: str) -> str:
     """Drop an accidental full-document repetition glued onto the end of synthesis output."""
     normalized = re.sub(r"([.!?])[ \t]*(#{1,6}[ \t]+)", r"\1\n\n\2", text.strip())
     m = re.search(r"^(#{1,3}[ \t]+[^\n]{10,})$", normalized, re.MULTILINE)
-    if not m or m.start() > 160:
-        return normalized
-    heading = m.group(1).strip()
-    repeat_idx = normalized.find(heading, m.end() + 80)
-    if repeat_idx == -1:
-        return normalized
-    first_body = re.sub(r"\s+", " ", normalized[m.end() : m.end() + 80]).strip()
-    second_body = re.sub(
-        r"\s+", " ", normalized[repeat_idx + len(heading) : repeat_idx + len(heading) + 80]
-    ).strip()
-    if (
-        first_body
-        and second_body
-        and (
-            first_body[:24] == second_body[:24]
-            or len(set(first_body.split()) & set(second_body.split())) >= 3
-        )
-    ):
-        return normalized[:repeat_idx].rstrip()
+    if m and m.start() <= 160:
+        heading = m.group(1).strip()
+        repeat_idx = normalized.find(heading, m.end() + 80)
+        if repeat_idx != -1:
+            first_body = re.sub(r"\s+", " ", normalized[m.end() : m.end() + 80]).strip()
+            second_body = re.sub(
+                r"\s+", " ", normalized[repeat_idx + len(heading) : repeat_idx + len(heading) + 80]
+            ).strip()
+            if (
+                first_body
+                and second_body
+                and (
+                    first_body[:24] == second_body[:24]
+                    or len(set(first_body.split()) & set(second_body.split())) >= 3
+                )
+            ):
+                return normalized[:repeat_idx].rstrip()
+
+    # Catch heading-less full-prose restarts (e.g. "...verification.The data pipeline...").
+    probe = normalized[:48].strip()
+    if len(probe) >= 36 and len(normalized) >= 240:
+        search_from = max(120, len(probe))
+        repeat_idx = normalized.find(probe, search_from)
+        if repeat_idx != -1 and normalized[repeat_idx - 1] in ".!?:;\n \t":
+            first_ws = re.sub(r"\s+", " ", normalized[:repeat_idx]).strip()
+            second_ws = re.sub(r"\s+", " ", normalized[repeat_idx:]).strip()
+            if (
+                len(second_ws) >= 80
+                and len(second_ws) >= 0.35 * len(first_ws)
+                and first_ws[:60] == second_ws[:60]
+            ):
+                return normalized[:repeat_idx].rstrip()
     return normalized
 
 
@@ -98,8 +111,9 @@ class Synthesizer:
             "5. Never mention internal agents, specialists, tasks, verification stages, or internal IDs/tokens "
             "(such as GLOBAL_INVARIANTS, E_sbx_*, E_file_*, F_*, _backed_off). Refer to sources by human-readable "
             "names or omit blank Source columns rather than printing empty cells.\n"
-            "6. Present verified figures cleanly; if a derived value is missing or unverified, explain it qualitatively "
-            "without writing partial equations or '[removed]' placeholders.\n"
+            "6. Present verified figures cleanly; round long decimal fractions to 2-4 decimal places "
+            "(e.g., 0.114 MiB/s) — half-ULP display rounding is automatically verified. If a derived value is missing "
+            "or unverified, explain it qualitatively without writing partial equations or '[removed]' placeholders.\n"
             "7. Do NOT embed raw Python/subprocess scripts unless asked for code.\n\n"
             f"{outline}"
         )
@@ -127,6 +141,28 @@ class Synthesizer:
             if retry_resp.text.strip():
                 resp = retry_resp
         answer = _dedupe_repeated_pass(resp.text.strip()) or outline
+        hit_len_cap = (resp.finish_reason or "").strip().lower() in {"length", "max_tokens"}
+        if hit_len_cap and resp.text.strip() and not self._budget.exhausted():
+            cont_resp = await self._llm.complete(
+                [
+                    *synth_messages,
+                    {"role": "assistant", "content": answer},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Continue directly from where your response stopped, completing all "
+                            "remaining verified points and conclusions without repeating prior text."
+                        ),
+                    },
+                ],
+                temperature=0.2,
+                max_tokens=self._profile.max_output_tokens_reasoning,
+                thinking_mode="off",
+            )
+            self._budget.record_call(cont_resp.input_tokens, cont_resp.output_tokens)
+            cont_text = _dedupe_repeated_pass(cont_resp.text.strip())
+            if cont_text:
+                answer = _dedupe_repeated_pass(f"{answer.rstrip()}\n{cont_text.lstrip()}".strip())
 
         tickets = await self._det_gate.audit_synthesis_prose(snapshot, answer)
         if tickets and not self._budget.exhausted():

@@ -171,7 +171,19 @@ class MessageBus:
         if self._scadg is not None:
             summary = await self._scadg.lookup_entity_summary(to_agent, refs or None)
             if summary:
-                return PeerEnvelope(
+                corr_id = f"q_{uuid.uuid4().hex[:12]}"
+                req_env = PeerEnvelope(
+                    msg_id=corr_id,
+                    run_id=self.run_id,
+                    from_agent=from_agent,
+                    to_agent=to_agent,
+                    intent=MessageIntent.QUERY_PEER,
+                    priority=INTENT_PRIORITY[MessageIntent.QUERY_PEER],
+                    ref_node_ids=refs,
+                    payload=question,
+                    correlation_id=corr_id,
+                )
+                ans_env = PeerEnvelope(
                     msg_id=f"scadg_{uuid.uuid4().hex[:10]}",
                     run_id=self.run_id,
                     from_agent=to_agent,
@@ -180,7 +192,11 @@ class MessageBus:
                     priority=INTENT_PRIORITY[MessageIntent.ANSWER_PEER],
                     ref_node_ids=refs,
                     payload=summary,
+                    correlation_id=corr_id,
                 )
+                await asyncio.to_thread(self._persist_envelope_sync, req_env)
+                await asyncio.to_thread(self._persist_envelope_sync, ans_env)
+                return ans_env
 
         if not self._enable_query_peer:
             return None

@@ -130,10 +130,11 @@ class RunOrchestrator:
         )
         active_ws = intake_ws
         main_failed = False
+        terminal_state = False
+        budget = BudgetGovernor(self._config.profile)
 
         try:
             projector = PromptProjector(EPISTEMIC_CONSTITUTION, META_SKILLS)
-            budget = BudgetGovernor(self._config.profile)
             lead = LeadArchitect(llm, projector, budget, self._config.profile)
             self._store.append_event(
                 rid,
@@ -210,7 +211,9 @@ class RunOrchestrator:
                 query_timeout_sec=self._config.query_timeout_sec,
                 max_hops=self._config.max_hops,
                 max_pair_exchanges=self._config.max_pair_exchanges,
-                enable_query_peer=self._config.profile.enable_query_peer,
+                enable_query_peer=(
+                    self._config.profile.enable_query_peer and self._config.profile.concurrency > 1
+                ),
             )
             det_gate = DeterministicGate(sandbox, workspace=active_ws)
             auditors = BlindAuditors(llm, projector, sandbox, budget, scadg=scadg)
@@ -263,21 +266,27 @@ class RunOrchestrator:
                 run_id=rid,
             )
 
+            status_lock = asyncio.Lock()
+
             async def _on_dag_progress(prog: float, phase: str) -> None:
                 nonlocal status
-                status = status.model_copy(
-                    update={
-                        "state": RunState.AUDITING
-                        if phase.endswith(":auditing")
-                        else RunState.RUNNING,
-                        "progress": max(status.progress, prog),
-                        "phase": phase,
-                        "llm_calls": budget.calls_used,
-                        "input_tokens": budget.tokens_in,
-                        "output_tokens": budget.tokens_out,
-                    }
-                )
-                await asyncio.to_thread(self._store.update_run_status, status)
+                async with status_lock:
+                    if terminal_state:
+                        return
+                    status = status.model_copy(
+                        update={
+                            "state": RunState.AUDITING
+                            if phase.endswith(":auditing")
+                            else RunState.RUNNING,
+                            "progress": max(status.progress, prog),
+                            "phase": phase,
+                            "llm_calls": budget.calls_used,
+                            "input_tokens": budget.tokens_in,
+                            "output_tokens": budget.tokens_out,
+                        }
+                    )
+                    snap_status = status
+                    await asyncio.to_thread(self._store.update_run_status, snap_status)
                 await _emit_progress(progress_cb, prog, phase)
 
             final_tasks = await scheduler.run(plan, static_prefix, progress_cb=_on_dag_progress)
@@ -293,23 +302,18 @@ class RunOrchestrator:
                     active_ws.restore_agent_staged_patches(agent_id, [])
                 await scadg.sync_patches(active_ws.staged_patches)
 
-            applied_patches: list[str] = []
-            if apply_patches and active_ws.staged_patches:
-                applied_patches = await active_ws.apply_run_patches(rid, self._store)
-                await scadg.sync_patches(active_ws.staged_patches)
-                await _emit_progress(progress_cb, 0.82, "patches_applied")
-
-            status = status.model_copy(
-                update={
-                    "state": RunState.SYNTHESIZING,
-                    "progress": 0.85,
-                    "phase": "synthesizing",
-                    "llm_calls": budget.calls_used,
-                    "input_tokens": budget.tokens_in,
-                    "output_tokens": budget.tokens_out,
-                }
-            )
-            self._store.update_run_status(status)
+            async with status_lock:
+                status = status.model_copy(
+                    update={
+                        "state": RunState.SYNTHESIZING,
+                        "progress": 0.85,
+                        "phase": "synthesizing",
+                        "llm_calls": budget.calls_used,
+                        "input_tokens": budget.tokens_in,
+                        "output_tokens": budget.tokens_out,
+                    }
+                )
+                self._store.update_run_status(status)
             await _emit_progress(progress_cb, 0.85, "synthesizing")
 
             synthesizer = Synthesizer(llm, projector, det_gate, budget, self._config.profile)
@@ -325,18 +329,28 @@ class RunOrchestrator:
                 {"final_answer": final_answer, "length": len(final_answer)},
             )
 
-            final_status = status.model_copy(
-                update={
-                    "state": RunState.COMPLETED,
-                    "progress": 1.0,
-                    "phase": "completed",
-                    "llm_calls": budget.calls_used,
-                    "input_tokens": budget.tokens_in,
-                    "output_tokens": budget.tokens_out,
-                    "finished_at": datetime.now(UTC),
-                }
-            )
-            self._store.update_run_status(final_status)
+            applied_patches: list[str] = []
+            if apply_patches and active_ws.staged_patches:
+                applied_patches = await active_ws.apply_run_patches(
+                    rid, self._store, strict_cas=True
+                )
+                await scadg.sync_patches(active_ws.staged_patches)
+                await _emit_progress(progress_cb, 0.92, "patches_applied")
+
+            async with status_lock:
+                terminal_state = True
+                final_status = status.model_copy(
+                    update={
+                        "state": RunState.COMPLETED,
+                        "progress": 1.0,
+                        "phase": "completed",
+                        "llm_calls": budget.calls_used,
+                        "input_tokens": budget.tokens_in,
+                        "output_tokens": budget.tokens_out,
+                        "finished_at": datetime.now(UTC),
+                    }
+                )
+                self._store.update_run_status(final_status)
             self._store.append_event(
                 rid,
                 "run_completed",
@@ -360,11 +374,15 @@ class RunOrchestrator:
             )
         except asyncio.CancelledError:
             main_failed = True
+            terminal_state = True
             self._store.update_run_status(
                 status.model_copy(
                     update={
                         "state": RunState.CANCELLED,
                         "phase": "cancelled",
+                        "llm_calls": budget.calls_used,
+                        "input_tokens": budget.tokens_in,
+                        "output_tokens": budget.tokens_out,
                         "finished_at": datetime.now(UTC),
                         "error": "Run cancelled",
                     }
@@ -374,11 +392,15 @@ class RunOrchestrator:
             raise
         except Exception as exc:
             main_failed = True
+            terminal_state = True
             self._store.update_run_status(
                 status.model_copy(
                     update={
                         "state": RunState.FAILED,
                         "phase": "failed",
+                        "llm_calls": budget.calls_used,
+                        "input_tokens": budget.tokens_in,
+                        "output_tokens": budget.tokens_out,
                         "finished_at": datetime.now(UTC),
                         "error": f"{type(exc).__name__}: {exc}",
                     }

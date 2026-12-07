@@ -13,7 +13,6 @@ import re
 import uuid
 from typing import Any
 
-from chain_of_command.agents.constitution import is_universal_unit_constant
 from chain_of_command.contracts import SandboxProtocol, WorkspaceToolsProtocol
 from chain_of_command.graph.models import (
     CommitResult,
@@ -29,9 +28,20 @@ from chain_of_command.graph.models import (
     NodeStatus,
     RejectionTicket,
     SandboxResult,
-    StrictModel,
 )
 from chain_of_command.llm.parser import scan_thought_hesitation as _scan_claims_hesitation
+from chain_of_command.numeric import (
+    CURRENCY_CODES as _CURRENCY_CODES,
+)
+from chain_of_command.numeric import (
+    ExtractedQuantity,
+    NumericMatcher,
+    is_universal_unit_constant,
+    normalize_value_and_unit,
+)
+from chain_of_command.numeric import (
+    units_compatible as _units_compatible,
+)
 
 _INACTIVE_STATUSES: frozenset[NodeStatus] = frozenset(
     {
@@ -41,396 +51,13 @@ _INACTIVE_STATUSES: frozenset[NodeStatus] = frozenset(
         NodeStatus.DISPUTED,
     }
 )
-
-_URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]\},;]+", re.IGNORECASE)
-_NODE_REF_RE = re.compile(
-    r"\[?@[PEFACDK][A-Za-z0-9_\-]*\]?"
-    r"|\b(?:E_(?:sbx|file|web|fetch|prompt)|[FCADK]_T\d+|A_backoff)_[A-Za-z0-9_]+\b"
-)
-
-_SMALL_LITERAL_WORDS: tuple[str, ...] = (
-    "zero",
-    "one",
-    "two",
-    "three",
-    "four",
-    "five",
-    "six",
-    "seven",
-    "eight",
-    "nine",
-    "ten",
-    "eleven",
-    "twelve",
+_SMALL_LITERAL_WORDS: tuple[str, ...] = tuple(
+    "zero one two three four five six seven eight nine ten eleven twelve".split()
 )
 _PRIMARY_EVIDENCE_TYPES: frozenset[EvidenceSourceType] = frozenset({EvidenceSourceType.FILE})
-
-# Structural / protocol / standard identifiers excluded from empirical quantity checks.
-_STRUCTURAL_ID_RES: tuple[re.Pattern[str], ...] = (
-    # Phase 1, Step 3, Stage 3A, Section 2.1, Option 2, Tier 1, Layer 3, Table 2, etc.
-    re.compile(
-        r"\b(?:phase|step|stage|section|option|tier|layer|level|wave|cycle|part|"
-        r"table|figure|fig\.?|appendix|item|rule|task|branch|track|chapter|clause|"
-        r"article|art\.?|criterion|pillar)\s+\d+(?:\.\d+)*[A-Za-z]?\b",
-        re.IGNORECASE,
-    ),
-    # Standards, protocols & status/error codes: HTTP 503, HTTP/2, ISO 27001, RFC 9110, IEEE 802.11, CVE-2024-1234
-    re.compile(
-        r"\b(?:HTTP[/\s]?|HTTPS[/\s]?|ISO[-\s]?|RFC[-\s]?|IEEE[-\s]?|CVE-\d{4}-|SOC[-\s]?|"
-        r"SHA-?|UTF-?|IPv|TLS\s+|OAuth\s+|SQL-?|WCAG\s+|ANSI[-\s]?|FIPS[-\s]?|"
-        r"NIST[-\s]?SP\s+|EC|S)\d+(?:[\.\-/]\d+)*\b",
-        re.IGNORECASE,
-    ),
-    # Quarters: Q1, Q2, Q3, Q4, Q1-Q4
-    re.compile(r"\bQ[1-4](?:\s*[-–—]\s*Q[1-4])?\b", re.IGNORECASE),
-    # Semver: v2.1, v1.2.3, 3.12.0
-    re.compile(r"\bv\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9\.]+)?\b"),
-    re.compile(r"\b\d+\.\d+\.\d+\b"),
-    # Numbered list markers at line start: "1. Foo", "2) Bar"
-    re.compile(r"(?m)^\s*\d+[\.\)]\s+"),
-    # Numeric ordinals: 1st, 2nd, 3rd, 4th ...
-    re.compile(r"\b\d+(?:st|nd|rd|th)\b", re.IGNORECASE),
-    # Bare small integer counts (<= 12) before structural nouns (never domain measurements/entities)
-    re.compile(
-        r"(?<![\$€£¥\.\d\-])\b(?:1[0-2]|[1-9])\b"
-        r"(?!(?:\s*%|\s*percent|\s*(?:k|m|b|t|thousand|million|billion|trillion)\b|"
-        r"\s*(?:usd|eur|gbp|jpy|ms|sec|secs|second|seconds|s|min|mins|minute|minutes|"
-        r"hr|hrs|hours?|days?|weeks?|months?|years?|kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|bytes?|bits?|pages?|mw|kw|bps|"
-        r"(?:basis|percentage)\s+points?)\b))"
-        r"\s+(?:[A-Za-z\-]+\s+){0,2}"
-        r"(?:steps?|risks?|options?|phases?|stages?|criteria|pillars?|tracks?|layers?|"
-        r"recommendations?|scenarios?|factors?|categories|category|branches?|priorities|"
-        r"priority|controls?|safeguards?|hypotheses|gaps?|assumptions?|trade-?offs?|"
-        r"constraints?|findings?|actions?|sections?|deliverables?|milestones?|objectives?|"
-        r"principles?|components?|dimensions?|reasons?|alternatives?|approaches?|issues?|"
-        r"items?|themes?|checks?|gates?|auditors?|modes?|levels?|tiers?|rules?|paths?|"
-        r"points?|questions?|areas?|goals?|tasks?)\b",
-        re.IGNORECASE,
-    ),
-)
-
-_SCALE_MAP: dict[str, float] = {
-    "k": 1e3,
-    "thousand": 1e3,
-    "m": 1e6,
-    "mm": 1e6,
-    "mn": 1e6,
-    "million": 1e6,
-    "b": 1e9,
-    "bn": 1e9,
-    "billion": 1e9,
-    "t": 1e12,
-    "tn": 1e12,
-    "trillion": 1e12,
-}
-
-_CURRENCY_SYMBOL_MAP: dict[str, str] = {
-    "$": "USD",
-    "€": "EUR",
-    "£": "GBP",
-    "¥": "JPY",
-}
-
-_CURRENCY_CODES: frozenset[str] = frozenset(
-    {"USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF", "INR"}
-)
 _SMALL_WORD_DISALLOWED_UNITS: frozenset[str] = (
     frozenset({"%", "bytes", "sec", "date", "ratio"}) | _CURRENCY_CODES
 )
-
-_WORD_ONES: dict[str, int] = {
-    "zero": 0,
-    "one": 1,
-    "two": 2,
-    "three": 3,
-    "four": 4,
-    "five": 5,
-    "six": 6,
-    "seven": 7,
-    "eight": 8,
-    "nine": 9,
-    "ten": 10,
-    "eleven": 11,
-    "twelve": 12,
-    "thirteen": 13,
-    "fourteen": 14,
-    "fifteen": 15,
-    "sixteen": 16,
-    "seventeen": 17,
-    "eighteen": 18,
-    "nineteen": 19,
-}
-
-_WORD_TENS: dict[str, int] = {
-    "twenty": 20,
-    "thirty": 30,
-    "forty": 40,
-    "fifty": 50,
-    "sixty": 60,
-    "seventy": 70,
-    "eighty": 80,
-    "ninety": 90,
-}
-
-_APPROX_PREFIX_RE = r"(?:(?:~|≈|approx\.?\s*|approximately\s+|roughly\s+|about\s+|around\s+))?"
-
-# ISO dates: 2026-08-15 (CVE-YYYY-NNNN is already masked before extraction)
-_ISO_DATE_RE = re.compile(
-    r"\b(?P<y>(?:19|20)\d{2})-(?P<m>0[1-9]|1[0-2])-(?P<d>0[1-9]|[12]\d|3[01])\b"
-)
-
-# Ratios: 3:1, 4.5:2 (excluding HH:MM:SS timestamps)
-_RATIO_RE = re.compile(
-    r"(?<![A-Za-z\d:])\b(?P<a>\d+(?:\.\d+)?)\s*:\s*(?P<b>\d+(?:\.\d+)?)\b(?![\d:])"
-)
-
-# Currency + number + optional scale: $1.2 million, -$1,200,000, $40M, USD 40B, €500k
-_CURRENCY_NUM_RE = re.compile(
-    _APPROX_PREFIX_RE
-    + r"(?:(?<![A-Za-z\d])(?P<neg>-))?"
-    + r"(?:(?P<sym>[\$€£¥])[ \t]*|(?P<code>USD|EUR|GBP|JPY|CAD|AUD|CHF|INR)[ \t]+)"
-    + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
-    + r"(?:[ \t]*(?P<scale>thousand|million|billion|trillion|mm|mn|bn|tn|[KMBT])\b)?",
-    re.IGNORECASE,
-)
-
-# Number + percent / scale / unit: 14%, -39%, 14.3%, 14 percent, 1.2M, 12ms, 64GB, 100x, 25 basis points, 2,048,000 bytes/sec
-_NUM_UNIT_RE = re.compile(
-    _APPROX_PREFIX_RE
-    + r"(?<![A-Za-z\d\.])"
-    + r"(?P<neg>(?<![A-Za-z\d\.%])-)?"
-    + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
-    + r"(?:"
-    + r"[ \t]*(?P<pct>%|percent\b|pct\b)"
-    + r"|[ \t]*(?P<scale>thousand|million|billion|trillion)\b"
-    + r"|(?P<unit_tight>(?:ms|sec|secs|min|mins|hr|hrs|kg|mg|ml|"
-    + r"gb|mb|kb|tb|gib|mib|kib|tib|bytes?|bits?|mw|kw|bps|rps|qps|"
-    + r"hz|khz|mhz|ghz|deg|degrees?|x)"
-    + r"(?:/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h|"
-    + r"day|days|d|wk|wks|week|weeks|yr|yrs|year|years|tx|op|ops|req|reqs|requests?|query|queries))?)\b"
-    + r"|(?P<short_scale>[KMBT])\b"
-    + r"|[ \t\-]+(?P<unit>(?:USD|EUR|GBP|JPY|ms|sec|secs|second|seconds|min|mins|minute|minutes|"
-    + r"hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years|"
-    + r"kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|tib|bytes?|bits?|(?:database[ \t]+)?pages?(?:/tx)?|"
-    + r"mw|kw|w|bps|basis[ \t]+points?|percentage[ \t]+points?|rps|qps|hz|khz|mhz|ghz|deg|degrees?|°)"
-    + r"(?:/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h|"
-    + r"day|days|d|wk|wks|week|weeks|yr|yrs|year|years|tx|op|ops|req|reqs|requests?|query|queries))?"
-    + r"|(?:(?:write|read)[ \t]+)?(?:transactions?|requests?|reqs?|ops?|tx|queries)/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h))\b"
-    + r")",
-    re.IGNORECASE,
-)
-
-# Word-number + percent / scale: "fourteen percent", "two million", "twenty-five percent"
-_WORD_NUM_TOKEN = (
-    r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
-    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
-    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)"
-)
-_WORD_QUANTITY_RE = re.compile(
-    _APPROX_PREFIX_RE
-    + rf"\b(?P<words>{_WORD_NUM_TOKEN}(?:[ \t\-]+(?:and[ \t]+)?{_WORD_NUM_TOKEN})*)"
-    + r"(?:[ \t]+point[ \t]+(?P<frac>(?:zero|one|two|three|four|five|six|seven|eight|nine)(?:[ \t]+(?:zero|one|two|three|four|five|six|seven|eight|nine))*))?"
-    + r"[ \t]+(?P<tail>percent|%|thousand|million|billion|trillion)\b",
-    re.IGNORECASE,
-)
-
-# Standalone empirical numbers (decimals, comma-grouped, or bare integers >= 2 digits)
-_STANDALONE_NUM_RE = re.compile(
-    _APPROX_PREFIX_RE
-    + r"(?<![A-Za-z\d\.\-/])(?<!\d,)"
-    + r"(?P<neg>-)?"
-    + r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+\.\d+|\d{2,})"
-    + r"(?!(?:[A-Za-z\d]|,\d|/\d|-\d|\.\d))",
-    re.IGNORECASE,
-)
-
-
-def _parse_word_number(words: str, frac_words: str | None = None) -> float | None:
-    tokens = re.split(r"[\s\-]+", words.strip().lower())
-    total = 0
-    current = 0
-    seen = False
-    for tok in tokens:
-        if tok in {"", "and"}:
-            continue
-        if tok in _WORD_ONES:
-            current += _WORD_ONES[tok]
-            seen = True
-        elif tok in _WORD_TENS:
-            current += _WORD_TENS[tok]
-            seen = True
-        elif tok == "hundred":
-            current = (current or 1) * 100
-            seen = True
-        else:
-            return None
-    if not seen:
-        return None
-    total += current
-    val = float(total)
-    if frac_words:
-        digits: list[str] = []
-        for ftok in frac_words.strip().lower().split():
-            if ftok in _WORD_ONES and _WORD_ONES[ftok] < 10:
-                digits.append(str(_WORD_ONES[ftok]))
-            else:
-                return None
-        val += float(f"0.{''.join(digits)}")
-    return val
-
-
-def normalize_value_and_unit(value: float, unit: str = "") -> tuple[float, str]:
-    """Normalize a numeric figure's scale suffix encoded in its unit (e.g., USD_M -> USD * 1e6)."""
-    raw_u = unit.strip()
-    if not raw_u:
-        return value, ""
-
-    lower_u = raw_u.lower()
-    if lower_u in {"%", "percent", "pct"}:
-        return value, "%"
-    if lower_u in {"bps", "basis_points", "basis points", "basis_point", "basis point"}:
-        return value / 100.0, "%"
-
-    # Handle patterns like USD_M, USD_K, USD_B, $M, $B, M USD, EUR_M
-    m_compound = re.match(
-        r"^(?P<cur>\$|€|£|¥|usd|eur|gbp|jpy|cad|aud|chf|inr)[_\s\-]*(?P<sc>k|m|mm|mn|b|bn|t|thousand|million|billion|trillion)$",
-        lower_u,
-    )
-    if m_compound:
-        cur = m_compound.group("cur")
-        base_cur = _CURRENCY_SYMBOL_MAP.get(cur, cur.upper())
-        mult = _SCALE_MAP[m_compound.group("sc")]
-        return value * mult, base_cur
-
-    m_rev = re.match(
-        r"^(?P<sc>k|m|mm|mn|b|bn|t|thousand|million|billion|trillion)[_\s\-]*(?P<cur>\$|€|£|¥|usd|eur|gbp|jpy)$",
-        lower_u,
-    )
-    if m_rev:
-        cur = m_rev.group("cur")
-        base_cur = _CURRENCY_SYMBOL_MAP.get(cur, cur.upper())
-        mult = _SCALE_MAP[m_rev.group("sc")]
-        return value * mult, base_cur
-
-    if raw_u in _CURRENCY_SYMBOL_MAP:
-        return value, _CURRENCY_SYMBOL_MAP[raw_u]
-    if raw_u.upper() in _CURRENCY_CODES:
-        return value, raw_u.upper()
-    # Time/mass/data canonical aliases & byte-prefix multipliers
-    _data_size_bytes: dict[str, float] = {
-        "byte": 1.0,
-        "bytes": 1.0,
-        "kib": 1024.0,
-        "mib": 1024.0**2,
-        "gib": 1024.0**3,
-        "tib": 1024.0**4,
-        "kb": 1_000.0,
-        "mb": 1_000_000.0,
-        "gb": 1_000_000_000.0,
-        "tb": 1_000_000_000_000.0,
-    }
-    _rate_den_seconds: dict[str, float] = {
-        "s": 1.0,
-        "min": 60.0,
-        "h": 3600.0,
-        "days": 86400.0,
-        "weeks": 604800.0,
-        "years": 31536000.0,
-    }
-    if "/" in raw_u:
-        num_part, den_part = raw_u.split("/", 1)
-        num_val, num_norm = normalize_value_and_unit(value, num_part.strip())
-        _, den_norm = normalize_value_and_unit(1.0, den_part.strip())
-        if num_norm and den_norm:
-            if den_norm in _rate_den_seconds:
-                return num_val / _rate_den_seconds[den_norm], f"{num_norm}/s"
-            return num_val, f"{num_norm}/{den_norm}"
-
-    if lower_u in _data_size_bytes:
-        return value * _data_size_bytes[lower_u], "bytes"
-
-    # Keep lowercase SI single-letter units ('m' meters, 'b' bytes, 't' tonnes) distinct from K/M/B/T scales.
-    if raw_u in {"K", "M", "B", "T"} or (len(lower_u) > 1 and lower_u in _SCALE_MAP):
-        return value * _SCALE_MAP[lower_u], ""
-
-    alias_map = {
-        "sec": "s",
-        "secs": "s",
-        "second": "s",
-        "seconds": "s",
-        "mins": "min",
-        "minute": "min",
-        "minutes": "min",
-        "hr": "h",
-        "hrs": "h",
-        "hour": "h",
-        "hours": "h",
-        "day": "days",
-        "wk": "weeks",
-        "wks": "weeks",
-        "week": "weeks",
-        "mo": "months",
-        "mos": "months",
-        "month": "months",
-        "yr": "years",
-        "yrs": "years",
-        "year": "years",
-        "byte": "bytes",
-        "bit": "bits",
-        "page": "pages",
-        "database page": "pages",
-        "database pages": "pages",
-        "transaction": "tx",
-        "transactions": "tx",
-        "write transaction": "tx",
-        "write transactions": "tx",
-        "read transaction": "tx",
-        "read transactions": "tx",
-        "degree": "deg",
-        "degrees": "deg",
-        "°": "deg",
-        "rps": "req/s",
-        "qps": "query/s",
-        "req": "req",
-        "reqs": "req",
-        "request": "req",
-        "requests": "req",
-        "query": "query",
-        "queries": "query",
-        "percentage point": "pp",
-        "percentage points": "pp",
-    }
-    return value, alias_map.get(lower_u, lower_u)
-
-
-def _units_compatible(unit_a: str, unit_b: str) -> bool:
-    ua = unit_a.strip()
-    ub = unit_b.strip()
-    if ua == ub:
-        return True
-    if not ua or not ub:
-        # Allow unitless match EXCEPT currency vs percent mismatch
-        other = ua or ub
-        return other not in _CURRENCY_CODES or not (ua and ub)
-    if ua == "%" and ub in {"ratio", "fraction"}:
-        return True
-    if ub == "%" and ua in {"ratio", "fraction"}:
-        return True
-    if "/" in ua and "/" not in ub:
-        num_a, den_a = ua.split("/", 1)
-        if num_a == ub and den_a in {"days", "weeks", "months", "years"}:
-            return True
-    if "/" in ub and "/" not in ua:
-        num_b, den_b = ub.split("/", 1)
-        if num_b == ua and den_b in {"days", "weeks", "months", "years"}:
-            return True
-    return ua.lower() == ub.lower()
-
-
-def _count_decimals(num_str: str) -> int:
-    if "." not in num_str:
-        return 0
-    return len(num_str.split(".", 1)[1])
 
 
 def _sanitize_ident(name: str) -> str:
@@ -468,342 +95,6 @@ def _rewrite_constraint_float_eq(expr_ast: ast.Expression) -> tuple[str, bool]:
     rewritten = _FloatEqRewriter().visit(ast.Expression(body=expr_ast.body))
     ast.fix_missing_locations(rewritten)
     return ast.unparse(rewritten), True
-
-
-class ExtractedQuantity(StrictModel):
-    """Normalized quantitative token extracted from prose or evidence."""
-
-    raw_text: str
-    value: float
-    unit: str = ""
-    normalized_value: float
-    normalized_unit: str = ""
-    scale_factor: float = 1.0
-    precision_decimals: int = 0
-    is_approximate: bool = False
-    span_start: int = 0
-    span_end: int = 0
-
-
-class NumericMatcher:
-    """Deterministic quantity and URL extractor with format & display-rounding equivalence."""
-
-    def extract_urls(self, text: str) -> list[str]:
-        """Extract all http/https URLs verbatim, stripping trailing punctuation."""
-        urls: list[str] = []
-        for match in _URL_RE.finditer(text):
-            cleaned = match.group(0).rstrip(".,;:!?)]}\"'`")
-            if cleaned:
-                urls.append(cleaned)
-        return urls
-
-    @staticmethod
-    def _mask_excluded_spans(text: str) -> str:
-        chars = list(text)
-
-        def _blank(start: int, end: int) -> None:
-            for idx in range(start, end):
-                if chars[idx] != "\n":
-                    chars[idx] = " "
-
-        for m in _URL_RE.finditer(text):
-            _blank(m.start(), m.end())
-        for m in _NODE_REF_RE.finditer(text):
-            _blank(m.start(), m.end())
-        for pattern in _STRUCTURAL_ID_RES:
-            for m in pattern.finditer(text):
-                _blank(m.start(), m.end())
-        return "".join(chars)
-
-    def extract_quantities(self, text: str) -> list[ExtractedQuantity]:
-        """Extract empirical quantities while excluding structural IDs, URLs, and small structural counts."""
-        masked = self._mask_excluded_spans(text)
-        occupied: list[tuple[int, int]] = []
-        results: list[ExtractedQuantity] = []
-
-        def _overlaps(start: int, end: int) -> bool:
-            return any(not (end <= s or start >= e) for s, e in occupied)
-
-        def _record(item: ExtractedQuantity) -> None:
-            occupied.append((item.span_start, item.span_end))
-            results.append(item)
-
-        # 0. ISO dates (YYYY-MM-DD) and explicit ratios (a:b)
-        for m in _ISO_DATE_RE.finditer(masked):
-            if _overlaps(m.start(), m.end()):
-                continue
-            raw = text[m.start() : m.end()].strip()
-            val = float(f"{m.group('y')}{m.group('m')}{m.group('d')}")
-            _record(
-                ExtractedQuantity(
-                    raw_text=raw,
-                    value=val,
-                    unit="date",
-                    normalized_value=val,
-                    normalized_unit="date",
-                    scale_factor=1.0,
-                    precision_decimals=0,
-                    is_approximate=False,
-                    span_start=m.start(),
-                    span_end=m.end(),
-                )
-            )
-
-        for m in _RATIO_RE.finditer(masked):
-            if _overlaps(m.start(), m.end()):
-                continue
-            a_val = float(m.group("a"))
-            b_val = float(m.group("b"))
-            if b_val == 0.0:
-                continue
-            raw = text[m.start() : m.end()].strip()
-            ratio_val = a_val / b_val
-            _record(
-                ExtractedQuantity(
-                    raw_text=raw,
-                    value=ratio_val,
-                    unit="ratio",
-                    normalized_value=ratio_val,
-                    normalized_unit="ratio",
-                    scale_factor=1.0,
-                    precision_decimals=4,
-                    is_approximate=False,
-                    span_start=m.start(),
-                    span_end=m.end(),
-                )
-            )
-
-        # 1. Currency quantities ($1.2 million, -$1,200,000, $40B, USD 40M)
-        for m in _CURRENCY_NUM_RE.finditer(masked):
-            if _overlaps(m.start(), m.end()):
-                continue
-            raw = text[m.start() : m.end()].strip()
-            num_str = m.group("num")
-            sign = -1.0 if m.group("neg") else 1.0
-            val = sign * float(num_str.replace(",", ""))
-            scale_raw = (m.group("scale") or "").strip().lower()
-            scale = _SCALE_MAP.get(scale_raw, 1.0)
-            sym = m.group("sym")
-            code = m.group("code")
-            unit = _CURRENCY_SYMBOL_MAP.get(sym, "") if sym else (code.upper() if code else "")
-            is_approx = bool(re.match(r"^(?:~|≈|approx|roughly|about|around)", raw, re.IGNORECASE))
-            _record(
-                ExtractedQuantity(
-                    raw_text=raw,
-                    value=val,
-                    unit=unit,
-                    normalized_value=val * scale,
-                    normalized_unit=unit,
-                    scale_factor=scale,
-                    precision_decimals=_count_decimals(num_str),
-                    is_approximate=is_approx,
-                    span_start=m.start(),
-                    span_end=m.end(),
-                )
-            )
-
-        # 2. Word-numbers with percent or scale ("fourteen percent", "two million")
-        for m in _WORD_QUANTITY_RE.finditer(masked):
-            if _overlaps(m.start(), m.end()):
-                continue
-            raw = text[m.start() : m.end()].strip()
-            parsed_val = _parse_word_number(m.group("words"), m.group("frac"))
-            if parsed_val is None:
-                continue
-            tail = m.group("tail").strip().lower()
-            is_approx = bool(re.match(r"^(?:~|≈|approx|roughly|about|around)", raw, re.IGNORECASE))
-            if tail in {"percent", "%"}:
-                unit = "%"
-                scale = 1.0
-            else:
-                unit = ""
-                scale = _SCALE_MAP.get(tail, 1.0)
-            _record(
-                ExtractedQuantity(
-                    raw_text=raw,
-                    value=parsed_val,
-                    unit=unit,
-                    normalized_value=parsed_val * scale,
-                    normalized_unit=unit,
-                    scale_factor=scale,
-                    precision_decimals=len((m.group("frac") or "").split())
-                    if m.group("frac")
-                    else 0,
-                    is_approximate=is_approx,
-                    span_start=m.start(),
-                    span_end=m.end(),
-                )
-            )
-
-        # 3. Numeric + percent / scale / unit (14%, -39%, 14.3%, 1.2M, 40 ms)
-        for m in _NUM_UNIT_RE.finditer(masked):
-            if _overlaps(m.start(), m.end()):
-                continue
-            raw = text[m.start() : m.end()].strip()
-            num_str = m.group("num")
-            sign = -1.0 if m.group("neg") else 1.0
-            val = sign * float(num_str.replace(",", ""))
-            is_approx = bool(re.match(r"^(?:~|≈|approx|roughly|about|around)", raw, re.IGNORECASE))
-            pct = m.group("pct")
-            scale_word = (m.group("scale") or m.group("short_scale") or "").strip().lower()
-            unit_raw = (m.group("unit_tight") or m.group("unit") or "").strip()
-
-            if pct:
-                norm_val, norm_unit = val, "%"
-                scale = 1.0
-                unit = "%"
-            elif scale_word:
-                scale = _SCALE_MAP.get(scale_word, 1.0)
-                norm_val, norm_unit = val * scale, ""
-                unit = ""
-            else:
-                unit = unit_raw
-                norm_val, norm_unit = normalize_value_and_unit(val, unit_raw)
-                scale = abs(norm_val / val) if val != 0.0 and norm_val != val else 1.0
-
-            _record(
-                ExtractedQuantity(
-                    raw_text=raw,
-                    value=val,
-                    unit=unit,
-                    normalized_value=norm_val,
-                    normalized_unit=norm_unit,
-                    scale_factor=scale,
-                    precision_decimals=_count_decimals(num_str),
-                    is_approximate=is_approx,
-                    span_start=m.start(),
-                    span_end=m.end(),
-                )
-            )
-
-        # 4. Standalone empirical numbers
-        for m in _STANDALONE_NUM_RE.finditer(masked):
-            if _overlaps(m.start(), m.end()):
-                continue
-            raw = text[m.start() : m.end()].strip()
-            num_str = m.group("num")
-            sign = -1.0 if m.group("neg") else 1.0
-            val = sign * float(num_str.replace(",", ""))
-            is_approx = bool(re.match(r"^(?:~|≈|approx|roughly|about|around)", raw, re.IGNORECASE))
-            _record(
-                ExtractedQuantity(
-                    raw_text=raw,
-                    value=val,
-                    unit="",
-                    normalized_value=val,
-                    normalized_unit="",
-                    scale_factor=1.0,
-                    precision_decimals=_count_decimals(num_str),
-                    is_approximate=is_approx,
-                    span_start=m.start(),
-                    span_end=m.end(),
-                )
-            )
-
-        results.sort(key=lambda item: item.span_start)
-        return results
-
-    def values_match(
-        self,
-        extracted: ExtractedQuantity,
-        target_value: float,
-        target_unit: str = "",
-        target_raw: str = "",
-    ) -> bool:
-        """Check whether an extracted prose quantity matches a registered figure within half-ULP rounding."""
-        if extracted.normalized_unit == "date" and target_raw:
-            if extracted.raw_text.strip() == target_raw.strip():
-                return True
-
-        norm_target_val, norm_target_unit = normalize_value_and_unit(target_value, target_unit)
-        ext_val = extracted.normalized_value
-        ext_unit = extracted.normalized_unit
-
-        # Reject explicit unit incompatibilities (e.g., USD vs EUR, USD vs %, ms vs s)
-        if ext_unit and norm_target_unit and not _units_compatible(ext_unit, norm_target_unit):
-            return False
-
-        # Compute tight half-ULP display-rounding tolerance.
-        # Only apply half-ULP when precision_decimals >= 1, and cap scaled units (K/M/B/T)
-        # at <= 0.5% relative so coarse numbers like "$1B" never match "$600M".
-        base_eps = 1e-6 * max(1.0, abs(norm_target_val))
-        if extracted.precision_decimals >= 1:
-            raw_half_ulp = 0.5 * (10.0 ** (-extracted.precision_decimals)) * extracted.scale_factor
-            if extracted.scale_factor > 1.0:
-                rel_cap = 0.005 * abs(norm_target_val)
-                half_ulp = min(raw_half_ulp, rel_cap) + base_eps
-            else:
-                half_ulp = raw_half_ulp + base_eps
-        else:
-            half_ulp = base_eps
-
-        tol = max(half_ulp, 0.015 * abs(norm_target_val)) if extracted.is_approximate else half_ulp
-
-        if abs(ext_val - norm_target_val) <= tol:
-            return True
-
-        # Unannotated sandbox/table prints (e.g., "MiB/min: 117.1875") record the raw numeric value
-        # without an inline unit suffix on the number itself; match raw unscaled value for non-currency byte/rate units.
-        if (
-            not ext_unit
-            and extracted.scale_factor == 1.0
-            and target_unit.strip()
-            and norm_target_unit not in _CURRENCY_CODES
-            and (norm_target_unit == "bytes" or "/" in norm_target_unit)
-        ):
-            unscaled_eps = 1e-6 * max(1.0, abs(target_value))
-            unscaled_half = (
-                0.5 * (10.0 ** (-extracted.precision_decimals)) + unscaled_eps
-                if extracted.precision_decimals >= 1
-                else unscaled_eps
-            )
-            unscaled_tol = (
-                max(unscaled_half, 0.015 * abs(target_value))
-                if extracted.is_approximate
-                else unscaled_half
-            )
-            if abs(ext_val - target_value) <= unscaled_tol:
-                return True
-
-        # Symmetric case: prose includes a scaled byte/rate unit (e.g., "1.66015625 MB/sec", "5.84 GiB/hour")
-        # backed by an unannotated sandbox stdout print (e.g., "throughput_mb_sec: 1.66015625").
-        if (
-            not norm_target_unit
-            and ext_unit
-            and extracted.value != ext_val
-            and ext_unit not in _CURRENCY_CODES
-            and (ext_unit == "bytes" or "/" in ext_unit)
-        ):
-            src_eps = 1e-6 * max(1.0, abs(target_value))
-            src_half = (
-                0.5 * (10.0 ** (-extracted.precision_decimals)) + src_eps
-                if extracted.precision_decimals >= 1
-                else src_eps
-            )
-            src_tol = (
-                max(src_half, 0.015 * abs(target_value)) if extracted.is_approximate else src_half
-            )
-            if abs(extracted.value - target_value) <= src_tol:
-                return True
-
-        # Handle percentage <-> decimal ratio equivalence (14% <-> 0.14)
-        if ext_unit == "%" and norm_target_unit in {"", "ratio", "fraction"}:
-            if abs(ext_val - (norm_target_val * 100.0)) <= tol:
-                return True
-        if norm_target_unit == "%" and ext_unit in {"", "ratio", "fraction"}:
-            ratio_half_ulp = (
-                0.5 * (10.0 ** (-extracted.precision_decimals)) * 100.0
-                if extracted.precision_decimals >= 1
-                else 0.0
-            )
-            ratio_tol = max(
-                ratio_half_ulp + 1e-4,
-                0.015 * abs(norm_target_val) if extracted.is_approximate else 0.0,
-            )
-            if abs((ext_val * 100.0) - norm_target_val) <= ratio_tol:
-                return True
-
-        return False
 
 
 class _TransientSCADG:
@@ -1325,6 +616,9 @@ class DeterministicGate:
         replay_checks: dict[str, str] = {}
         constraint_checks: dict[str, str] = {}
         check_meta: dict[str, tuple[str, str, DefectClass]] = {}
+        # Deduplicate repeated replay of the same EvidenceNode across multiple COMPUTED figures.
+        ev_replay_cid: dict[str, str] = {}
+        replay_targets: dict[str, list[tuple[FigureNode, str]]] = {}
 
         ev_by_id = {e.id: e for e in list(snapshot.evidence) + list(delta.evidence)}
 
@@ -1341,23 +635,27 @@ class DeterministicGate:
                 }:
                     has_sandbox_source = True
                     if ev.code:
-                        cid = f"replay_{fig.id}"
-                        replay_checks[cid] = ev.code
-                        check_meta[cid] = (
-                            fig.id,
-                            f"Replay of COMPUTED figure '{fig.id}' via {sid}",
-                            DefectClass.UNSOURCED_FIGURE,
-                        )
-                    else:
-                        out_qtys = self._matcher.extract_quantities(ev.quote_or_stdout or "")
-                        if (
-                            not ev.verified
-                            or not out_qtys
-                            or not any(
-                                self._matcher.values_match(oq, fig.value, fig.unit, fig.raw_text)
-                                for oq in out_qtys
+                        cid = ev_replay_cid.get(sid)
+                        if cid is None:
+                            cid = f"replay_{fig.id}"
+                            ev_replay_cid[sid] = cid
+                            replay_checks[cid] = ev.code
+                            check_meta[cid] = (
+                                fig.id,
+                                f"Replay of COMPUTED figure '{fig.id}' via {sid}",
+                                DefectClass.UNSOURCED_FIGURE,
                             )
-                        ):
+                        replay_targets.setdefault(cid, []).append((fig, sid))
+                    else:
+                        _, fig_norm_unit = normalize_value_and_unit(fig.value, fig.unit)
+                        out_qtys = self._matcher.extract_quantities(ev.quote_or_stdout or "")
+                        matched_out = any(
+                            self._matcher.values_match(oq, fig.value, fig.unit, fig.raw_text)
+                            for oq in out_qtys
+                        ) or self._matches_small_literal_source(
+                            ev.quote_or_stdout or "", fig, fig_norm_unit
+                        )
+                        if not ev.verified or not matched_out:
                             tickets.append(
                                 self._make_ticket(
                                     target_node_id=fig.id,
@@ -1507,29 +805,33 @@ class DeterministicGate:
                 )
             )
 
-        fig_by_id = {f.id: f for f in delta.figures}
         for cid, res in batch_results.items():
             target_id, desc, defect_cls = check_meta[cid]
             if cid.startswith("replay_"):
-                fig = fig_by_id[target_id]
-                if not res.ok:
-                    tickets.append(
-                        self._make_ticket(
-                            target_node_id=target_id,
-                            defect_class=DefectClass.UNSOURCED_FIGURE,
-                            concrete_evidence=f"{desc} failed during sandbox replay: {res.error or res.stderr}",
-                            required_fix="Re-run valid Python code and update the COMPUTED figure to match stdout.",
-                        )
-                    )
-                else:
-                    replayed_qtys = self._matcher.extract_quantities(res.stdout)
-                    if not replayed_qtys or not any(
-                        self._matcher.values_match(rq, fig.value, fig.unit, fig.raw_text)
-                        for rq in replayed_qtys
-                    ):
+                replayed_qtys = self._matcher.extract_quantities(res.stdout) if res.ok else []
+                for fig, sid in replay_targets.get(cid, ()):
+                    if not res.ok:
                         tickets.append(
                             self._make_ticket(
-                                target_node_id=target_id,
+                                target_node_id=fig.id,
+                                defect_class=DefectClass.UNSOURCED_FIGURE,
+                                concrete_evidence=(
+                                    f"Replay of COMPUTED figure '{fig.id}' via {sid} failed during "
+                                    f"sandbox replay: {res.error or res.stderr}"
+                                ),
+                                required_fix="Re-run valid Python code and update the COMPUTED figure to match stdout.",
+                            )
+                        )
+                        continue
+                    _, fig_norm_unit = normalize_value_and_unit(fig.value, fig.unit)
+                    matched_replay = any(
+                        self._matcher.values_match(rq, fig.value, fig.unit, fig.raw_text)
+                        for rq in replayed_qtys
+                    ) or self._matches_small_literal_source(res.stdout, fig, fig_norm_unit)
+                    if not matched_replay:
+                        tickets.append(
+                            self._make_ticket(
+                                target_node_id=fig.id,
                                 defect_class=DefectClass.UNSOURCED_FIGURE,
                                 concrete_evidence=(
                                     f"COMPUTED figure '{fig.id}' ({fig.raw_text}) does not match "

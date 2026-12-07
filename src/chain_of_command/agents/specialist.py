@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ast
+import asyncio
 import json
+import math
 import re
 import uuid
 from typing import Any
@@ -24,6 +27,8 @@ from chain_of_command.graph.models import (
     DecisionNode,
     EdgeType,
     EpistemicTier,
+    EvidenceNode,
+    EvidenceSourceType,
     FigureNode,
     FigureOrigin,
     GraphDelta,
@@ -39,9 +44,55 @@ from chain_of_command.llm.parser import extract_thought_and_payload
 _MAX_BATCH_TOOLS = 6
 _FLOAT_NUM_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 _AT_ID_RE = re.compile(r"^@([A-Za-z0-9_.\-]+)$")
+_PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)(?::([^}]+))?\s*\}\}")
+_SCALAR_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z\d.])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?:[ \t]*(%|(?:percent|thousand|million|billion|trillion|[kmbt])\b))?",
+    re.IGNORECASE,
+)
+_SCALE_FACTORS: dict[str, float] = {
+    "k": 1e3,
+    "thousand": 1e3,
+    "m": 1e6,
+    "million": 1e6,
+    "b": 1e9,
+    "billion": 1e9,
+    "t": 1e12,
+    "trillion": 1e12,
+}
+_UNIVERSAL_OPERANDS: frozenset[float] = frozenset(
+    {
+        0.0,
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0,
+        7.0,
+        10.0,
+        12.0,
+        24.0,
+        30.0,
+        52.0,
+        60.0,
+        100.0,
+        365.0,
+        366.0,
+        1000.0,
+        1024.0,
+        3600.0,
+        8760.0,
+        86400.0,
+    }
+)
+_NON_NUMERIC_UNITS: frozenset[str] = frozenset(
+    {"qualitative", "boolean", "bool", "text", "string", "none", "n/a", "na"}
+)
+_COMPUTED_SENTINEL = "__COC_COMPUTED__="
 _DELTA_SCHEMA_HINT = (
-    '{"draft_text": "1-3 concise sentences summarizing verified findings (Synthesizer writes final brief)", "delta": {'
-    '"figures": [{"id": "F_<TASK>_1", "entity": "...", "metric": "...", "value": 0.0, '
+    '{"compute": {"var": "optional_python_expr"}, '
+    '"draft_text": "1-3 concise sentences summarizing verified findings (Synthesizer writes final brief; may use {{var}})", "delta": {'
+    '"figures": [{"id": "F_<TASK>_1", "entity": "...", "metric": "...", "value": 0.0, "expr": "optional_var_or_py_expr", '
     '"raw_text": "...", "unit": "...", "origin": "FILE|COMPUTED|PROMPT|WEB|STANDARD_CONSTANT|ASSUMPTION", '
     '"source_ids": ["exact_evidence_or_prompt_id_without_at"]}], '
     '"assumptions": [{"id": "A_<TASK>_1", "statement": "...", "parameter_name": "...", "assumed_value_or_range": "...", "sensitivity_threshold": "..."}], '
@@ -51,6 +102,8 @@ _DELTA_SCHEMA_HINT = (
     '"edges": []}}\n'
     "Grounding & compactness rules: Prefix EVERY new node ID with your TASK_ID (F_T1_1, A_T2_1, C_T3_1) and stay strictly in TASK scope. "
     "Omit empty arrays and omit 'edges' except for SUPERSEDES or CONTRADICTS (SCADG auto-links source_ids/supported_by). "
+    "Put ONLY numeric quantities in delta.figures (put qualitative/boolean facts in delta.claims). "
+    "For direct 1-turn math when conclusions don't branch on unknown outcomes, put formulas in top-level 'compute' + figure 'expr' and '{{var}}' in prose/claims (Python evaluates & grounds them automatically). "
     "Every empirical or proposed numeric value in draft_text/claims MUST appear in delta.figures or delta.assumptions with non-empty source_ids (no '@'): "
     "prompt values -> origin=PROMPT citing P*; file values -> origin=FILE citing E_file_*; "
     "sandbox outputs (including derived policy sums/margins) -> origin=COMPUTED citing E_sbx_*; "
@@ -143,6 +196,74 @@ def _dict_items(mapping: dict[str, Any], key: str) -> list[dict[str, Any]]:
     return [item for item in raw if isinstance(item, dict)]
 
 
+def _format_computed_num(val: float, fmt: str | None = None) -> str:
+    if fmt:
+        try:
+            return format(val, fmt)
+        except ValueError:
+            pass
+    if float(val).is_integer() and abs(val) < 1e15:
+        return f"{int(val):,}" if abs(val) >= 1000 else str(int(val))
+    return f"{val:.6g}"
+
+
+def _extract_pure_math_expr(raw_text: str) -> str | None:
+    """Extract a pure arithmetic expression from raw_text like '(1 - 0.9995) * 43200 = 21.6'."""
+    text = raw_text.strip()
+    if "=" in text:
+        text = text.split("=", 1)[0].strip()
+    if not any(op in text for op in ("+", "-", "*", "/")):
+        return None
+    candidate = text.replace(",", "").replace("^", "**")
+    if not re.fullmatch(r"[\d.\s+\-*/()]+", candidate):
+        return None
+    try:
+        tree = ast.parse(candidate, mode="eval").body
+    except SyntaxError:
+        return None
+    if not any(isinstance(n, ast.BinOp) for n in ast.walk(tree)):
+        return None
+    return candidate
+
+
+def _collect_grounded_scalars(texts: list[str], existing_values: list[float]) -> list[float]:
+    allowed: list[float] = list(_UNIVERSAL_OPERANDS)
+    allowed.extend(existing_values)
+    for text in texts:
+        for m in _SCALAR_TOKEN_RE.finditer(text):
+            try:
+                val = float(m.group(1).replace(",", ""))
+            except ValueError:
+                continue
+            allowed.append(val)
+            tail = (m.group(2) or "").strip().lower()
+            if tail in {"%", "percent"}:
+                frac = val / 100.0
+                allowed.extend((frac, 1.0 + frac, 1.0 - frac))
+            elif tail in _SCALE_FACTORS:
+                allowed.append(val * _SCALE_FACTORS[tail])
+    return allowed
+
+
+def _operands_grounded(expr: str, allowed_scalars: list[float]) -> bool:
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, int | float)
+            and not isinstance(node.value, bool)
+        ):
+            lit = float(node.value)
+            if not any(
+                math.isclose(lit, ref, rel_tol=1e-4, abs_tol=1e-6) for ref in allowed_scalars
+            ):
+                return False
+    return True
+
+
 def _coerce_delta(payload: dict[str, Any], task: TaskNode) -> tuple[GraphDelta, str]:
     """Coerce small-model JSON delta emissions deterministically into valid `GraphDelta`."""
     nested = payload.get("delta")
@@ -151,22 +272,49 @@ def _coerce_delta(payload: dict[str, Any], task: TaskNode) -> tuple[GraphDelta, 
     tid = task.task_id
 
     figures: list[FigureNode] = []
+    promoted_claims: list[ClaimNode] = []
     for idx, item in enumerate(_dict_items(raw_delta, "figures"), start=1):
-        raw_text = str(item.get("raw_text") or item.get("value") or "0").strip()
+        raw_val = item.get("value")
+        raw_text = str(item.get("raw_text") or ("" if raw_val is None else raw_val) or "0").strip()
+        unit = str(item.get("unit") or "").strip()
+        src_ids = _coerce_ref_ids(
+            item, "source_ids", "evidence_ids", "sources", "source_id", "evidence_id"
+        )
+        has_numeric_value = (
+            (isinstance(raw_val, int | float) and not isinstance(raw_val, bool))
+            or (raw_val is not None and _FLOAT_NUM_RE.search(str(raw_val)) is not None)
+            or (_FLOAT_NUM_RE.search(raw_text) is not None)
+        )
+        if unit.lower() in _NON_NUMERIC_UNITS or not has_numeric_value:
+            # Qualitative/boolean entries belong in claims, not coerced into bogus 0.0 figures.
+            if raw_text and raw_text != "0":
+                promoted_claims.append(
+                    ClaimNode(
+                        id=str(item.get("id") or f"C_{tid}_fig_{idx}").strip(),
+                        text=raw_text,
+                        epistemic_tier=(
+                            EpistemicTier.SOURCE_VERIFIED
+                            if src_ids
+                            else EpistemicTier.PARAMETRIC_PROPOSED
+                        ),
+                        supported_by=src_ids,
+                        owner_agent=agent,
+                        status=NodeStatus.PROPOSED,
+                    )
+                )
+            continue
         figures.append(
             FigureNode(
                 id=str(item.get("id") or f"F_{tid}_{idx}").strip(),
                 entity=str(item.get("entity") or "entity").strip(),
                 metric=str(item.get("metric") or "metric").strip(),
-                value=_coerce_float(item.get("value"), raw_text),
+                value=_coerce_float(raw_val, raw_text),
                 raw_text=raw_text,
-                unit=str(item.get("unit") or "").strip(),
+                unit=unit,
                 denominator=str(item.get("denominator") or "total").strip(),
                 time_scope=str(item.get("time_scope") or "unspecified").strip(),
                 origin=_coerce_origin(item.get("origin")),
-                source_ids=_coerce_ref_ids(
-                    item, "source_ids", "evidence_ids", "sources", "source_id", "evidence_id"
-                ),
+                source_ids=src_ids,
                 owner_agent=agent,
                 status=NodeStatus.PROPOSED,
             )
@@ -191,7 +339,7 @@ def _coerce_delta(payload: dict[str, Any], task: TaskNode) -> tuple[GraphDelta, 
             )
         )
 
-    claims: list[ClaimNode] = []
+    claims: list[ClaimNode] = list(promoted_claims)
     for idx, item in enumerate(_dict_items(raw_delta, "claims"), start=1):
         text = str(item.get("text") or "").strip()
         if not text:
@@ -399,8 +547,9 @@ class SpecialistRunner:
                 [
                     "- list_files: {}",
                     '- read_file: {"path": "...", "start_line": 1, "end_line": 200}',
-                    '- search_files: {"pattern": "..."}',
-                    '- stage_file_edit: {"path": "...", "new_content": "..."}',
+                    '- search_files: {"pattern": "..."} (returns matching lines and a verifiable evidence_id)',
+                    '- stage_file_edit: {"path": "...", "new_content": "..."} '
+                    "(required whenever the task asks to create/update a file; prose alone does not edit disk)",
                 ]
             )
         if self._web_enabled:
@@ -412,12 +561,15 @@ class SpecialistRunner:
             )
         if self._profile.enable_query_peer:
             tools_doc.append(
-                '- query_peer: {"to_agent": "spec_#", "question": "...", "ref_node_ids": []}'
+                '- query_peer: {"to_agent": "spec_#", "question": "...", "ref_node_ids": []} '
+                "(check a Peer Specialist's SCADG findings or ask an active peer)"
             )
         tools_doc.extend(
             [
-                '- share_evidence: {"to_agent": "spec_#", "ref_node_ids": [...], "payload": "..."}',
-                '- flag_conflict: {"to_agent": "spec_#", "ref_node_ids": [...], "payload": "..."}',
+                '- share_evidence: {"to_agent": "spec_#", "ref_node_ids": [...], "payload": "..."} '
+                "(proactively send key verified Evidence/Figure IDs to a coupled Peer Specialist)",
+                '- flag_conflict: {"to_agent": "spec_#", "ref_node_ids": [...], "payload": "..."} '
+                "(alert a Peer Specialist if their assumptions or figures conflict with yours)",
             ]
         )
         return (
@@ -449,6 +601,8 @@ class SpecialistRunner:
         tool_name: str,
         args: dict[str, Any],
         agent_id: str,
+        *,
+        task_id: str = "",
     ) -> str:
         try:
             if tool_name == "list_files":
@@ -465,14 +619,43 @@ class SpecialistRunner:
                     await flush_fn()  # type: ignore[misc] # reason: optional flush helper on WorkspaceTools
                 return f"[Evidence {ev.id} | {ev.locator}]\n{excerpt}"
             if tool_name == "search_files":
-                return json.dumps(
-                    {"matches": self._ws.search_files(str(args.get("pattern", "")))[:80]}
+                pattern = str(args.get("pattern", ""))
+                hits = self._ws.search_files(pattern)[:80]
+                ev = EvidenceNode(
+                    id=f"E_search_{uuid.uuid4().hex[:8]}",
+                    source_type=EvidenceSourceType.FILE,
+                    locator=f"search:{pattern[:80]}",
+                    quote_or_stdout=(
+                        "\n".join(hits)
+                        if hits
+                        else f"0 matches in workspace for pattern {pattern!r}."
+                    ),
+                    owner_agent=agent_id,
+                    verified=True,
                 )
+                await self._scadg.commit_delta(
+                    GraphDelta(agent_id=agent_id, task_id=task_id or agent_id, evidence=[ev])
+                )
+                return json.dumps({"evidence_id": ev.id, "matches": hits})
             if tool_name == "stage_file_edit":
+                edit_path = str(args.get("path", "")).strip()
+                if not edit_path:
+                    return (
+                        "Tool error (stage_file_edit): missing required non-empty 'path' argument. "
+                        'Pass {"tool": "stage_file_edit", "args": {"path": "...", "new_content": "..."}}.'
+                    )
+                raw_content = args.get("new_content")
+                if raw_content is None:
+                    raw_content = args.get("content")
+                if raw_content is None:
+                    return (
+                        "Tool error (stage_file_edit): missing required 'new_content' argument. "
+                        'Pass {"tool": "stage_file_edit", "args": {"path": "...", "new_content": "..."}}.'
+                    )
                 patch = self._ws.stage_file_edit(
                     agent_id,
-                    str(args.get("path", "")),
-                    str(args.get("new_content", "")),
+                    edit_path,
+                    str(raw_content),
                 )
                 return json.dumps(
                     {
@@ -548,6 +731,212 @@ class SpecialistRunner:
         except Exception as exc:
             return f"Tool error ({tool_name}): {type(exc).__name__}: {exc}"
 
+    async def _hydrate_computed_payload(
+        self,
+        payload: dict[str, Any],
+        task: TaskNode,
+        *,
+        allow_retry: bool,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Execute inline `compute`/figure `expr` and grounded formula raw_text in one sandbox call."""
+        compute_raw = payload.get("compute")
+        compute_items: list[tuple[str, str]] = []
+        if isinstance(compute_raw, dict):
+            for key, expr in compute_raw.items():
+                k = str(key).strip()
+                e = str(expr or "").strip()
+                if k.isidentifier() and e:
+                    compute_items.append((k, e))
+
+        nested = payload.get("delta") if isinstance(payload.get("delta"), dict) else payload
+        raw_figs_val = nested.get("figures") if isinstance(nested, dict) else None
+        raw_figs_list: list[Any] = raw_figs_val if isinstance(raw_figs_val, list) else []
+
+        # Build grounded scalar allowlist lazily only when a figure has an inline formula lacking E_sbx_*.
+        allowed_scalars: list[float] | None = None
+        fig_jobs: list[tuple[int, str, str, bool]] = []  # (fig_idx, var_name, expr, is_explicit)
+        for idx, item in enumerate(raw_figs_list):
+            if not isinstance(item, dict):
+                continue
+            explicit_expr = str(item.get("expr") or "").strip()
+            if explicit_expr:
+                fig_jobs.append((idx, f"_coc_f_{idx}", explicit_expr, True))
+                continue
+            srcs = _coerce_ref_ids(
+                item, "source_ids", "evidence_ids", "sources", "source_id", "evidence_id"
+            )
+            if any(s.startswith(("E_sbx_", "E_batch_")) for s in srcs):
+                continue
+            auto_expr = _extract_pure_math_expr(str(item.get("raw_text") or ""))
+            if not auto_expr:
+                continue
+            if allowed_scalars is None:
+                snap = self._scadg.get_snapshot()
+                texts = [pf.quote for pf in snap.prompt_facts if pf.quote]
+                texts.extend(
+                    ev.quote_or_stdout for ev in snap.evidence if ev.verified and ev.quote_or_stdout
+                )
+                texts.extend(
+                    f"{a.assumed_value_or_range} {a.statement}"
+                    for a in snap.assumptions
+                    if a.status
+                    not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED, NodeStatus.STALE}
+                )
+                for raw_a in _dict_items(nested, "assumptions") if isinstance(nested, dict) else ():
+                    texts.append(
+                        f"{raw_a.get('assumed_value_or_range', '')} {raw_a.get('statement', '')}"
+                    )
+                existing_vals = [
+                    float(f.value)
+                    for f in snap.figures
+                    if f.status
+                    not in {NodeStatus.REJECTED, NodeStatus.SUPERSEDED, NodeStatus.STALE}
+                ]
+                allowed_scalars = _collect_grounded_scalars(texts, existing_vals)
+            if _operands_grounded(auto_expr, allowed_scalars):
+                fig_jobs.append((idx, f"_coc_f_{idx}", auto_expr, False))
+                raw_val = item.get("value")
+                if isinstance(raw_val, int | float) and not isinstance(raw_val, bool):
+                    allowed_scalars.append(float(raw_val))
+
+        if not compute_items and not fig_jobs:
+            return payload, None
+
+        code_lines: list[str] = ["import json, math"]
+        var_names: list[str] = []
+        for var, expr in compute_items:
+            code_lines.append(f"{var} = ({expr})")
+            code_lines.append(f"print({var!r}, '=', {var})")
+            var_names.append(var)
+        for idx, vname, expr, _is_explicit in fig_jobs:
+            fig_item = raw_figs_list[idx]
+            fid = str(
+                (fig_item.get("id") if isinstance(fig_item, dict) else None)
+                or f"F_{task.task_id}_{idx + 1}"
+            ).strip()
+            code_lines.append(f"{vname} = ({expr})")
+            if fid.isidentifier():
+                code_lines.append(f"{fid} = {vname}")
+            code_lines.append(f"print({fid!r}, '=', {vname})")
+            var_names.append(vname)
+        code_lines.append(
+            "_coc_vals = {k: float(globals()[k]) for k in "
+            + repr(var_names)
+            + " if isinstance(globals().get(k), (int, float)) and not isinstance(globals().get(k), bool) and math.isfinite(float(globals()[k]))}"
+        )
+        code_lines.append(f"print({_COMPUTED_SENTINEL!r} + json.dumps(_coc_vals))")
+
+        jail_root = getattr(self._ws, "jail_root", None)
+        ev, res = await self._sandbox.execute(
+            "\n".join(code_lines),
+            self._scadg,
+            task.assigned_agent,
+            ro_workspace=jail_root,
+        )
+        if not res.ok:
+            if allow_retry:
+                return (
+                    payload,
+                    f"TOOL_RESULT (compute):\nPython compute failed ({ev.id}): "
+                    f"{res.error or res.stderr.strip()[:300]}. Fix the formula and re-submit valid JSON.",
+                )
+            return payload, None
+
+        computed: dict[str, float] | None = None
+        for line in res.stdout.splitlines():
+            if line.startswith(_COMPUTED_SENTINEL):
+                try:
+                    loaded = json.loads(line[len(_COMPUTED_SENTINEL) :])
+                    if isinstance(loaded, dict):
+                        computed = {
+                            str(k): float(v)
+                            for k, v in loaded.items()
+                            if isinstance(v, int | float)
+                        }
+                except ValueError:
+                    computed = None
+                break
+        if not computed:
+            return payload, None
+
+        hydrated: dict[str, Any] = json.loads(json.dumps(payload))
+        h_nested = hydrated.get("delta") if isinstance(hydrated.get("delta"), dict) else hydrated
+        h_figs_val = h_nested.get("figures") if isinstance(h_nested, dict) else None
+        h_figs: list[Any] = h_figs_val if isinstance(h_figs_val, list) else []
+        env: dict[str, float] = {k: v for k, v in computed.items() if not k.startswith("_coc_f_")}
+        mismatches: list[str] = []
+        wrong_to_right: list[tuple[str, str]] = []
+
+        for idx, vname, expr, is_explicit in fig_jobs:
+            if vname not in computed or idx >= len(h_figs) or not isinstance(h_figs[idx], dict):
+                continue
+            exact_val = computed[vname]
+            item = h_figs[idx]
+            fid = str(item.get("id") or f"F_{task.task_id}_{idx + 1}").strip()
+            env[fid] = exact_val
+            if not is_explicit:
+                old_val = item.get("value")
+                if isinstance(old_val, int | float) and not isinstance(old_val, bool):
+                    if not math.isclose(float(old_val), exact_val, rel_tol=1e-3, abs_tol=1e-6):
+                        mismatches.append(
+                            f"{fid}: formula '{expr}' = {_format_computed_num(exact_val)} (you wrote {old_val})"
+                        )
+                        wrong_to_right.append(
+                            (_format_computed_num(float(old_val)), _format_computed_num(exact_val))
+                        )
+                        raw_old = str(int(old_val)) if float(old_val).is_integer() else str(old_val)
+                        wrong_to_right.append((raw_old, _format_computed_num(exact_val)))
+            unit = str(item.get("unit") or "").strip()
+            item["value"] = exact_val
+            if is_explicit or not item.get("raw_text") or mismatches:
+                item["raw_text"] = f"{_format_computed_num(exact_val)} {unit}".strip()
+            item["origin"] = FigureOrigin.COMPUTED.value
+            srcs = _coerce_ref_ids(
+                item, "source_ids", "evidence_ids", "sources", "source_id", "evidence_id"
+            )
+            if ev.id not in srcs:
+                srcs.append(ev.id)
+            item["source_ids"] = srcs
+
+        # When LLM mental arithmetic disagreed with Python on a non-final turn, let it update conclusions too.
+        if mismatches and allow_retry:
+            return (
+                payload,
+                f"PYTHON_COMPUTE_MISMATCH (Evidence {ev.id}): "
+                + "; ".join(mismatches)
+                + f". Cite '{ev.id}' and re-emit your JSON delta using the exact Python values and updated conclusions.",
+            )
+
+        def _subst(text: str) -> str:
+            out = _PLACEHOLDER_RE.sub(
+                lambda m: (
+                    _format_computed_num(env[m.group(1)], m.group(2))
+                    if m.group(1) in env
+                    else m.group(0)
+                ),
+                text,
+            )
+            for bad, good in wrong_to_right:
+                if bad and bad != good:
+                    out = re.sub(
+                        rf"(?<![A-Za-z0-9_.])(?<!\d,){re.escape(bad)}(?![A-Za-z0-9_]|\.[A-Za-z0-9]|,\d)",
+                        lambda _m, g=good: g,
+                        out,
+                    )
+            return out
+
+        for key in ("draft_text", "final_answer", "summary"):
+            if isinstance(hydrated.get(key), str):
+                hydrated[key] = _subst(hydrated[key])
+        if isinstance(h_nested, dict):
+            for cl in h_nested.get("claims") or ():
+                if isinstance(cl, dict) and isinstance(cl.get("text"), str):
+                    cl["text"] = _subst(cl["text"])
+            for dec in h_nested.get("decisions") or ():
+                if isinstance(dec, dict) and isinstance(dec.get("action"), str):
+                    dec["action"] = _subst(dec["action"])
+        return hydrated, None
+
     async def execute_task(
         self,
         task: TaskNode,
@@ -556,12 +945,13 @@ class SpecialistRunner:
     ) -> SpecialistResult:
         """Run the bounded ReAct + P2P loop for `task`, returning its coerced `GraphDelta`."""
         agent_id = task.assigned_agent
+        initial_inbox = await self._drain_inbox(agent_id)
+        initial_user = f"{brief}\n\n{self._protocol_instructions(tools_allowed=True)}"
+        if initial_inbox:
+            initial_user += "\n\nINBOX_MESSAGES:\n" + "\n".join(initial_inbox)
         messages: list[dict[str, str]] = [
             {"role": "system", "content": static_prefix},
-            {
-                "role": "user",
-                "content": f"{brief}\n\n{self._protocol_instructions(tools_allowed=True)}",
-            },
+            {"role": "user", "content": initial_user},
         ]
 
         last_thinking: str | None = None
@@ -606,10 +996,26 @@ class SpecialistRunner:
             raw_tool_reqs = _extract_tool_requests(payload)
             tool_reqs = [] if final_turn else raw_tool_reqs
             if tool_reqs:
-                obs_parts: list[str] = []
-                for tool_name, tool_args in tool_reqs:
-                    obs = await self._dispatch_single_tool(tool_name, tool_args, agent_id)
-                    obs_parts.append(f"TOOL_RESULT ({tool_name}):\n{obs}")
+                if len(tool_reqs) > 1 and all(name != "stage_file_edit" for name, _ in tool_reqs):
+                    results = await asyncio.gather(
+                        *(
+                            self._dispatch_single_tool(
+                                tool_name, tool_args, agent_id, task_id=task.task_id
+                            )
+                            for tool_name, tool_args in tool_reqs
+                        )
+                    )
+                    obs_parts = [
+                        f"TOOL_RESULT ({tool_name}):\n{obs}"
+                        for (tool_name, _), obs in zip(tool_reqs, results, strict=True)
+                    ]
+                else:
+                    obs_parts = []
+                    for tool_name, tool_args in tool_reqs:
+                        obs = await self._dispatch_single_tool(
+                            tool_name, tool_args, agent_id, task_id=task.task_id
+                        )
+                        obs_parts.append(f"TOOL_RESULT ({tool_name}):\n{obs}")
                 inbox_msgs = await self._drain_inbox(agent_id)
                 if inbox_msgs:
                     obs_parts.append("INBOX_MESSAGES:\n" + "\n".join(inbox_msgs))
@@ -622,7 +1028,18 @@ class SpecialistRunner:
                 continue
 
             if payload is not None and not (final_turn and raw_tool_reqs):
-                last_payload = payload
+                hydrated_payload, compute_feedback = await self._hydrate_computed_payload(
+                    payload,
+                    task,
+                    allow_retry=(not final_turn and not self._budget.exhausted()),
+                )
+                if compute_feedback is not None:
+                    messages.append(
+                        {"role": "assistant", "content": resp.text or parsed.reasoning or "{}"}
+                    )
+                    messages.append({"role": "user", "content": compute_feedback})
+                    continue
+                last_payload = hydrated_payload
                 malformed_json_blob = False
             else:
                 malformed_json_blob = (
@@ -650,7 +1067,10 @@ class SpecialistRunner:
                 or probe_delta.decisions
                 or probe_delta.constraints
             )
-            has_staged_patches = bool(getattr(self._ws, "staged_patches", ()))
+            has_staged_patches = any(
+                getattr(p, "agent_id", None) == task.assigned_agent
+                for p in getattr(self._ws, "staged_patches", ())
+            )
             is_empty_submission = (
                 malformed_json_blob
                 or (not probe_text and not has_delta_nodes)
@@ -693,7 +1113,9 @@ class SpecialistRunner:
                 turns_used += 1
                 s_payload = s_parsed.payload if isinstance(s_parsed.payload, dict) else None
                 if s_payload is not None:
-                    last_payload = s_payload
+                    last_payload, _ = await self._hydrate_computed_payload(
+                        s_payload, task, allow_retry=False
+                    )
             break
 
         inbox_left = await self._drain_inbox(agent_id)
