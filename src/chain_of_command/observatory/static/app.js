@@ -61,7 +61,6 @@ const state = {
   scadgZoom: 1,
   scadgFitZoom: 1,
   analyticsRange: "all",
-  pendingRedirect: null,
   compareData: null,
   compareRevealed: false,
   compareVote: null,
@@ -251,7 +250,7 @@ function badgeClassForStatus(statusVal, runType = "", runId = "") {
   return "badge";
 }
 
-const PUBLIC_PAGES = new Set(["landing", "demo", "docs", "auth"]);
+const PUBLIC_PAGES = new Set(["landing", "demo", "docs"]);
 
 function syncUrlState() {
   const url = new URL(window.location.href);
@@ -803,53 +802,8 @@ function renderSettingsDefaults() {
     .join("");
 }
 
-function resetWorkspaceForProfile() {
-  closeSse();
-  state.runs = [];
-  state.detail = null;
-  state.activeRunId = null;
-  state.workbenchRunId = null;
-  state.workbenchPromptDraft = "";
-  state.workbenchComparePair = null;
-  state.inspectedNodeId = null;
-  state.tracedNodeId = null;
-  state.compareData = null;
-  state.compareRevealed = false;
-  state.compareVote = null;
-  state.gateCodeByRun.clear();
-
-  const countBadge = $("nav-runs-badge");
-  if (countBadge) countBadge.setAttribute("hidden", "");
-
-  renderWorkbenchThread();
-  renderRunConcourse();
-  renderUserRecentRuns();
-  populateObsRunSelect();
-  populateCompareSelects();
-  renderEmptyState();
-  if (state.page === "analytics") renderAnalytics();
-}
-
 async function fetchRuns({ autoSelect = false } = {}) {
-  const email = String(getAuthSession()?.email || "").trim().toLowerCase();
-  if (!email) {
-    resetWorkspaceForProfile();
-    return;
-  }
-
-  let data;
-  try {
-    data = await apiJson(`/api/runs?profile=${encodeURIComponent(email)}`);
-  } catch (err) {
-    if (err?.status === 401) {
-      setAuthSession(null);
-      applyAuthProfile();
-      resetWorkspaceForProfile();
-      navigatePage("auth");
-      return;
-    }
-    throw err;
-  }
+  const data = await apiJson("/api/runs");
   state.runs = Array.isArray(data.runs) ? data.runs : [];
   assignGateCodes(state.runs);
 
@@ -1176,118 +1130,6 @@ function applyDemoVideo(videoId, { startSec = 0, autoplay = false, persist = fal
   return validId;
 }
 
-/* ---------- Local Offline-First Auth & Operator Profile ---------- */
-const AUTH_SESSION_KEY = "coc_auth_session";
-
-async function syncServerAuthSession() {
-  try {
-    const res = await apiJson("/api/auth/me");
-    if (res?.profile?.email) {
-      setAuthSession(res.profile, { remember: true });
-      return res.profile;
-    }
-  } catch {
-    // Offline or server unavailable; fall back to local session metadata
-  }
-  return getAuthSession();
-}
-
-function getAuthSession() {
-  for (const store of [window.sessionStorage, window.localStorage]) {
-    try {
-      const raw = store.getItem(AUTH_SESSION_KEY);
-      if (raw) return JSON.parse(raw);
-    } catch {
-      // ignore storage errors
-    }
-  }
-  return null;
-}
-
-function setAuthSession(session, { remember = true } = {}) {
-  try {
-    window.sessionStorage.removeItem(AUTH_SESSION_KEY);
-    window.localStorage.removeItem(AUTH_SESSION_KEY);
-    if (session) {
-      const target = remember ? window.localStorage : window.sessionStorage;
-      target.setItem(AUTH_SESSION_KEY, JSON.stringify(session));
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
-function completeAuthRedirect() {
-  const pending = state.pendingRedirect;
-  state.pendingRedirect = null;
-  const destPage = pending?.page || "workbench";
-  navigatePage(destPage, { subTab: pending?.subTab || null });
-
-  const inp = $("user-prompt-input");
-  if (!inp) return;
-  if (pending?.demoPrompt) {
-    inp.value = pending.demoPrompt;
-    inp.focus();
-    showToast("Scenario prompt loaded — click Run Verification");
-  } else if (pending?.preloadDemo) {
-    if (!inp.value.trim()) {
-      inp.value =
-        "Verify whether monthly cloud costs of $9,200 compute, $4,100 storage, and $2,950 network stay under an $18,000 budget cap and compute the exact traffic surge % that breaks the cap.";
-    }
-    inp.focus();
-  }
-}
-
-function showAuthFeedback(msg, tone = "warn") {
-  const box = $("auth-feedback");
-  if (!box) return;
-  if (!msg) {
-    box.setAttribute("hidden", "");
-    box.textContent = "";
-    return;
-  }
-  box.className = `alert-band ${tone === "ok" ? "alert-ok" : "alert-warn"}`;
-  box.textContent = msg;
-  box.removeAttribute("hidden");
-}
-
-function switchAuthTab(tabName) {
-  const next = tabName === "register" ? "register" : "signin";
-  const isReg = next === "register";
-
-  $("tab-auth-signin")?.classList.toggle("active", !isReg);
-  $("tab-auth-signin")?.setAttribute("aria-selected", !isReg ? "true" : "false");
-  $("tab-auth-register")?.classList.toggle("active", isReg);
-  $("tab-auth-register")?.setAttribute("aria-selected", isReg ? "true" : "false");
-
-  $("auth-signin-form")?.toggleAttribute("hidden", isReg);
-  $("auth-register-form")?.toggleAttribute("hidden", !isReg);
-  showAuthFeedback("");
-}
-
-function applyAuthProfile() {
-  const session = getAuthSession();
-  const displayName = session?.name || "Operator";
-  const initial = displayName.trim().charAt(0).toUpperCase() || "O";
-  const emailLine = session?.email || "Not signed in";
-
-  if ($("topbar-profile-avatar")) $("topbar-profile-avatar").textContent = initial;
-  if ($("topbar-profile-name")) $("topbar-profile-name").textContent = displayName;
-  if ($("profile-pop-avatar")) $("profile-pop-avatar").textContent = initial;
-  if ($("profile-pop-name")) $("profile-pop-name").textContent = displayName;
-  if ($("profile-pop-email")) $("profile-pop-email").textContent = emailLine;
-  const docsWbLbl = $("btn-docs-workbench")?.querySelector("span");
-  if (docsWbLbl) docsWbLbl.textContent = session ? "Back to Workbench" : "Open Workbench";
-}
-
-function closeProfilePopover() {
-  const pop = $("profile-popover");
-  if (pop && !pop.hasAttribute("hidden")) {
-    pop.setAttribute("hidden", "");
-    $("btn-profile-settings")?.setAttribute("aria-expanded", "false");
-  }
-}
-
 /* ---------- Page & Tab Navigation ---------- */
 function syncBreadcrumb() {
   const bc = $("topbar-breadcrumb");
@@ -1325,9 +1167,6 @@ function navigatePage(pageName, { subTab = null } = {}) {
   const validPages = new Set([
     "landing",
     "demo",
-    "auth",
-    "login",
-    "register",
     "workbench",
     "runs",
     "observatory",
@@ -1336,24 +1175,7 @@ function navigatePage(pageName, { subTab = null } = {}) {
     "mcp",
     "docs",
   ]);
-  let next = validPages.has(pageName) ? pageName : "landing";
-  let authInitialTab = null;
-  if (next === "login") {
-    next = "auth";
-    authInitialTab = "signin";
-  } else if (next === "register") {
-    next = "auth";
-    authInitialTab = "register";
-  }
-
-  // Gate all logged-in workspace areas behind Sign In / Sign Up
-  if (!PUBLIC_PAGES.has(next) && !getAuthSession()) {
-    if (!state.pendingRedirect || state.pendingRedirect.page !== next) {
-      state.pendingRedirect = { page: next, subTab };
-    }
-    next = "auth";
-    authInitialTab = authInitialTab || "signin";
-  }
+  const next = validPages.has(pageName) ? pageName : "landing";
   state.page = next;
 
   closeSidebarDrawer();
@@ -1363,19 +1185,16 @@ function navigatePage(pageName, { subTab = null } = {}) {
   $("app-shell")?.toggleAttribute("hidden", isPublic);
 
   if (isPublic) {
-    $("public-nav-bar")?.toggleAttribute("hidden", next === "auth");
+    $("public-nav-bar")?.removeAttribute("hidden");
     $("page-landing")?.toggleAttribute("hidden", next !== "landing");
     $("page-demo")?.toggleAttribute("hidden", next !== "demo");
     $("page-docs")?.toggleAttribute("hidden", next !== "docs");
-    $("page-auth")?.toggleAttribute("hidden", next !== "auth");
     $("forensic-views-host")?.setAttribute("hidden", "");
 
     document.querySelectorAll("[data-public-nav]").forEach((el) => {
       el.classList.toggle("is-active", el.dataset.publicNav === next);
     });
-    if (next === "auth" && authInitialTab) {
-      switchAuthTab(authInitialTab);
-    } else if (next === "demo") {
+    if (next === "demo") {
       renderDemoProviderBadge();
       const savedVid = getSavedDemoVideoId();
       const iframe = $("demo-yt-iframe");
@@ -1639,9 +1458,8 @@ function renderWorkbenchThread() {
   const promptText =
     (detail?.prompt || runRow?.prompt_preview || state.workbenchPromptDraft || rid).trim();
 
-  const userName = getAuthSession()?.name || "Operator";
   if ($("wb-thread-user-avatar")) {
-    $("wb-thread-user-avatar").textContent = userName.trim().charAt(0).toUpperCase() || "O";
+    $("wb-thread-user-avatar").textContent = "O";
   }
   if ($("wb-thread-prompt-text")) $("wb-thread-prompt-text").textContent = promptText;
   if ($("wb-thread-gate")) $("wb-thread-gate").textContent = gate;
@@ -3931,7 +3749,6 @@ async function handleLaunchSubmit(event) {
   errBox?.setAttribute("hidden", "");
 
   const fd = new FormData(form);
-  const ownerEmail = String(getAuthSession()?.email || "").trim().toLowerCase();
   const payload = {
     mode: String(fd.get("mode") || "team"),
     prompt: String(fd.get("prompt") || "").trim(),
@@ -3941,7 +3758,6 @@ async function handleLaunchSubmit(event) {
     workspace_path: String(fd.get("workspace_path") || "").trim() || undefined,
     apply_patches: Boolean($("launch-apply-patches")?.checked),
     enable_web_search: Boolean($("launch-web-search")?.checked),
-    owner_profile: ownerEmail || undefined,
   };
 
   if (!payload.prompt) {
@@ -4003,7 +3819,6 @@ async function handleWorkbenchSubmit(event) {
     return;
   }
 
-  const ownerEmail = String(getAuthSession()?.email || "").trim().toLowerCase();
   const payload = {
     mode: state.userMode || "team",
     prompt,
@@ -4013,7 +3828,6 @@ async function handleWorkbenchSubmit(event) {
     workspace_path: String($("user-workspace")?.value || "").trim() || undefined,
     apply_patches: Boolean($("user-apply-patches")?.checked),
     enable_web_search: Boolean($("user-web-search")?.checked),
-    owner_profile: ownerEmail || undefined,
   };
 
   if (askBtn) askBtn.disabled = true;
@@ -4088,19 +3902,13 @@ function wireDialogBackdropDismiss(dialogEl) {
 
 /* ---------- Event Wiring ---------- */
 function wireEvents() {
-  // Public Launch / Demo / Auth triggers
+  // Public Launch / Demo navigation
   document.querySelectorAll("[data-enter-app]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       const targetPage = btn.dataset.enterApp || "workbench";
       const demoPrompt = btn.dataset.demoPrompt || null;
       const preloadDemo = btn.dataset.preloadDemo === "1";
-
-      if (!PUBLIC_PAGES.has(targetPage) && !["login", "register"].includes(targetPage) && !getAuthSession()) {
-        state.pendingRedirect = { page: targetPage, subTab: null, demoPrompt, preloadDemo };
-        navigatePage("auth");
-        return;
-      }
 
       navigatePage(targetPage);
       if (demoPrompt) {
@@ -4139,133 +3947,6 @@ function wireEvents() {
     });
   });
 
-  // Standalone Sign In / Sign Up handlers
-  document.querySelectorAll("[data-auth-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => switchAuthTab(btn.dataset.authTab));
-  });
-  document.querySelectorAll("[data-pw-toggle]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const inp = document.getElementById(btn.dataset.pwToggle);
-      if (!inp) return;
-      const show = inp.type === "password";
-      inp.type = show ? "text" : "password";
-      btn.classList.toggle("is-revealed", show);
-      btn.setAttribute("aria-pressed", show ? "true" : "false");
-    });
-  });
-  $("btn-auth-forgot")?.addEventListener("click", () => {
-    if ($("signin-email")) $("signin-email").value = "evaluator@chainofcommand.local";
-    if ($("signin-password")) $("signin-password").value = "demo2026";
-    showAuthFeedback(
-      "Demo account pre-filled (evaluator@chainofcommand.local / demo2026) — click Sign In, or click Enter as Evaluator below.",
-      "ok",
-    );
-  });
-  $("btn-auth-eval-login")?.addEventListener("click", async () => {
-    const email = "evaluator@chainofcommand.local";
-    const password = "demo2026";
-    showAuthFeedback("");
-    let profile = null;
-    try {
-      const res = await apiJson("/api/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password, remember: true }),
-      });
-      profile = res.profile || null;
-    } catch (err) {
-      showAuthFeedback(err?.message || "Could not sign in with evaluator access.");
-      return;
-    }
-    if (!profile) {
-      showAuthFeedback("Could not sign in with evaluator access.");
-      return;
-    }
-    setAuthSession(profile, { remember: true });
-    applyAuthProfile();
-    resetWorkspaceForProfile();
-    await fetchRuns({ autoSelect: true });
-    showToast("Signed in with Evaluator Access");
-    completeAuthRedirect();
-  });
-  $("auth-signin-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    showAuthFeedback("");
-    const email = String($("signin-email")?.value || "").trim().toLowerCase();
-    const password = String($("signin-password")?.value || "");
-    const remember = Boolean($("signin-remember")?.checked);
-    if (!email || !password) {
-      showAuthFeedback("Enter both your email and password.");
-      return;
-    }
-
-    let profile = null;
-    try {
-      const res = await apiJson("/api/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password, remember }),
-      });
-      profile = res.profile || null;
-    } catch {
-      profile = null;
-    }
-
-    if (!profile) {
-      showAuthFeedback("Invalid email or password — click Forgot password? for Demo or switch to Sign Up.");
-      return;
-    }
-
-    setAuthSession(profile, { remember });
-    applyAuthProfile();
-    resetWorkspaceForProfile();
-    await fetchRuns({ autoSelect: true });
-    if ($("signin-password")) $("signin-password").value = "";
-    showToast(`Signed in as ${profile.name}`);
-    completeAuthRedirect();
-  });
-  $("auth-register-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    showAuthFeedback("");
-    const name = String($("reg-name")?.value || "").trim();
-    const email = String($("reg-email")?.value || "").trim().toLowerCase();
-    const password = String($("reg-password")?.value || "");
-    const confirm = String($("reg-confirm")?.value || "");
-    if (!name || !email) {
-      showAuthFeedback("Enter your full name and email address.");
-      return;
-    }
-    if (password.length < 6) {
-      showAuthFeedback("Password must be at least 6 characters.");
-      return;
-    }
-    if (password !== confirm) {
-      showAuthFeedback("Passwords do not match.");
-      return;
-    }
-    const role = "Verification Engineer";
-    let profile = null;
-    try {
-      const res = await apiJson("/api/auth/register", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, email, password, role }),
-      });
-      profile = res.profile || { name, email, role };
-    } catch (err) {
-      showAuthFeedback(err?.message || "Could not create account.");
-      return;
-    }
-
-    setAuthSession(profile, { remember: true });
-    applyAuthProfile();
-    resetWorkspaceForProfile();
-    await fetchRuns({ autoSelect: true });
-    e.target.reset();
-    showToast(`Welcome to Chain of Command, ${profile.name}!`);
-    completeAuthRedirect();
-  });
-
   // Primary & breadcrumb navigation
   document.querySelectorAll("[data-nav-page]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
@@ -4290,42 +3971,8 @@ function wireEvents() {
     btn.setAttribute("aria-expanded", isHidden ? "true" : "false");
   });
 
-  // Compact Profile Popover & Clean Server Settings Dialog
-  $("btn-profile-settings")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const notifPop = $("notif-popover");
-    if (notifPop && !notifPop.hasAttribute("hidden")) {
-      notifPop.setAttribute("hidden", "");
-      $("btn-notifications")?.setAttribute("aria-expanded", "false");
-    }
-    applyAuthProfile();
-    const pop = $("profile-popover");
-    const btn = $("btn-profile-settings");
-    if (!pop || !btn) return;
-    const isHidden = pop.hasAttribute("hidden");
-    pop.toggleAttribute("hidden", !isHidden);
-    btn.setAttribute("aria-expanded", isHidden ? "true" : "false");
-  });
-  $("btn-profile-switch")?.addEventListener("click", () => {
-    closeProfilePopover();
-    navigatePage("login");
-  });
-  $("btn-profile-signout")?.addEventListener("click", async () => {
-    closeProfilePopover();
-    try {
-      await apiJson("/api/auth/logout", { method: "POST" });
-    } catch {
-      // ignore network error on local signout
-    }
-    setAuthSession(null);
-    state.pendingRedirect = null;
-    applyAuthProfile();
-    resetWorkspaceForProfile();
-    showToast("Signed out");
-    navigatePage("auth");
-  });
+  // Clean Server Settings Dialog
   $("btn-open-settings")?.addEventListener("click", () => {
-    closeProfilePopover();
     $("settings-dialog")?.showModal();
   });
   $("btn-settings-close")?.addEventListener("click", () => $("settings-dialog")?.close());
@@ -4692,9 +4339,6 @@ function wireEvents() {
       pop.setAttribute("hidden", "");
       $("btn-notifications")?.setAttribute("aria-expanded", "false");
     }
-    if (!e.target.closest(".profile-wrap")) {
-      closeProfilePopover();
-    }
 
     const sampleBtn = e.target.closest("[data-sample-prompt]");
     if (sampleBtn) {
@@ -4887,17 +4531,10 @@ async function init() {
     window.innerWidth <= 900 ? true : savedSidebar === "1";
   applySidebarCollapsed(initialCollapsed);
   if ($("demo-video-id-pill")) $("demo-video-id-pill").textContent = getSavedDemoVideoId() || "Offline Preview";
-  applyAuthProfile();
 
   wireEvents();
   await fetchCapabilities();
-  await syncServerAuthSession();
-  applyAuthProfile();
-  if (getAuthSession()) {
-    await fetchRuns({ autoSelect: true });
-  } else {
-    resetWorkspaceForProfile();
-  }
+  await fetchRuns({ autoSelect: true });
 
   const params = new URLSearchParams(window.location.search);
   const reqPage = (params.get("page") || "").toLowerCase();
@@ -4911,7 +4548,7 @@ async function init() {
     navigatePage("observatory", { subTab: reqTab || "scadg" });
   } else if (reqPage === "runs" || reqPanel === "admin") {
     navigatePage("runs", { subTab: reqRtab || "overview" });
-  } else if (["workbench", "analytics", "demo", "auth", "login", "register", "mcp", "docs"].includes(reqPage)) {
+  } else if (["workbench", "analytics", "demo", "mcp", "docs"].includes(reqPage)) {
     navigatePage(reqPage);
   } else {
     navigatePage("landing");

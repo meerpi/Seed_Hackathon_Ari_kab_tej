@@ -562,7 +562,7 @@ async def test_observatory_security_guards_bulk_list_delete_409_and_terminal_sse
 
             # 4. UI static HTML/JS sanity (cache-bust, dead symbol cleanup, canonical schema fields)
             html = client.get("/").text
-            assert "/static/app.js?v=4" in html
+            assert "/static/app.js?v=5" in html
             for dead_sym in (
                 "ic-chevron-down",
                 "ic-arrow-left",
@@ -679,7 +679,7 @@ def test_scrub_blind_output_drops_empty_source_cols_and_leaks() -> None:
     assert "| Queue | 76,500 webhooks |" in cleaned
 
 
-def test_observatory_profile_auth_session_and_run_isolation() -> None:
+def test_observatory_no_account_gate_and_host_origin_validation() -> None:
     store = RunStore(":memory:")
     try:
         _seed_store(store)
@@ -689,7 +689,7 @@ def test_observatory_profile_auth_session_and_run_isolation() -> None:
         async def _launcher(payload: dict[str, object]) -> dict[str, object]:
             seen_payloads.append(dict(payload))
             counter["n"] += 1
-            run_id = f"run_user_{counter['n']}"
+            run_id = f"run_direct_{counter['n']}"
             store.create_run(
                 RunStatus(
                     run_id=run_id,
@@ -708,217 +708,85 @@ def test_observatory_profile_auth_session_and_run_isolation() -> None:
                 "run_ids": [run_id],
             }
 
-        app = create_observatory_app(store, run_launcher=_launcher)
-        with TestClient(app) as client:
-            reg_a = client.post(
-                "/api/auth/register",
-                json={"name": "Alice", "email": "alice@example.com", "password": "secret123"},
-            )
-            assert reg_a.status_code == 201
-            assert "coc_session" in reg_a.cookies
-            assert client.get("/api/auth/me").json()["profile"]["email"] == "alice@example.com"
-
-            assert (
-                client.post(
-                    "/api/auth/register",
-                    json={"name": "Alice2", "email": "alice@example.com", "password": "secret123"},
-                ).status_code
-                == 409
-            )
-
-            assert (
-                client.post(
-                    "/api/auth/login",
-                    json={"email": "alice@example.com", "password": "wrong"},
-                ).status_code
-                == 401
-            )
-            assert (
-                client.post(
-                    "/api/auth/login",
-                    json={"email": "alice@example.com", "password": "secret123"},
-                ).status_code
-                == 200
-            )
-            assert client.post("/api/auth/logout").status_code == 200
-            assert client.get("/api/auth/me").json()["profile"] is None
-
-            # Seeded Evaluator demo account signs in cleanly.
-            eval_login = client.post(
-                "/api/auth/login",
-                json={"email": "evaluator@chainofcommand.local", "password": "demo2026"},
-            )
-            assert eval_login.status_code == 200
-            assert eval_login.json()["profile"]["name"] == "Evaluator"
-
-            assert (
-                client.post(
-                    "/api/auth/register",
-                    json={"name": "Bob", "email": "bob@example.com", "password": "secret456"},
-                ).status_code
-                == 201
-            )
-
-            assert (
-                client.post(
-                    "/api/runs/launch",
-                    json={"prompt": "Alice budget audit", "owner_profile": "alice@example.com"},
-                ).status_code
-                == 202
-            )
-            assert (
-                client.post(
-                    "/api/runs/launch",
-                    json={"prompt": "Bob SLA check", "owner_profile": "bob@example.com"},
-                ).status_code
-                == 202
-            )
-            assert "owner_profile" not in seen_payloads[0]
-
-            # Profile isolation hides other users' runs while keeping unowned MCP/CLI runs visible.
-            alice_ids = {
-                r["run_id"]
-                for r in client.get("/api/runs?profile=alice@example.com").json()["runs"]
-            }
-            bob_ids = {
-                r["run_id"] for r in client.get("/api/runs?profile=bob@example.com").json()["runs"]
-            }
-            assert "run_user_1" in alice_ids
-            assert "run_team_obs" in alice_ids
-            assert "run_user_2" not in alice_ids
-
-            assert "run_user_2" in bob_ids
-            assert "run_team_obs" in bob_ids
-            assert "run_user_1" not in bob_ids
-
-            all_ids = {r["run_id"] for r in client.get("/api/runs").json()["runs"]}
-            assert {"run_team_obs", "run_user_1", "run_user_2"} <= all_ids
-
-            html = client.get("/").text
-            assert 'id="profile-popover"' in html
-            assert "btn-theme-light" not in html
-            assert "btn-theme-dark" not in html
-            assert "youtube-nocookie.com" not in html
-            assert 'src="about:blank"' in html
-            assert "tejas@chainofcommand.local" not in html
-    finally:
-        store.close()
-
-
-@pytest.mark.asyncio
-async def test_observatory_tunnel_allowed_hosts_enforces_session_auth() -> None:
-    store = RunStore(":memory:")
-    try:
-        counter = {"n": 0}
-
-        async def _launcher(payload: dict[str, object]) -> dict[str, object]:
-            counter["n"] += 1
-            run_id = f"run_tunnel_{counter['n']}"
-            store.create_run(
-                RunStatus(
-                    run_id=run_id,
-                    run_type="team",
-                    state=RunState.COMPLETED,
-                    profile="standard",
-                    model="gemini-3.5-flash-lite",
-                    progress=1.0,
-                    phase="completed",
-                ),
-                str(payload.get("prompt", "")),
-            )
-            return {"mode": "team", "primary_run_id": run_id, "run_ids": [run_id]}
-
         app = create_observatory_app(
             store,
             run_launcher=_launcher,
             allowed_hosts=["demo.trycloudflare.com"],
         )
+        with TestClient(app) as client:
+            # Auth endpoints and account chrome are removed completely.
+            assert client.get("/api/auth/me").status_code == 404
+            assert client.post("/api/auth/login", json={}).status_code == 404
+            assert client.post("/api/auth/register", json={}).status_code == 404
+
+            # Direct launch strips any stale owner_profile and works without login.
+            launch_res = client.post(
+                "/api/runs/launch",
+                json={"prompt": "Direct budget audit", "owner_profile": "stale@example.com"},
+            )
+            assert launch_res.status_code == 202
+            assert "owner_profile" not in seen_payloads[0]
+
+            all_ids = {r["run_id"] for r in client.get("/api/runs").json()["runs"]}
+            assert {"run_team_obs", "run_direct_1"} <= all_ids
+
+            html = client.get("/").text
+            for removed_marker in (
+                'id="page-auth"',
+                'id="profile-popover"',
+                "Switch Account",
+                "evaluator@chainofcommand.local",
+                "btn-theme-light",
+                "btn-theme-dark",
+                "youtube-nocookie.com",
+                "tejas@chainofcommand.local",
+            ):
+                assert removed_marker not in html
+            assert 'src="about:blank"' in html
+
+        # Allowlisted host works without session cookie while unlisted hosts / cross-origin remain 403.
         tunnel_headers = {
             "Host": "demo.trycloudflare.com",
             "Origin": "https://demo.trycloudflare.com",
             "X-Forwarded-Proto": "https",
         }
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 50000)),
-            base_url="http://127.0.0.1",
-        ) as aclient:
-            # Unauthenticated tunnel access to runs/launch is blocked (401).
-            assert (await aclient.get("/api/runs", headers=tunnel_headers)).status_code == 401
-            assert (
-                await aclient.post(
+
+        async def _verify_host_guards() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 50000)),
+                base_url="http://127.0.0.1",
+            ) as aclient:
+                assert (await aclient.get("/api/runs", headers=tunnel_headers)).status_code == 200
+                assert (
+                    await aclient.get("/api/runs", headers={"Host": "evil.example"})
+                ).status_code == 403
+                assert (
+                    await aclient.post(
+                        "/api/runs/launch",
+                        json={"prompt": "Bad host launch"},
+                        headers={"Host": "evil.example", "Origin": "https://evil.example"},
+                    )
+                ).status_code == 403
+                assert (
+                    await aclient.post(
+                        "/api/runs/launch",
+                        json={"prompt": "Bad origin launch"},
+                        headers={
+                            "Host": "demo.trycloudflare.com",
+                            "Origin": "https://evil.example",
+                            "X-Forwarded-Proto": "https",
+                        },
+                    )
+                ).status_code == 403
+                ok_launch = await aclient.post(
                     "/api/runs/launch",
-                    json={"prompt": "Unauth launch"},
+                    json={"prompt": "Allowlisted launch"},
                     headers=tunnel_headers,
                 )
-            ).status_code == 401
+                assert ok_launch.status_code == 202
 
-            # Host and Origin validation reject unlisted hosts / mismatched origins (403).
-            assert (
-                await aclient.post(
-                    "/api/auth/login",
-                    json={"email": "friend@example.com", "password": "secret123"},
-                    headers={"Host": "evil.example", "Origin": "https://evil.example"},
-                )
-            ).status_code == 403
-            assert (
-                await aclient.post(
-                    "/api/auth/login",
-                    json={"email": "friend@example.com", "password": "secret123"},
-                    headers={
-                        "Host": "demo.trycloudflare.com",
-                        "Origin": "https://evil.example",
-                        "X-Forwarded-Proto": "https",
-                    },
-                )
-            ).status_code == 403
+        import asyncio
 
-            # Register as Friend A over tunnel -> receives HttpOnly Secure session cookie.
-            ok_reg = await aclient.post(
-                "/api/auth/register",
-                json={"name": "Friend A", "email": "frienda@example.com", "password": "secret123"},
-                headers=tunnel_headers,
-            )
-            assert ok_reg.status_code == 201
-            assert "coc_session" in ok_reg.cookies
-            set_cookie = ok_reg.headers.get("set-cookie", "").lower()
-            assert "httponly" in set_cookie
-            assert "secure" in set_cookie
-            headers_a = {**tunnel_headers, "Cookie": f"coc_session={ok_reg.cookies['coc_session']}"}
-
-            # Launch over tunnel ignores spoofed owner_profile and binds to verified session.
-            launch_resp = await aclient.post(
-                "/api/runs/launch",
-                json={"prompt": "Private tunnel run", "owner_profile": "spoof@example.com"},
-                headers=headers_a,
-            )
-            assert launch_resp.status_code == 202
-            runs_a = (await aclient.get("/api/runs", headers=headers_a)).json()["runs"]
-            assert [r["run_id"] for r in runs_a] == ["run_tunnel_1"]
-            assert runs_a[0]["owner_profile"] == "frienda@example.com"
-
-            # Logout revokes session -> 401 again even if old cookie is replayed.
-            assert (await aclient.post("/api/auth/logout", headers=headers_a)).status_code == 200
-            assert (await aclient.get("/api/runs", headers=headers_a)).status_code == 401
-
-            # Register as Friend B -> cannot read or delete Friend A's private run.
-            reg_b = await aclient.post(
-                "/api/auth/register",
-                json={"name": "Friend B", "email": "friendb@example.com", "password": "secret456"},
-                headers=tunnel_headers,
-            )
-            assert reg_b.status_code == 201
-            headers_b = {**tunnel_headers, "Cookie": f"coc_session={reg_b.cookies['coc_session']}"}
-            spoof_list = await aclient.get(
-                "/api/runs?profile=frienda@example.com",
-                headers=headers_b,
-            )
-            assert spoof_list.status_code == 200
-            assert spoof_list.json()["runs"] == []
-            assert (
-                await aclient.get("/api/runs/run_tunnel_1", headers=headers_b)
-            ).status_code == 403
-            assert (
-                await aclient.delete("/api/runs/run_tunnel_1", headers=headers_b)
-            ).status_code == 403
+        asyncio.run(_verify_host_guards())
     finally:
         store.close()
