@@ -760,6 +760,8 @@ class SpecialistRunner:
                 continue
             explicit_expr = str(item.get("expr") or "").strip()
             if explicit_expr:
+                if tmpl_m := _PLACEHOLDER_RE.fullmatch(explicit_expr):
+                    explicit_expr = tmpl_m.group(1)
                 fig_jobs.append((idx, f"_coc_f_{idx}", explicit_expr, True))
                 continue
             srcs = _coerce_ref_ids(

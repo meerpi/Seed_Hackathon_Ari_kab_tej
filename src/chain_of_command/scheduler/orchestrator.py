@@ -322,6 +322,7 @@ class RunOrchestrator:
                 static_prefix,
                 final_snap,
                 blind_output=blind_output,
+                user_prompt=prompt,
             )
             self._store.append_event(
                 rid,

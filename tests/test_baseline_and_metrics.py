@@ -791,6 +791,59 @@ def test_synthesizer_dedupe_handles_glued_prose_restarts() -> None:
     assert _dedupe_repeated_pass(glued) == prose
 
 
+def test_synthesizer_dedupe_strips_varied_title_on_repeated_section_and_includes_request() -> None:
+    from chain_of_command.agents.synthesizer import _dedupe_repeated_pass
+
+    body = (
+        "## Layout Specifications\n\n"
+        "Use a 4x5 grid with 70px touch targets, 8px spacing gaps, and 304px container width.\n"
+        "Expose aria-label accessibility attributes for every control."
+    )
+    duplicated = f"# Widget Design\n\n{body}\n\n# Widget\n\n{body}"
+    assert _dedupe_repeated_pass(duplicated) == f"# Widget Design\n\n{body}"
+
+
+@pytest.mark.asyncio
+async def test_synthesizer_receives_user_request_for_code_prompt(tmp_path: Path) -> None:
+    from chain_of_command.agents.det_gate import DeterministicGate
+    from chain_of_command.agents.synthesizer import Synthesizer
+    from chain_of_command.graph.projector import PromptProjector
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from chain_of_command.tools.sandbox import PythonSandbox
+
+    seen_prompts: list[str] = []
+
+    class _CaptureLLM(FakeLLMClient):
+        async def complete(self, messages, **kwargs):  # type: ignore[override] # reason: thin test spy capturing prompt text
+            seen_prompts.append("\n".join(str(m.get("content", "")) for m in messages))
+            return await super().complete(messages, **kwargs)
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    try:
+        synth = Synthesizer(
+            _CaptureLLM(
+                ['Deliverable ready:\n\n```html\n<button aria-label="1">1</button>\n```\n']
+            ),
+            PromptProjector("System"),
+            DeterministicGate(sbx),
+            BudgetGovernor(cfg.profile),
+            cfg.profile,
+        )
+        ans, tickets = await synth.compile_final_answer(
+            "System",
+            GraphSnapshot(run_id="s_req"),
+            user_prompt="Create an interactive HTML widget.",
+        )
+        assert tickets == []
+        assert "```html" in ans
+        assert (
+            seen_prompts and "USER_REQUEST:\nCreate an interactive HTML widget." in seen_prompts[0]
+        )
+    finally:
+        sbx.cleanup_all()
+
+
 @pytest.mark.asyncio
 async def test_search_files_commits_evidence_on_empty_workspace_match(tmp_path: Path) -> None:
     cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
@@ -816,3 +869,124 @@ async def test_search_files_commits_evidence_on_empty_workspace_match(tmp_path: 
         )
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_synthesizer_preserves_code_indentation_and_continuation_boundary() -> None:
+    from chain_of_command.agents.det_gate import DeterministicGate
+    from chain_of_command.agents.synthesizer import Synthesizer, _scrub_agent_identities
+    from chain_of_command.contracts import LLMResponse
+    from chain_of_command.graph.projector import PromptProjector
+    from chain_of_command.numeric import NumericMatcher
+    from chain_of_command.observatory._shared import compute_prose_stats
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from chain_of_command.tools.sandbox import PythonSandbox
+
+    class _SplitLLM(FakeLLMClient):
+        async def complete(self, messages, **kwargs):  # type: ignore[override] # reason: thin test fake testing length continuation
+            idx = len(self.calls)
+            await super().complete(messages, **kwargs)
+            if idx == 0:
+                return LLMResponse(
+                    text="```html\n<style>\n  body { margin: 0; }\n  .calculator {\n    padding: 16px;\n  }\n</style>\n<script>\n  if (a) run();\n  else",
+                    finish_reason="length",
+                    input_tokens=10,
+                    output_tokens=10,
+                )
+            return LLMResponse(
+                text="else if (b) stop();\n</script>\n```",
+                finish_reason="stop",
+                input_tokens=5,
+                output_tokens=5,
+            )
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    try:
+        synth = Synthesizer(
+            _SplitLLM([]),
+            PromptProjector("System"),
+            DeterministicGate(sbx),
+            BudgetGovernor(cfg.profile),
+            cfg.profile,
+        )
+        ans, tickets = await synth.compile_final_answer(
+            "System",
+            GraphSnapshot(run_id="s_code_indent"),
+            blind_output=True,
+            user_prompt="Create an HTML widget.",
+        )
+        assert tickets == []
+        assert "}\n  .calculator {" in ans
+        assert "    padding: 16px;" in ans
+        assert "else if (b) stop();" in ans
+        assert "else\nelse if" not in ans
+        stats = compute_prose_stats(
+            NumericMatcher(), "Create widget", ans, [], run_id="s_code_indent"
+        )
+        assert stats["unbacked_figures_count"] == 0
+        # Also ensure prose scrubbing keeps prose clean outside code blocks.
+        scrubbed = _scrub_agent_identities(
+            "spec_1 built it.\n\n```css\n  .box { margin: 8px; }\n```", GraphSnapshot(run_id="s")
+        )
+        assert "  .box { margin: 8px; }" in scrubbed
+    finally:
+        sbx.cleanup_all()
+
+
+@pytest.mark.asyncio
+async def test_specialist_unwraps_double_brace_expr_in_compute_hydration() -> None:
+    from chain_of_command.agents.specialist import SpecialistRunner
+    from chain_of_command.graph.models import TaskNode
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from chain_of_command.tools.sandbox import PythonSandbox
+    from chain_of_command.tools.web_search import WebTools
+    from chain_of_command.tools.workspace import WorkspaceTools
+    from tests.fakes import FakeMessageBus, FakeSCADG
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    scadg = FakeSCADG("run_expr_unwrap")
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    try:
+        spec = SpecialistRunner(
+            FakeLLMClient([]),
+            scadg,
+            FakeMessageBus(),
+            WorkspaceTools(None, scadg),
+            sbx,
+            WebTools(),
+            BudgetGovernor(cfg.profile),
+            cfg.profile,
+            run_id="run_expr_unwrap",
+        )
+        task = TaskNode(
+            task_id="T1",
+            title="Count",
+            objective="Count buttons",
+            meta_skill="quantitative_modeler",
+            assigned_agent="spec_1",
+        )
+        hydrated, err = await spec._hydrate_computed_payload(
+            {
+                "compute": {"digit_count": "10", "op_count": "7"},
+                "delta": {
+                    "figures": [
+                        {
+                            "id": "F_T1_1",
+                            "entity": "calc",
+                            "metric": "digits",
+                            "value": 10.0,
+                            "expr": "{{digit_count}}",
+                        }
+                    ]
+                },
+            },
+            task,
+            allow_retry=True,
+        )
+        assert err is None
+        fig = hydrated["delta"]["figures"][0]
+        assert fig["value"] == 10.0
+        assert any(s.startswith("E_sbx_") for s in fig["source_ids"])
+    finally:
+        sbx.cleanup_all()

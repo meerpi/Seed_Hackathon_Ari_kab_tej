@@ -13,6 +13,7 @@ from chain_of_command.contracts import (
 )
 from chain_of_command.graph.models import GraphSnapshot, RejectionTicket
 from chain_of_command.graph.projector import PromptProjector
+from chain_of_command.numeric import _FENCED_CODE_BLOCK_RE
 
 _AGENT_SCRUB_RE = re.compile(
     r"\b(?:spec|specialist|worker|agent)[_\-\s]?\d+\b|\[REDACTED_OWNER\]",
@@ -23,8 +24,9 @@ _AGENT_SCRUB_RE = re.compile(
 def _dedupe_repeated_pass(text: str) -> str:
     """Drop an accidental full-document repetition glued onto the end of synthesis output."""
     normalized = re.sub(r"([.!?])[ \t]*(#{1,6}[ \t]+)", r"\1\n\n\2", text.strip())
-    m = re.search(r"^(#{1,3}[ \t]+[^\n]{10,})$", normalized, re.MULTILINE)
-    if m and m.start() <= 160:
+    for m in re.finditer(r"^(#{1,3}[ \t]+[^\n]{10,})$", normalized, re.MULTILINE):
+        if m.start() > 320:
+            break
         heading = m.group(1).strip()
         repeat_idx = normalized.find(heading, m.end() + 80)
         if repeat_idx != -1:
@@ -40,7 +42,16 @@ def _dedupe_repeated_pass(text: str) -> str:
                     or len(set(first_body.split()) & set(second_body.split())) >= 3
                 )
             ):
-                return normalized[:repeat_idx].rstrip()
+                cut_idx = repeat_idx
+                if m.start() > 0 and re.search(
+                    r"(?:^|\n)#{1,3}[ \t]+[^\n]+\s*$", normalized[: m.start()].rstrip()
+                ):
+                    title_m = re.search(
+                        r"(?:^|\n\n)(#{1,3}[ \t]+[^\n]+)\Z", normalized[:cut_idx].rstrip()
+                    )
+                    if title_m:
+                        cut_idx = title_m.start(1)
+                return normalized[:cut_idx].rstrip()
 
     # Catch heading-less full-prose restarts (e.g. "...verification.The data pipeline...").
     probe = normalized[:48].strip()
@@ -60,16 +71,28 @@ def _dedupe_repeated_pass(text: str) -> str:
 
 
 def _scrub_agent_identities(text: str, snapshot: GraphSnapshot) -> str:
-    cleaned = _AGENT_SCRUB_RE.sub("", text)
     owners = {
         n.owner_agent.strip()
         for coll in (snapshot.figures, snapshot.assumptions, snapshot.claims, snapshot.decisions)
         for n in coll
         if n.owner_agent and n.owner_agent.strip().lower() not in {"system", "lead"}
     }
-    for owner in sorted(owners, key=len, reverse=True):
-        cleaned = re.sub(rf"\b{re.escape(owner)}\b", "", cleaned)
-    return re.sub(r"[ \t]{2,}", " ", re.sub(r"\s+([,.;:])", r"\1", cleaned)).strip()
+    sorted_owners = sorted(owners, key=len, reverse=True)
+
+    def _scrub_prose(segment: str) -> str:
+        cleaned = _AGENT_SCRUB_RE.sub("", segment)
+        for owner in sorted_owners:
+            cleaned = re.sub(rf"\b{re.escape(owner)}\b", "", cleaned)
+        return re.sub(r"[ \t]{2,}", " ", re.sub(r"[ \t]+([,.;:])", r"\1", cleaned))
+
+    parts: list[str] = []
+    pos = 0
+    for m in _FENCED_CODE_BLOCK_RE.finditer(text):
+        parts.append(_scrub_prose(text[pos : m.start()]))
+        parts.append(m.group(0))
+        pos = m.end()
+    parts.append(_scrub_prose(text[pos:]))
+    return "".join(parts).strip()
 
 
 class Synthesizer:
@@ -96,9 +119,11 @@ class Synthesizer:
         snapshot: GraphSnapshot,
         *,
         blind_output: bool = True,
+        user_prompt: str = "",
     ) -> tuple[str, list[RejectionTicket]]:
         """Generate single-voice final prose, verify via Delta Gate, and apply max-1 patch."""
         outline = self._projector.compile_synthesis_outline(snapshot)
+        req_section = f"USER_REQUEST:\n{user_prompt.strip()}\n\n" if user_prompt.strip() else ""
         draft_prompt = (
             "You are the Single-Voice Evidence-Locked Synthesizer.\n"
             "Rules:\n"
@@ -114,8 +139,11 @@ class Synthesizer:
             "6. Present verified figures cleanly; round long decimal fractions to 2-4 decimal places "
             "(e.g., 0.114 MiB/s) — half-ULP display rounding is automatically verified. If a derived value is missing "
             "or unverified, explain it qualitatively without writing partial equations or '[removed]' placeholders.\n"
-            "7. Do NOT embed raw Python/subprocess scripts unless asked for code.\n\n"
-            f"{outline}"
+            "7. When USER_REQUEST asks to create, build, implement, or write software, a UI, a script, or code "
+            "(and STAGED_FILE_EDITS is absent or empty), deliver the complete, self-contained runnable source code in "
+            "fenced code blocks with language tags (e.g., ```html, ```python) matching verified parameters rather than stopping "
+            "at a design specification; otherwise do NOT embed raw Python/subprocess verification scripts.\n\n"
+            f"{req_section}{outline}"
         )
         t_mode = "off" if self._budget.is_degraded_mode() else "low"
         synth_messages = [
@@ -150,8 +178,8 @@ class Synthesizer:
                     {
                         "role": "user",
                         "content": (
-                            "Continue directly from where your response stopped, completing all "
-                            "remaining verified points and conclusions without repeating prior text."
+                            "Continue seamlessly from the exact final tokens of your previous text, completing all "
+                            "remaining verified points cleanly without repeating trailing words, tags, or prior sections."
                         ),
                     },
                 ],
@@ -162,7 +190,15 @@ class Synthesizer:
             self._budget.record_call(cont_resp.input_tokens, cont_resp.output_tokens)
             cont_text = _dedupe_repeated_pass(cont_resp.text.strip())
             if cont_text:
-                answer = _dedupe_repeated_pass(f"{answer.rstrip()}\n{cont_text.lstrip()}".strip())
+                head_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]+)\b", cont_text.lstrip())
+                tail_m = re.search(r"\b([A-Za-z_][A-Za-z0-9_]+)$", answer.rstrip())
+                if head_m and tail_m and head_m.group(1) == tail_m.group(1):
+                    # Drop duplicated boundary keyword when continuation restarted one token early.
+                    cont_text = cont_text.lstrip()[len(head_m.group(1)) :]
+                    joined = f"{answer.rstrip()}{cont_text}"
+                else:
+                    joined = f"{answer.rstrip()}\n{cont_text.lstrip()}"
+                answer = _dedupe_repeated_pass(joined.strip())
 
         tickets = await self._det_gate.audit_synthesis_prose(snapshot, answer)
         if tickets and not self._budget.exhausted():

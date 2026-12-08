@@ -142,7 +142,7 @@ def strip_unbacked_tokens(text: str, matcher: NumericMatcher | None = None) -> s
     cleaned = text
     for url in active_matcher.extract_urls(cleaned):
         cleaned = cleaned.replace(url, "[unverified-url-removed]")
-    for qty in reversed(active_matcher.extract_quantities(cleaned)):
+    for qty in reversed(active_matcher.extract_quantities(cleaned, mask_code_blocks=True)):
         cleaned = (
             cleaned[: qty.span_start] + "[unverified-figure-removed]" + cleaned[qty.span_end :]
         )
@@ -623,6 +623,9 @@ class DeterministicGate:
         ev_by_id = {e.id: e for e in list(snapshot.evidence) + list(delta.evidence)}
 
         # 1. COMPUTED figure replay checks (must cite at least one verified sandbox/Z3 evidence node)
+        replay_passed: set[str] = set()
+        replay_error_tickets: dict[str, list[RejectionTicket]] = {}
+        replay_mismatch_tickets: dict[str, RejectionTicket] = {}
         for fig in delta.figures:
             if fig.origin != FigureOrigin.COMPUTED:
                 continue
@@ -637,7 +640,11 @@ class DeterministicGate:
                     if ev.code:
                         cid = ev_replay_cid.get(sid)
                         if cid is None:
-                            cid = f"replay_{fig.id}"
+                            cid = (
+                                f"replay_{fig.id}"
+                                if f"replay_{fig.id}" not in replay_checks
+                                else f"replay_{fig.id}_{sid}"
+                            )
                             ev_replay_cid[sid] = cid
                             replay_checks[cid] = ev.code
                             check_meta[cid] = (
@@ -655,19 +662,30 @@ class DeterministicGate:
                         ) or self._matches_small_literal_source(
                             ev.quote_or_stdout or "", fig, fig_norm_unit
                         )
-                        if not ev.verified or not matched_out:
-                            tickets.append(
+                        if not ev.verified:
+                            replay_error_tickets.setdefault(fig.id, []).append(
                                 self._make_ticket(
                                     target_node_id=fig.id,
                                     defect_class=DefectClass.UNSOURCED_FIGURE,
                                     concrete_evidence=(
-                                        f"COMPUTED figure '{fig.id}' ({fig.raw_text}) does not match "
-                                        f"logged sandbox stdout in '{sid}': {(ev.quote_or_stdout or '<empty>')[:200]}"
+                                        f"COMPUTED figure '{fig.id}' ({fig.raw_text}) cites "
+                                        f"unverified sandbox evidence '{sid}'."
                                     ),
-                                    required_fix="Print the computed numeric value in sandbox stdout and match the FIGURE value to it.",
+                                    required_fix="Use verified PythonSandbox execution results.",
                                 )
                             )
-                    break
+                        elif matched_out:
+                            replay_passed.add(fig.id)
+                        else:
+                            replay_mismatch_tickets[fig.id] = self._make_ticket(
+                                target_node_id=fig.id,
+                                defect_class=DefectClass.UNSOURCED_FIGURE,
+                                concrete_evidence=(
+                                    f"COMPUTED figure '{fig.id}' ({fig.raw_text}) does not match "
+                                    f"logged sandbox stdout in '{sid}': {(ev.quote_or_stdout or '<empty>')[:200]}"
+                                ),
+                                required_fix="Print the computed numeric value in sandbox stdout and match the FIGURE value to it.",
+                            )
             if not has_sandbox_source:
                 tickets.append(
                     self._make_ticket(
@@ -780,6 +798,11 @@ class DeterministicGate:
             check_meta[cid] = (con.id, con.expression_py, DefectClass.CONSTRAINT_VIOLATION)
 
         if not replay_checks and not constraint_checks:
+            for errs in replay_error_tickets.values():
+                tickets.extend(errs)
+            for fid, mismatch in replay_mismatch_tickets.items():
+                if fid not in replay_passed and fid not in replay_error_tickets:
+                    tickets.append(mismatch)
             return tickets
 
         ro_ws = getattr(self._workspace, "jail_root", None) if self._workspace is not None else None
@@ -811,7 +834,7 @@ class DeterministicGate:
                 replayed_qtys = self._matcher.extract_quantities(res.stdout) if res.ok else []
                 for fig, sid in replay_targets.get(cid, ()):
                     if not res.ok:
-                        tickets.append(
+                        replay_error_tickets.setdefault(fig.id, []).append(
                             self._make_ticket(
                                 target_node_id=fig.id,
                                 defect_class=DefectClass.UNSOURCED_FIGURE,
@@ -828,17 +851,17 @@ class DeterministicGate:
                         self._matcher.values_match(rq, fig.value, fig.unit, fig.raw_text)
                         for rq in replayed_qtys
                     ) or self._matches_small_literal_source(res.stdout, fig, fig_norm_unit)
-                    if not matched_replay:
-                        tickets.append(
-                            self._make_ticket(
-                                target_node_id=fig.id,
-                                defect_class=DefectClass.UNSOURCED_FIGURE,
-                                concrete_evidence=(
-                                    f"COMPUTED figure '{fig.id}' ({fig.raw_text}) does not match "
-                                    f"replayed sandbox stdout: {(res.stdout.strip() or '<empty>')[:200]}"
-                                ),
-                                required_fix="Print the computed numeric value in sandbox stdout and update the FIGURE to match.",
-                            )
+                    if matched_replay:
+                        replay_passed.add(fig.id)
+                    else:
+                        replay_mismatch_tickets[fig.id] = self._make_ticket(
+                            target_node_id=fig.id,
+                            defect_class=DefectClass.UNSOURCED_FIGURE,
+                            concrete_evidence=(
+                                f"COMPUTED figure '{fig.id}' ({fig.raw_text}) does not match "
+                                f"replayed sandbox stdout: {(res.stdout.strip() or '<empty>')[:200]}"
+                            ),
+                            required_fix="Print the computed numeric value in sandbox stdout and update the FIGURE to match.",
                         )
             elif not res.ok:
                 tickets.append(
@@ -849,6 +872,12 @@ class DeterministicGate:
                         required_fix="Revise figures or decisions so the active constraint evaluates to True.",
                     )
                 )
+
+        for errs in replay_error_tickets.values():
+            tickets.extend(errs)
+        for fid, mismatch in replay_mismatch_tickets.items():
+            if fid not in replay_passed and fid not in replay_error_tickets:
+                tickets.append(mismatch)
 
         return tickets
 
@@ -932,7 +961,7 @@ class DeterministicGate:
 
         # 3. Draft prose quantity verification (deduplicated per unique normalized quantity)
         seen_draft_unsourced: set[tuple[float, str]] = set()
-        for qty in self._matcher.extract_quantities(draft_text):
+        for qty in self._matcher.extract_quantities(draft_text, mask_code_blocks=True):
             if not self._match_quantity_against_figures(
                 qty, active_figures, assumption_qtys, backing_qtys, inactive_figures
             ):
@@ -1122,7 +1151,7 @@ class DeterministicGate:
                     )
                 )
 
-        for qty in self._matcher.extract_quantities(final_text):
+        for qty in self._matcher.extract_quantities(final_text, mask_code_blocks=True):
             if not self._match_quantity_against_figures(
                 qty,
                 active_figures,

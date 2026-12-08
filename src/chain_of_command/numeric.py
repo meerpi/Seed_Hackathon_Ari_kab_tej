@@ -256,6 +256,7 @@ _UNIT_ALIAS_MAP: dict[str, str] = {
         ("query", ("queries",)),
         ("pp", ("percentage point", "percentage points")),
         ("ohms", ("ohm", "ω")),
+        ("px", ("pixel", "pixels", "css_px", "css px", "css-px")),
         ("db", ("decibel", "decibels")),
         ("db/mw", ("db/mw",)),
         ("db/v", ("db/v",)),
@@ -287,7 +288,7 @@ _SCI_NUM = r"\d+(?:\.\d+)?[eE][+\-\u2212]?\d+"
 _NUM_TOKEN = rf"(?:{_GROUPED_INT}(?:\.\d+)?|{_SCI_NUM}|\d+(?:\.\d+)?)"
 _NUM_TOKEN_2PLUS = rf"(?:{_GROUPED_INT}(?:\.\d+)?|{_SCI_NUM}|\d+\.\d+|\d{{2,}})"
 _UNIT_TIGHT_PAT = (
-    r"(?:ms|sec|secs|min|mins|hr|hrs|kg|mg|ml|"
+    r"(?:ms|sec|secs|min|mins|hr|hrs|px|css_px|kg|mg|ml|"
     r"gb|mb|kb|tb|gib|mib|kib|tib|bytes?|bits?|mw|kw|bps|rps|qps|"
     r"hz|khz|mhz|ghz|deg|degrees?|ohms?|Ω|db(?:/(?:mw|v))?|x)"
     r"(?:/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h|"
@@ -296,7 +297,7 @@ _UNIT_TIGHT_PAT = (
 _UNIT_SPACED_PAT = (
     r"(?:USD|EUR|GBP|JPY|CAD|AUD|CHF|INR|ms|sec|secs|second|seconds|min|mins|minute|minutes|"
     r"hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years|"
-    r"kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|tib|bytes?|bits?|(?:database[ \t]+)?pages?(?:/tx)?|"
+    r"px|css[_\- ]?px|pixels?|kg|g|mg|ml|l|gb|mb|kb|tb|gib|mib|kib|tib|bytes?|bits?|(?:database[ \t]+)?pages?(?:/tx)?|"
     r"mw|kw|w|bps|basis[ \t]+points?|percentage[ \t]+points?|rps|qps|hz|khz|mhz|ghz|deg|degrees?|°|ohms?|Ω|db/(?:mw|v)|decibels?)"
     r"(?:/(?:sec|secs|second|seconds|s|min|mins|minute|minutes|hr|hrs|hour|hours|h|"
     r"day|days|d|wk|wks|week|weeks|yr|yrs|year|years|tx|op|ops|req|reqs|requests?|query|queries))?"
@@ -377,6 +378,12 @@ _REV_CUR_RE = re.compile(
     r"^(?P<sc>k|m|mm|mn|b|bn|t|cr|thousand|million|billion|trillion|lakhs?|lacs?|crores?)[_\s\-]*(?P<cur>₹|\$|€|£|¥|usd|eur|gbp|jpy|inr)$"
 )
 _IS_APPROX_RE = re.compile(r"^(?:~|≈|approx|roughly|about|around)", re.IGNORECASE)
+_FENCED_CODE_BLOCK_RE = re.compile(
+    r"^[ \t]*```[ \t]*(?:html|htm|css|scss|less|js|javascript|ts|typescript|"
+    r"jsx|tsx|python|py|sh|bash|zsh|sql|xml|svg|vue|svelte|c|cpp|rust|go|java|"
+    r"swift|kotlin|ruby|php|json|yaml|yml|toml)\b[^\n]*\n.*?^[ \t]*```[ \t]*$",
+    re.DOTALL | re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _parse_word_number(words: str, frac_words: str | None = None) -> float | None:
@@ -527,18 +534,25 @@ class NumericMatcher:
         return [c for m in URL_RE.finditer(text) if (c := m.group(0).rstrip(".,;:!?)]}\"'`"))]
 
     @staticmethod
-    def _mask_excluded_spans(text: str) -> str:
+    def _mask_excluded_spans(text: str, *, mask_code_blocks: bool = False) -> str:
         chars = list(text)
-        for pattern in (URL_RE, _NODE_REF_RE, *_STRUCTURAL_ID_RES):
+        patterns = (
+            (URL_RE, _NODE_REF_RE, *_STRUCTURAL_ID_RES, _FENCED_CODE_BLOCK_RE)
+            if mask_code_blocks
+            else (URL_RE, _NODE_REF_RE, *_STRUCTURAL_ID_RES)
+        )
+        for pattern in patterns:
             for m in pattern.finditer(text):
                 for idx in range(m.start(), m.end()):
                     if chars[idx] != "\n":
                         chars[idx] = " "
         return "".join(chars)
 
-    def extract_quantities(self, text: str) -> list[ExtractedQuantity]:
+    def extract_quantities(
+        self, text: str, *, mask_code_blocks: bool = False
+    ) -> list[ExtractedQuantity]:
         """Extract empirical quantities while excluding structural IDs, URLs, and small structural counts."""
-        masked = self._mask_excluded_spans(text)
+        masked = self._mask_excluded_spans(text, mask_code_blocks=mask_code_blocks)
         occupied: list[tuple[int, int]] = []
         results: list[ExtractedQuantity] = []
 

@@ -468,7 +468,7 @@ def compute_prose_stats(
             if src:
                 allowed_urls.update(matcher.extract_urls(src))
 
-    out_qtys = matcher.extract_quantities(output_text)
+    out_qtys = matcher.extract_quantities(output_text, mask_code_blocks=True)
     unbacked_figures: list[str] = []
     for qty in out_qtys:
         if _is_universal_unit_constant(qty.value, qty.unit, qty.raw_text):

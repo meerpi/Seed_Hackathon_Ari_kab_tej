@@ -1762,3 +1762,68 @@ def test_numeric_matcher_indian_rupees_ranges_unicode_minus_sci_and_versions() -
     assert [(round(q.normalized_value, 2), q.normalized_unit) for q in ver_qtys] == [
         (42.0, "req/s")
     ]
+
+    px_qty = matcher.extract_quantities("Touch target 44px inside 304px width.")
+    assert [(q.normalized_value, q.normalized_unit) for q in px_qty] == [
+        (44.0, "px"),
+        (304.0, "px"),
+    ]
+    assert matcher.values_match(px_qty[0], 44.0, "css_px", "44 css_px")
+
+
+@pytest.mark.asyncio
+async def test_stage3a_fenced_code_blocks_and_multisource_replay() -> None:
+    """Fenced code literals pass Stage 3A (forged URLs still fail), and multi-source replay passes if one matches."""
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    try:
+        gate = DeterministicGate(sbx)
+        ev1 = EvidenceNode(
+            id="E_sbx_explore",
+            source_type=EvidenceSourceType.PYTHON_SANDBOX,
+            locator="sandbox://python_sandbox/explore",
+            quote_or_stdout="Grid initialized\n",
+            code="print('Grid initialized')\n",
+            owner_agent="spec_1",
+            verified=True,
+        )
+        ev2 = EvidenceNode(
+            id="E_sbx_calc",
+            source_type=EvidenceSourceType.PYTHON_SANDBOX,
+            locator="sandbox://python_sandbox/calc",
+            quote_or_stdout="target_px = 44\nwidth_px = 304\n",
+            code="target_px = 44\nwidth_px = 304\nprint('target_px =', target_px)\nprint('width_px =', width_px)\n",
+            owner_agent="spec_1",
+            verified=True,
+        )
+        fig = FigureNode(
+            id="F_width",
+            entity="widget",
+            metric="container_width",
+            value=304.0,
+            raw_text="304 css_px",
+            unit="css_px",
+            origin=FigureOrigin.COMPUTED,
+            source_ids=["E_sbx_explore", "E_sbx_calc"],
+            owner_agent="spec_1",
+        )
+        snap = GraphSnapshot(run_id="run_code_fence", evidence=[ev1, ev2], figures=[fig])
+        delta = GraphDelta(agent_id="spec_1", task_id="T1", figures=[fig])
+        tickets = await gate.audit_submission(snap, delta, "Container width is 304px.", "spec_1")
+        assert tickets == []
+
+        code_answer = (
+            "Container width is 304px.\n\n"
+            "```html\n"
+            "<style>.calc { width: 304px; border-radius: 16px; transition: 150ms; }</style>\n"
+            "<script>const maxDigits = 12;</script>\n"
+            "```\n"
+        )
+        assert await gate.audit_synthesis_prose(snap, code_answer) == []
+
+        forged_code_answer = (
+            '```html\n<script src="https://cdn.forged.example/app.js"></script>\n```\n'
+        )
+        url_tickets = await gate.audit_synthesis_prose(snap, forged_code_answer)
+        assert [t.defect_class for t in url_tickets] == [DefectClass.CITATION_FORGERY]
+    finally:
+        sbx.cleanup_all()
