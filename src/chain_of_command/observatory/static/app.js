@@ -1059,7 +1059,7 @@ function attachSseIfActive() {
 }
 
 /* ---------- Product Demo YouTube Helpers ---------- */
-const DEFAULT_DEMO_VIDEO_ID = "";
+const DEFAULT_DEMO_VIDEO_ID = "tQHObaLX4-4";
 
 function parseYouTubeVideoId(rawInput) {
   const s = String(rawInput || "").trim();
@@ -1113,6 +1113,10 @@ function applyDemoVideo(videoId, { startSec = 0, autoplay = false, persist = fal
     return "";
   }
   if (pill) pill.textContent = validId;
+  const urlInput = $("demo-yt-url-input");
+  if (urlInput && !urlInput.value.trim()) {
+    urlInput.value = `https://youtu.be/${validId}`;
+  }
   poster?.setAttribute("hidden", "");
   if (iframe) {
     const params = new URLSearchParams({ rel: "0" });

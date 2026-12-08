@@ -5,6 +5,7 @@
 <br />
 <br />
 
+[![Demo Video](https://img.shields.io/badge/YouTube-Full%20Demo%20(4m%2041s)-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/tQHObaLX4-4)
 [![Python 3.11–3.13](https://img.shields.io/badge/Python-3.11%E2%80%933.13-3776AB?style=for-the-badge&logo=python&logoColor=white)](pyproject.toml)
 [![MCP 2.x](https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable%20HTTP-7C3AED?style=for-the-badge)](src/chain_of_command/mcp_server/server.py)
 [![Fault Traps Caught](https://img.shields.io/badge/Fault%20Injection-4%2F4%20Caught%20%7C%200%20Leaks-10B981?style=for-the-badge)](eval/fault_injection/suite.py)
@@ -19,17 +20,18 @@
 </h3>
 
 <p>
-  <em>SEED Hackathon 2026 — The Age of Autonomy (Brief 02: Chain of Command)</em>
+  <em>SEED Hackathon 2026 — The Age of Autonomy (Brief 02: Chain of Command) · <b>The Warriors (TEAM 30)</b></em>
 </p>
 
 <p>
-  <a href="#-live-observatory-product-tour">Product Tour</a> &nbsp;·&nbsp;
-  <a href="#-system-architecture">Architecture</a> &nbsp;·&nbsp;
-  <a href="#-core-innovations">Innovations</a> &nbsp;·&nbsp;
-  <a href="#-60-second-quickstart">Quickstart</a> &nbsp;·&nbsp;
-  <a href="#-mcp-server--4-layer-universal-byok">MCP &amp; BYOK</a> &nbsp;·&nbsp;
-  <a href="#-verification-fault-injection--5-world-benchmarks">Benchmarks</a> &nbsp;·&nbsp;
-  <a href="#-team--3-lane-ownership">Team</a>
+  <a href="#live-demo-video">Demo Video</a> &nbsp;·&nbsp;
+  <a href="#live-observatory-product-tour">Product Tour</a> &nbsp;·&nbsp;
+  <a href="#system-architecture">Architecture</a> &nbsp;·&nbsp;
+  <a href="#core-innovations">Innovations</a> &nbsp;·&nbsp;
+  <a href="#60-second-quickstart">Quickstart</a> &nbsp;·&nbsp;
+  <a href="#mcp-server--4-layer-universal-byok">MCP &amp; BYOK</a> &nbsp;·&nbsp;
+  <a href="#verification-fault-injection--5-world-benchmarks">Benchmarks</a> &nbsp;·&nbsp;
+  <a href="#team--3-lane-ownership--the-warriors-team-30">Team</a>
 </p>
 
 </div>
@@ -87,6 +89,30 @@ A single LLM working through a multi-sided task operates inside one attention wi
 | **Unmarked Hallucinations** | Missing external facts are silently fabricated in authoritative prose. | **Conformal Back-Off** strips unbacked precision, converts needed inputs into explicit `@A#` assumptions with Python flip thresholds, or opens explicit `KNOWLEDGE_GAP` nodes. |
 | **Small-Model Collapse** | Rigid nested JSON schemas and huge transcripts break 7B–30B open-weight models. | Flat worker deltas, **Think-Free → Parse-Strict** decoupling, mandatory Python math offloading, **70–85% KV prefix caching**, and selective **MAKER** micro-voting. |
 | **Unsafe File Edits** | Unaudited agents overwrite repository files mid-run or corrupt shared codebases. | Non-overlapping file ownership globs, staged diffs audited before commit, per-workspace mutex atomic apply, and instant `rollback_patches(run_id)`. |
+
+---
+
+## Live Demo Video
+
+<div align="center">
+  <a href="https://youtu.be/tQHObaLX4-4" target="_blank">
+    <img src="https://img.youtube.com/vi/tQHObaLX4-4/hqdefault.jpg" alt="Watch the Chain of Command 4m 41s End-to-End Demo Video on YouTube" width="760" />
+  </a>
+  <br />
+  <br />
+  <a href="https://youtu.be/tQHObaLX4-4">
+    <img src="https://img.shields.io/badge/%E2%96%B6%20Watch%20Full%20Working%20Demo%20(4m%2041s)-YouTube-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="Watch Full Demo on YouTube" />
+  </a>
+  <p><sub><b>Direct link:</b> <a href="https://youtu.be/tQHObaLX4-4">https://youtu.be/tQHObaLX4-4</a> · Also embedded directly in the Observatory's <b>Demo</b> tab with clickable chapter jumps.</sub></p>
+</div>
+
+| Timestamp | Walkthrough Chapter |
+|---|---|
+| **[0:00](https://youtu.be/tQHObaLX4-4?t=0)** | Introduction, Single-LLM Drift & 6-Stage System Architecture |
+| **[0:42](https://youtu.be/tQHObaLX4-4?t=42)** | Live CLI Verification — `4/4` Offline Fault-Injection Traps, `4/4` Import Contracts & `178` Tests |
+| **[1:25](https://youtu.be/tQHObaLX4-4?t=85)** | Studio Observatory Overview, 4-Layer BYOK MCP Docs & Multi-Provider Workbench |
+| **[2:14](https://youtu.be/tQHObaLX4-4?t=134)** | Live Audit (`T01`), Clickable `@F_total` Proof Plate, Zoomable SCADG, P2P & Stage 3A `'28%'` Rework |
+| **[3:35](https://youtu.be/tQHObaLX4-4?t=215)** | Fair Blind A/B Gate (`0` vs `4` Unbacked Figures), Analytics, 9 MCP Tools & 5-World Hardware Scaling |
 
 ---
 
@@ -462,13 +488,13 @@ Seed_Hackathon_Ari_kab_tej/
 
 ---
 
-## Team & 3-Lane Ownership
+## Team & 3-Lane Ownership — The Warriors (TEAM 30)
 
 | Lane | Owner | Scope |
 |---|---|---|
-| **Lane 1** | **Ari (`@meerpi`)** | Frozen Spine (`config.py`, `contracts.py`, `graph/models.py`), `llm/`, `graph/`, `messaging/`, `agents/{lead,specialist,synthesizer}.py`, `scheduler/{dag,orchestrator}.py` |
-| **Lane 2** | **Kabir (`@Kabirroy12345`)** | `tools/` (workspace, sandbox, opt-in web), `numeric.py`, `agents/{constitution,det_gate,auditors}.py`, `scheduler/{loop_control,budget}.py` |
-| **Lane 3** | **Tejas** | `agents/baseline.py`, `eval/`, `src/chain_of_command/{eval,mcp_server,observatory}/`, `cli.py`, `notebooks/` |
+| **Lane 1** | **Aritra Mahanty (`@meerpi`)** | Frozen Spine (`config.py`, `contracts.py`, `graph/models.py`), `llm/`, `graph/`, `messaging/`, `agents/{lead,specialist,synthesizer}.py`, `scheduler/{dag,orchestrator}.py` |
+| **Lane 2** | **Kabir Roy (`@Kabirroy12345`)** | `tools/` (workspace, sandbox, opt-in web), `numeric.py`, `agents/{constitution,det_gate,auditors}.py`, `scheduler/{loop_control,budget}.py` |
+| **Lane 3** | **Tejas Ranjeet** | `agents/baseline.py`, `eval/`, `src/chain_of_command/{eval,mcp_server,observatory}/`, `cli.py`, `notebooks/` |
 
 ### Key Project Documents
 - **Submission Abstract:** [abstract.md](abstract.md) ([PDF](abstract.pdf))
