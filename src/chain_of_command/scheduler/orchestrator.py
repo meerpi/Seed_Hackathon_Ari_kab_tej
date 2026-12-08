@@ -297,7 +297,11 @@ class RunOrchestrator:
             unverified_patch_agents = {
                 p.agent_id for p in active_ws.staged_patches if p.agent_id not in verified_agents
             }
+            dropped_unverified_patches = 0
             if unverified_patch_agents:
+                dropped_unverified_patches = sum(
+                    1 for p in active_ws.staged_patches if p.agent_id in unverified_patch_agents
+                )
                 for agent_id in unverified_patch_agents:
                     active_ws.restore_agent_staged_patches(agent_id, [])
                 await scadg.sync_patches(active_ws.staged_patches)
@@ -337,6 +341,22 @@ class RunOrchestrator:
                 )
                 await scadg.sync_patches(active_ws.staged_patches)
                 await _emit_progress(progress_cb, 0.92, "patches_applied")
+
+            unapplied_workspace_tasks = (
+                apply_patches
+                and active_ws.jail_root is not None
+                and not applied_patches
+                and (
+                    dropped_unverified_patches > 0
+                    or any(t.owner_globs and t.status != TaskStatus.VERIFIED for t in final_tasks)
+                )
+            )
+            if unapplied_workspace_tasks and "KNOWLEDGE_GAP" not in final_answer:
+                final_answer = (
+                    f"{final_answer.rstrip()}\n\n"
+                    "[KNOWLEDGE_GAP] Workspace edits were not applied to disk "
+                    "(applied_patches=[] because file verification backed off or no verified patch was staged)."
+                ).strip()
 
             async with status_lock:
                 terminal_state = True

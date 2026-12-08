@@ -279,7 +279,7 @@ function syncUrlState() {
 function linkCitations(escapedHtml, nodeIndex) {
   if (!nodeIndex || nodeIndex.size === 0) return escapedHtml;
   return escapedHtml.replace(
-    /(?<![A-Za-z0-9_])(\[)?@([PEFACDK](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*))(\])?/g,
+    /(?<![A-Za-z0-9_])(\[)?@([PEFACDKT](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*))(\])?/g,
     (match, _l, id) => {
       if (!nodeIndex.has(id)) return match;
       const safeId = escapeHtml(id);
@@ -314,7 +314,7 @@ function renderInlineMd(escapedLine, nodeIndex) {
   };
   let text = escapedLine.replace(/`([^`]+)`/g, (_m, inner) => {
     const trimmed = String(inner || "").trim();
-    const citeMatch = trimmed.match(/^@([PEFACDK](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*))$/);
+    const citeMatch = trimmed.match(/^@([PEFACDKT](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*))$/);
     if (citeMatch && nodeIndex && nodeIndex.has(citeMatch[1])) {
       const safeId = escapeHtml(citeMatch[1]);
       return stash(
@@ -329,7 +329,7 @@ function renderInlineMd(escapedLine, nodeIndex) {
       const ids = String(innerIds || "")
         .split(/[,;\s]+/)
         .map((x) => x.trim().replace(/^@/, ""))
-        .filter((x) => /^[PEFACDK](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*)$/.test(x));
+        .filter((x) => /^[PEFACDKT](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*)$/.test(x));
       const chips = ids
         .map((id) => {
           const safeId = escapeHtml(id);
@@ -350,7 +350,7 @@ function renderInlineMd(escapedLine, nodeIndex) {
   text = text.replace(/\[KNOWLEDGE_GAP\]/gi, () =>
     stash('<span class="badge badge-warn">Knowledge Gap</span>'),
   );
-  text = text.replace(/\(\s+(@[PEFACDK](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*))\s+\)/g, "($1)");
+  text = text.replace(/\(\s+(@[PEFACDKT](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*))\s+\)/g, "($1)");
   text = text.replace(/\$\$([^$\n]+?)\$\$/g, (_m, expr) =>
     stash(`<span class="math-inline">${formatMathExpr(expr)}</span>`),
   );
@@ -802,7 +802,7 @@ function renderSettingsDefaults() {
     .join("");
 }
 
-async function fetchRuns({ autoSelect = false } = {}) {
+async function fetchRuns({ autoSelect = false, skipUrlSync = false } = {}) {
   const data = await apiJson("/api/runs");
   state.runs = Array.isArray(data.runs) ? data.runs : [];
   assignGateCodes(state.runs);
@@ -831,7 +831,7 @@ async function fetchRuns({ autoSelect = false } = {}) {
       requestedRun && state.runs.some((r) => r.run_id === requestedRun)
         ? requestedRun
         : state.runs[0].run_id;
-    await selectRun(targetRun, { preserveNode: requestedNode });
+    await selectRun(targetRun, { preserveNode: requestedNode, skipUrlSync });
   } else if (state.runs.length === 0) {
     renderEmptyState();
   }
@@ -855,7 +855,7 @@ function populateObsRunSelect() {
   if (state.activeRunId) sel.value = state.activeRunId;
 }
 
-async function selectRun(runId, { preserveNode = null } = {}) {
+async function selectRun(runId, { preserveNode = null, skipUrlSync = false } = {}) {
   if (!runId) return;
   const switched = state.activeRunId !== runId;
   state.activeRunId = runId;
@@ -875,7 +875,7 @@ async function selectRun(runId, { preserveNode = null } = {}) {
   if ($("obs-run-select")) $("obs-run-select").value = runId;
   await loadRunDetail(runId);
   attachSseIfActive();
-  syncUrlState();
+  if (!skipUrlSync) syncUrlState();
 }
 
 async function loadRunDetail(runId) {
@@ -3962,7 +3962,6 @@ function wireEvents() {
   // Notifications popover
   $("btn-notifications")?.addEventListener("click", (e) => {
     e.stopPropagation();
-    closeProfilePopover();
     const pop = $("notif-popover");
     const btn = $("btn-notifications");
     if (!pop || !btn) return;
@@ -4174,21 +4173,27 @@ function wireEvents() {
     if (hint) hint.textContent = nextExpanded ? "Hide" : "Show";
   });
 
-  $("btn-copy-prompt")?.addEventListener("click", async () => {
-    if (state.detail?.prompt && navigator.clipboard) {
-      await navigator.clipboard.writeText(state.detail.prompt);
-      showToast("Prompt copied");
+  const copyTextWithToast = async (text, toastLabel) => {
+    if (!text) return;
+    if (!navigator.clipboard?.writeText) {
+      showToast("Clipboard API unavailable in this browser context");
+      return;
     }
-  });
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(toastLabel);
+    } catch {
+      showToast("Failed to copy to clipboard");
+    }
+  };
+
+  $("btn-copy-prompt")?.addEventListener("click", () =>
+    copyTextWithToast(state.detail?.prompt, "Prompt copied"),
+  );
   $("btn-relaunch-prompt")?.addEventListener("click", () => openLaunchDialog(state.detail?.prompt || ""));
   $("btn-delete-run")?.addEventListener("click", () => handleDeleteRunClick(state.activeRunId));
 
-  const copyAnswerFn = async () => {
-    if (state.detail?.final_answer && navigator.clipboard) {
-      await navigator.clipboard.writeText(state.detail.final_answer);
-      showToast("Final answer copied");
-    }
-  };
+  const copyAnswerFn = () => copyTextWithToast(state.detail?.final_answer, "Final answer copied");
   $("btn-copy-answer")?.addEventListener("click", copyAnswerFn);
   $("btn-overview-copy-answer")?.addEventListener("click", copyAnswerFn);
 
@@ -4197,34 +4202,18 @@ function wireEvents() {
     renderAnalytics();
   });
 
-  $("btn-copy-mcp-config")?.addEventListener("click", async () => {
-    const txt = $("mcp-client-config-pre")?.textContent;
-    if (txt && navigator.clipboard) {
-      await navigator.clipboard.writeText(txt);
-      showToast("MCP client JSON copied");
-    }
-  });
-  $("btn-copy-quickstart")?.addEventListener("click", async () => {
-    const txt = $("docs-quickstart-pre")?.textContent;
-    if (txt && navigator.clipboard) {
-      await navigator.clipboard.writeText(txt);
-      showToast("Quick Start commands copied");
-    }
-  });
-  $("btn-copy-eval-http")?.addEventListener("click", async () => {
-    const txt = $("docs-eval-http-pre")?.textContent;
-    if (txt && navigator.clipboard) {
-      await navigator.clipboard.writeText(txt);
-      showToast("Streamable HTTP MCP config copied");
-    }
-  });
-  $("btn-copy-eval-stdio")?.addEventListener("click", async () => {
-    const txt = $("docs-eval-stdio-pre")?.textContent;
-    if (txt && navigator.clipboard) {
-      await navigator.clipboard.writeText(txt);
-      showToast("Stdio MCP config copied");
-    }
-  });
+  $("btn-copy-mcp-config")?.addEventListener("click", () =>
+    copyTextWithToast($("mcp-client-config-pre")?.textContent, "MCP client JSON copied"),
+  );
+  $("btn-copy-quickstart")?.addEventListener("click", () =>
+    copyTextWithToast($("docs-quickstart-pre")?.textContent, "Quick Start commands copied"),
+  );
+  $("btn-copy-eval-http")?.addEventListener("click", () =>
+    copyTextWithToast($("docs-eval-http-pre")?.textContent, "Streamable HTTP MCP config copied"),
+  );
+  $("btn-copy-eval-stdio")?.addEventListener("click", () =>
+    copyTextWithToast($("docs-eval-stdio-pre")?.textContent, "Stdio MCP config copied"),
+  );
 
   // Workbench Inline Chatbot Answer Actions
   $("btn-wb-goto-run")?.addEventListener("click", async () => {
@@ -4249,15 +4238,14 @@ function wireEvents() {
       if (tSel) tSel.value = state.workbenchComparePair.team;
       if (bSel) bSel.value = state.workbenchComparePair.baseline;
     }
+    const needsLoad = Boolean(state.compareData);
+    state.compareData = null;
     navigatePage("compare");
-    loadBlindComparison({ freshSeed: true });
+    if (needsLoad) loadBlindComparison({ freshSeed: true });
   });
-  $("btn-wb-copy-answer")?.addEventListener("click", async () => {
+  $("btn-wb-copy-answer")?.addEventListener("click", () => {
     const txt = state.detail?.run_id === state.workbenchRunId ? state.detail?.final_answer : "";
-    if (txt && navigator.clipboard) {
-      await navigator.clipboard.writeText(txt);
-      showToast("Verified answer copied");
-    }
+    return copyTextWithToast(txt, "Verified answer copied");
   });
   $("btn-wb-thread-cancel")?.addEventListener("click", handleCancelActiveRun);
   $("btn-wb-thread-dismiss")?.addEventListener("click", () => {
@@ -4493,7 +4481,6 @@ function wireEvents() {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       closeSidebarDrawer();
-      closeProfilePopover();
       const notifPop = $("notif-popover");
       if (notifPop && !notifPop.hasAttribute("hidden")) {
         notifPop.setAttribute("hidden", "");
@@ -4533,14 +4520,16 @@ async function init() {
   if ($("demo-video-id-pill")) $("demo-video-id-pill").textContent = getSavedDemoVideoId() || "Offline Preview";
 
   wireEvents();
-  await fetchCapabilities();
-  await fetchRuns({ autoSelect: true });
 
+  // Read initial deep-link params BEFORE fetchRuns() syncs URL state.
   const params = new URLSearchParams(window.location.search);
   const reqPage = (params.get("page") || "").toLowerCase();
   const reqTab = (params.get("tab") || "").toLowerCase();
   const reqRtab = (params.get("rtab") || "").toLowerCase();
   const reqPanel = (params.get("panel") || "").toLowerCase();
+
+  await fetchCapabilities();
+  await fetchRuns({ autoSelect: true, skipUrlSync: true });
 
   if (reqTab === "compare" || reqPage === "compare") {
     navigatePage("compare");

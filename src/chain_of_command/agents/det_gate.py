@@ -916,6 +916,9 @@ class DeterministicGate:
             delta.constraints,
         ):
             all_ids.update(item.id for item in coll)
+        all_ids.update(p.patch_id for p in snapshot.patches)
+        if self._workspace is not None:
+            all_ids.update(p.patch_id for p in getattr(self._workspace, "staged_patches", ()))
 
         superseded_ids = {e.target_id for e in delta.edges if e.edge_type == EdgeType.SUPERSEDES}
         updated_fig_ids = {f.id for f in delta.figures}

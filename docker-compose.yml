@@ -5,6 +5,11 @@ services:
       - "8000:8000"
       - "8765:8765"
     environment:
+      PORT: ${PORT:-8000}
+      COC_UI_PORT: ${COC_UI_PORT:-8765}
+      COC_UI_HOST: ${COC_UI_HOST:-0.0.0.0}
+      COC_ALLOWED_HOSTS: ${COC_ALLOWED_HOSTS:-}
+      COC_HTTP_AUTH_TOKEN: ${COC_HTTP_AUTH_TOKEN:-}
       COC_LLM_PROVIDER: ${COC_LLM_PROVIDER:-}
       COC_LLM_MODEL: ${COC_LLM_MODEL:-}
       COC_LLM_BASE_URL: ${COC_LLM_BASE_URL:-}

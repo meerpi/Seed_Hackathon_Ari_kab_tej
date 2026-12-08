@@ -78,9 +78,17 @@ def _gemini_thinking_config(
         return {"includeThoughts": True}
 
     if thinking_mode == "off" or thinking_budget == 0:
-        return {"thinkingBudget": 0}
+        if "2.5-pro" in lowered:
+            return {"thinkingBudget": 128}
+        if any(tag in lowered for tag in ("2.5", "thinking")):
+            return {"thinkingBudget": 0}
+        return None
     if thinking_budget is not None:
-        return {"thinkingBudget": thinking_budget, "includeThoughts": True}
+        if "2.5-pro" in lowered:
+            budget = max(128, int(thinking_budget))
+        else:
+            budget = thinking_budget
+        return {"thinkingBudget": budget, "includeThoughts": True}
     if thinking_mode == "low":
         return {"thinkingBudget": 1024, "includeThoughts": True}
     if any(tag in lowered for tag in ("2.5", "thinking")):
@@ -316,7 +324,17 @@ class LLMClient:
                     await asyncio.sleep(max(backoff, retry_after or 0.0))
                     attempt += 1
                     continue
-                resp.raise_for_status()
+                try:
+                    resp.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    snippet = re.sub(r"\s+", " ", (resp.text or "").strip())[:240]
+                    if snippet:
+                        raise httpx.HTTPStatusError(
+                            f"{exc} | response={snippet}",
+                            request=exc.request,
+                            response=exc.response,
+                        ) from exc
+                    raise
                 data = resp.json()
                 if not isinstance(data, dict):
                     raise ValueError(f"Expected JSON object from {url}, got {type(data).__name__}")
@@ -492,11 +510,11 @@ class LLMClient:
                     chat_messages[-1]["content"] = f"{chat_messages[-1]['content']}\n\n{content}"
                 else:
                     chat_messages.append({"role": role, "content": content})
+        if system_blocks:
+            # Anthropic caps cache_control breakpoints at 4; marking the last prefix block caches the whole prefix.
+            system_blocks[-1]["cache_control"] = {"type": "ephemeral"}
         if json_mode:
             system_blocks.append({"type": "text", "text": "Output ONLY a valid JSON object."})
-        if system_blocks:
-            # Anthropic caps cache_control breakpoints at 4; marking the last block caches the whole prefix.
-            system_blocks[-1]["cache_control"] = {"type": "ephemeral"}
         if not chat_messages or chat_messages[0]["role"] != "user":
             chat_messages.insert(0, {"role": "user", "content": "Proceed."})
 
@@ -515,7 +533,8 @@ class LLMClient:
             and thinking_budget != 0
             and (thinking_budget is not None or supports_thinking)
         ):
-            budget = thinking_budget if thinking_budget is not None else 1024
+            raw_budget = thinking_budget if thinking_budget is not None else 1024
+            budget = max(1024, int(raw_budget))
             payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
             payload["temperature"] = (
                 1.0  # Required by Anthropic whenever extended thinking is enabled.
@@ -562,12 +581,13 @@ class LLMClient:
         json_mode: bool,
     ) -> tuple[str, dict[str, str], dict[str, Any]]:
         base = self._base_url()
+        model_id = self.endpoint.model.strip().removeprefix("models/")
         if base.endswith(":generateContent"):
             url = base
         elif base.endswith("/models"):
-            url = f"{base}/{self.endpoint.model}:generateContent"
+            url = f"{base}/{model_id}:generateContent"
         else:
-            url = f"{base}/models/{self.endpoint.model}:generateContent"
+            url = f"{base}/models/{model_id}:generateContent"
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.endpoint.api_key:
             headers["x-goog-api-key"] = self.endpoint.api_key

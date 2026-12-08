@@ -10,6 +10,7 @@ ONLY when the user snippet references them.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
 import json
@@ -36,6 +37,52 @@ from chain_of_command.graph.models import (
 _USES_Z3_RE = re.compile(r"\bz3\b")
 _MAX_EVIDENCE_STDOUT_CHARS = 32_000
 _MAX_RO_WORKSPACE_BYTES = 50 * 1024 * 1024  # 50 MiB cap for copied read-only workspace inputs
+
+
+def _uses_workspace_dir(code: str) -> bool:
+    """Return True only when snippet references identifier `WORKSPACE_DIR`, not comments/strings."""
+    if "WORKSPACE_DIR" not in code:
+        return False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return True
+    return any(isinstance(node, ast.Name) and node.id == "WORKSPACE_DIR" for node in ast.walk(tree))
+
+
+def _uses_ro_workspace(code: str, ro_workspace: Path | None) -> bool:
+    """Return True if snippet references `WORKSPACE_DIR`, imports a workspace module, or reads a relative file."""
+    if _uses_workspace_dir(code):
+        return True
+    if ro_workspace is None or not ro_workspace.exists():
+        return False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod = alias.name.split(".", 1)[0]
+                if (ro_workspace / f"{mod}.py").is_file() or (
+                    ro_workspace / mod / "__init__.py"
+                ).is_file():
+                    return True
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            mod = node.module.split(".", 1)[0]
+            if (ro_workspace / f"{mod}.py").is_file() or (
+                ro_workspace / mod / "__init__.py"
+            ).is_file():
+                return True
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value
+            and not node.value.startswith(("/", "\\"))
+            and (ro_workspace / node.value).exists()
+        ):
+            return True
+    return False
 
 
 def _truncate_evidence_output(text: str) -> str:
@@ -353,6 +400,8 @@ def main() -> int:
         exec_globals = {"__name__": "__main__", **preloaded}
         if workspace_dir:
             exec_globals["WORKSPACE_DIR"] = workspace_dir
+            if workspace_dir not in _sys.path:
+                _sys.path.insert(0, workspace_dir)
         try:
             with _contextlib.redirect_stdout(stdout_buf), _contextlib.redirect_stderr(stderr_buf):
                 compiled = compile(code, f"<sandbox:{check_id}>", "exec")
@@ -546,7 +595,7 @@ class PythonSandbox:
             runner_path.write_text(_CHILD_RUNNER_SCRIPT, encoding="utf-8")
 
             ro_copy_dir: Path | None = None
-            uses_workspace = any("WORKSPACE_DIR" in code for code in checks.values())
+            uses_workspace = any(_uses_ro_workspace(code, ro_workspace) for code in checks.values())
             if uses_workspace and ro_workspace is not None and ro_workspace.exists():
                 ro_copy_dir = scratch_dir / "workspace"
                 await asyncio.to_thread(

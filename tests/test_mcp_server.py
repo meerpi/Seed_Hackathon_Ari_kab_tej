@@ -17,6 +17,7 @@ from mcp.shared._httpx_utils import create_mcp_http_client
 
 from chain_of_command import cli
 from chain_of_command.config import RuntimeConfig, resolve_config
+from chain_of_command.contracts import RunStoreProtocol
 from chain_of_command.graph.models import (
     DefectClass,
     EvidenceNode,
@@ -73,7 +74,7 @@ class _RecordingOrchestrator:
     def __init__(
         self,
         config: RuntimeConfig,
-        store: RunStore,
+        store: RunStoreProtocol,
         seen_configs: list[RuntimeConfig],
         *,
         delay_sec: float = 0.0,
@@ -1034,5 +1035,101 @@ def test_cli_base_url_flag_preserves_env_api_key_for_controller_and_direct_runs(
         launch_cfg = ctrl._resolve_launch_config({"prompt": "Test", "mode": "team"})
         assert launch_cfg.endpoint.api_key == "nvapi-cli-env-key"
         assert launch_cfg.endpoint.base_url == "https://integrate.api.nvidia.com/v1"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_paas_port_allowed_hosts_health_and_12_concurrent_runs_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify $PORT / COC_ALLOWED_HOSTS / public /health + 12 simultaneous runs with SSE & SQLite WAL."""
+    monkeypatch.setenv("PORT", "9456")
+    monkeypatch.setenv("COC_ALLOWED_HOSTS", "coc-demo.onrender.com, api.example.com")
+    parser = cli.build_parser()
+    serve_args = parser.parse_args(["serve", "--transport", "http"])
+    ui_args = parser.parse_args(["ui"])
+    assert serve_args.port == 9456
+    assert ui_args.port == 9456
+    assert cli._merge_allowed_hosts(["extra.local"]) == [
+        "extra.local",
+        "coc-demo.onrender.com",
+        "api.example.com",
+    ]
+
+    cfg = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "openai",
+            "OPENAI_API_KEY": "sk-load",
+            "COC_DATA_DIR": str(tmp_path / "coc_load"),
+        }
+    )
+    store = RunStore(tmp_path / "load12.db")
+    seen_configs: list[RuntimeConfig] = []
+    try:
+        mcp, _state = create_mcp_server(
+            cfg,
+            store,
+            orchestrator_factory=lambda c, s: _RecordingOrchestrator(  # type: ignore[arg-type] # reason: RunStore satisfies RunStoreProtocol
+                c, s, seen_configs, delay_sec=0.05
+            ),
+        )
+        http_app = create_streamable_http_app(
+            mcp,
+            host="0.0.0.0",
+            stateless_http=True,
+            allowed_hosts=["coc-demo.onrender.com:*", "127.0.0.1:*"],
+            bearer_token="tok-paas",
+        )
+        from starlette.testclient import TestClient
+
+        with TestClient(http_app) as tc:
+            h_res = tc.get("/health", headers={"Host": "coc-demo.onrender.com:9456"})
+            assert h_res.status_code == 200 and h_res.json() == {"status": "ok"}
+            hz_res = tc.get("/healthz", headers={"Host": "coc-demo.onrender.com:9456"})
+            assert hz_res.status_code == 200
+            assert (
+                tc.post("/mcp", headers={"Host": "coc-demo.onrender.com:9456"}).status_code == 401
+            )
+
+        async with Client(mcp, mode="auto") as client:
+            start_calls = await asyncio.gather(
+                *[
+                    client.call_tool(
+                        "start_task",
+                        {"prompt": f"Concurrent stress item #{idx} with factor {idx * 3}"},
+                    )
+                    for idx in range(12)
+                ]
+            )
+            run_ids = [
+                json.loads(res.content[0].text)["run_id"]  # type: ignore[union-attr] # reason: TextContent in test
+                for res in start_calls
+            ]
+            assert len(set(run_ids)) == 12
+            queues = [store.subscribe(rid) for rid in run_ids]
+            try:
+                results = await asyncio.gather(
+                    *[
+                        client.call_tool(
+                            "get_task_result",
+                            {"run_id": rid, "blind_output": True},
+                        )
+                        for rid in run_ids
+                    ]
+                )
+            finally:
+                for rid, q in zip(run_ids, queues, strict=True):
+                    store.unsubscribe(rid, q)
+
+            for idx, r in enumerate(results):
+                txt = r.content[0].text  # type: ignore[union-attr] # reason: TextContent in test
+                assert f"#{idx}" in txt
+                assert "spec_1" not in txt
+            for rid in run_ids:
+                st = store.get_run_status(rid)
+                assert st is not None and st.state == RunState.COMPLETED
+                assert len(store.list_messages(rid)) == 1
     finally:
         store.close()

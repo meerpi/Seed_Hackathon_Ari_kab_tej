@@ -33,9 +33,31 @@ from chain_of_command.mcp_server.server import (
 )
 from chain_of_command.observatory._shared import ensure_run_persisted
 from chain_of_command.observatory.app import create_observatory_app
+from chain_of_command.tools.workspace import resolve_jailed_workspace_path
 
 _ORIG_SINGLE_AGENT_BASELINE = SingleAgentBaseline
 _ORIG_RESOLVE_DEFAULT_ORCHESTRATOR = resolve_default_orchestrator
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
+
+def _merge_allowed_hosts(cli_hosts: Sequence[str] | None) -> list[str] | None:
+    merged: list[str] = list(cli_hosts or ())
+    env_raw = (os.environ.get("COC_ALLOWED_HOSTS") or "").strip()
+    if env_raw:
+        for item in env_raw.split(","):
+            host = item.strip()
+            if host and host not in merged:
+                merged.append(host)
+    return merged or None
 
 
 def _add_runtime_flags(parser: argparse.ArgumentParser) -> None:
@@ -73,7 +95,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="MCP transport protocol",
     )
     p_serve.add_argument("--host", default="127.0.0.1", help="HTTP bind host")
-    p_serve.add_argument("--port", type=int, default=8000, help="Streamable HTTP port")
+    p_serve.add_argument(
+        "--port",
+        type=int,
+        default=_env_int("PORT", 8000),
+        help="Streamable HTTP port (defaults to $PORT or 8000)",
+    )
+    p_serve.add_argument(
+        "--ui-host",
+        default=os.environ.get("COC_UI_HOST") or "127.0.0.1",
+        help="Optional Observatory UI bind host (default 127.0.0.1)",
+    )
     p_serve.add_argument(
         "--ui-port",
         type=int,
@@ -118,7 +150,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ui = sub.add_parser("ui", help="Start Observatory web UI")
     p_ui.add_argument("--host", default="127.0.0.1", help="UI bind host")
-    p_ui.add_argument("--port", type=int, default=8765, help="UI listen port")
+    p_ui.add_argument(
+        "--port",
+        type=int,
+        default=_env_int("PORT", 8765),
+        help="UI listen port (defaults to $PORT or 8765)",
+    )
     p_ui.add_argument(
         "--allowed-host",
         action="append",
@@ -233,6 +270,9 @@ class _ObservatoryRunController:
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._external_tasks = external_tasks
         self._cancel_timeout_sec = cancel_timeout_sec
+        self._max_concurrent_runs = _env_int("COC_MAX_CONCURRENT_RUNS", 12)
+        self._max_queued_runs = _env_int("COC_MAX_QUEUED_RUNS", 64)
+        self._run_semaphore = asyncio.Semaphore(self._max_concurrent_runs)
 
     def runtime_defaults(self) -> dict[str, Any]:
         env_key_map = {
@@ -282,18 +322,11 @@ class _ObservatoryRunController:
         workspace_path: str | None,
         resolved_cfg: RuntimeConfig,
     ) -> Path | None:
-        server_root = self._base_config.workspace_root or resolved_cfg.workspace_root
-        if not workspace_path:
-            return server_root
-        candidate = Path(workspace_path)
-        resolved_ws = candidate.resolve()
-        if server_root is not None:
-            resolved_server = server_root.resolve()
-            if not resolved_ws.is_relative_to(resolved_server):
-                raise PermissionError(
-                    f"workspace_path '{workspace_path}' escapes server workspace_root '{resolved_server}'."
-                )
-        return candidate
+        return resolve_jailed_workspace_path(
+            workspace_path,
+            self._base_config.workspace_root,
+            resolved_cfg.workspace_root,
+        )
 
     def _resolve_launch_config(self, payload: dict[str, Any]) -> RuntimeConfig:
         provider = str(payload.get("provider") or "").strip() or self._base_config.endpoint.provider
@@ -354,14 +387,15 @@ class _ObservatoryRunController:
     ) -> None:
         async def _runner() -> None:
             try:
-                orchestrator = resolve_default_orchestrator(cfg, self._store)
-                result = await orchestrator.run(
-                    prompt,
-                    run_id=run_id,
-                    workspace_path=ws_path,
-                    apply_patches=apply_patches,
-                    blind_output=True,
-                )
+                async with self._run_semaphore:
+                    orchestrator = resolve_default_orchestrator(cfg, self._store)
+                    result = await orchestrator.run(
+                        prompt,
+                        run_id=run_id,
+                        workspace_path=ws_path,
+                        apply_patches=apply_patches,
+                        blind_output=True,
+                    )
                 ensure_run_persisted(
                     self._store,
                     result.run_id,
@@ -426,13 +460,14 @@ class _ObservatoryRunController:
     ) -> None:
         async def _runner() -> None:
             try:
-                runner = SingleAgentBaseline(cfg, self._store)
-                await runner.run(
-                    prompt,
-                    run_id=run_id,
-                    workspace_path=ws_path,
-                    apply_patches=apply_patches,
-                )
+                async with self._run_semaphore:
+                    runner = SingleAgentBaseline(cfg, self._store)
+                    await runner.run(
+                        prompt,
+                        run_id=run_id,
+                        workspace_path=ws_path,
+                        apply_patches=apply_patches,
+                    )
             except asyncio.CancelledError:
                 cur = self._store.get_run_status(run_id)
                 if cur is not None and cur.state != RunState.CANCELLED:
@@ -485,6 +520,13 @@ class _ObservatoryRunController:
         cfg = self._resolve_launch_config(payload)
         validate_endpoint_credentials(cfg.endpoint)
         ws_path = self._validate_workspace_path(raw_ws, cfg)
+
+        needed = 2 if mode == "ab_pair" else 1
+        active_count = sum(1 for t in self._tasks.values() if not t.done())
+        if active_count + needed > self._max_queued_runs:
+            raise OverflowError(
+                f"Run queue saturated ({active_count} active/queued; max {self._max_queued_runs})."
+            )
 
         launched_ids: list[str] = []
         team_id: str | None = None
@@ -579,6 +621,7 @@ async def _serve_async(args: argparse.Namespace) -> int:
     try:
         tasks: list[asyncio.Task[Any]] = []
 
+        allowed_hosts = _merge_allowed_hosts(args.allowed_hosts)
         if args.ui_port is not None:
             obs_app = create_observatory_app(
                 store,
@@ -586,14 +629,15 @@ async def _serve_async(args: argparse.Namespace) -> int:
                 run_launcher=controller.launch,
                 run_canceller=controller.cancel,
                 runtime_defaults=controller.runtime_defaults(),
-                allowed_hosts=args.allowed_hosts,
+                allowed_hosts=allowed_hosts,
             )
             # In stdio mode, stdout carries MCP JSON-RPC frames — silence uvicorn stdout noise.
             is_stdio = args.transport == "stdio"
             ui_config = uvicorn.Config(
                 obs_app,
-                host="127.0.0.1",
+                host=getattr(args, "ui_host", None) or "127.0.0.1",
                 port=args.ui_port,
+                timeout_graceful_shutdown=3,
                 log_level="warning" if is_stdio else "info",
                 access_log=not is_stdio,
                 log_config=None if is_stdio else uvicorn.config.LOGGING_CONFIG,
@@ -622,13 +666,14 @@ async def _serve_async(args: argparse.Namespace) -> int:
                 mcp,
                 host=args.host,
                 stateless_http=bool(args.stateless),
-                allowed_hosts=args.allowed_hosts,
+                allowed_hosts=allowed_hosts,
                 bearer_token=auth_token,
             )
             mcp_config = uvicorn.Config(
                 http_app,
                 host=args.host,
                 port=args.port,
+                timeout_graceful_shutdown=3,
                 log_level="info",
             )
             mcp_server = uvicorn.Server(mcp_config)
@@ -697,9 +742,16 @@ async def _ui_async(args: argparse.Namespace) -> int:
             run_launcher=controller.launch,
             run_canceller=controller.cancel,
             runtime_defaults=controller.runtime_defaults(),
-            allowed_hosts=args.allowed_hosts,
+            allowed_hosts=_merge_allowed_hosts(args.allowed_hosts),
         )
-        server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port))
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                host=args.host,
+                port=args.port,
+                timeout_graceful_shutdown=3,
+            )
+        )
         await server.serve()
         return 0
     finally:

@@ -12,6 +12,7 @@ import contextvars
 import hmac
 import importlib
 import json
+import os
 import uuid
 import warnings
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -25,7 +26,9 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from chain_of_command.agents.baseline import SingleAgentBaseline
@@ -51,7 +54,7 @@ from chain_of_command.observatory._shared import (
     read_store_events,
     scrub_blind_output,
 )
-from chain_of_command.tools.workspace import WorkspaceTools
+from chain_of_command.tools.workspace import WorkspaceTools, resolve_jailed_workspace_path
 
 _HTTP_BYOK_HEADERS: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "coc_http_byok_headers",
@@ -129,7 +132,11 @@ class _BYOKHeaderMiddleware:
             elif key in _BYOK_HEADER_KEYS and val:
                 extracted[key] = val
 
-        if self._bearer_token is not None:
+        path = str(scope.get("path") or "")
+        method = str(scope.get("method") or "GET").upper()
+        if self._bearer_token is not None and not (
+            method in {"GET", "HEAD"} and path in {"/health", "/healthz"}
+        ):
             expected = f"Bearer {self._bearer_token}"
             if not auth_header or not hmac.compare_digest(auth_header, expected):
                 resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
@@ -141,6 +148,16 @@ class _BYOKHeaderMiddleware:
             await self.app(scope, receive, send)
         finally:
             _HTTP_BYOK_HEADERS.reset(token)
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return default
 
 
 @dataclass
@@ -157,6 +174,13 @@ class ServerRuntimeState:
     results: dict[str, RunResult] = field(default_factory=dict)
     errors: dict[str, str] = field(default_factory=dict)
     max_cached_results: int = 32
+    max_concurrent_runs: int = field(
+        default_factory=lambda: _env_positive_int("COC_MAX_CONCURRENT_RUNS", 12)
+    )
+    max_queued_runs: int = field(
+        default_factory=lambda: _env_positive_int("COC_MAX_QUEUED_RUNS", 64)
+    )
+    run_semaphore: asyncio.Semaphore = field(init=False, repr=False)
 
     def record_result(self, run_id: str, result: RunResult) -> None:
         self.results.pop(run_id, None)
@@ -176,31 +200,14 @@ class ServerRuntimeState:
         resolved_cfg: RuntimeConfig,
     ) -> Path | None:
         """Enforce server `workspace_root` jail on caller-supplied `workspace_path`."""
-        ws_str = (workspace_path or "").strip()
-        if not ws_str:
-            if (
-                self.base_config.workspace_root is not None
-                and resolved_cfg.workspace_root is not None
-            ):
-                resolved_server = self.base_config.workspace_root.resolve()
-                resolved_req = resolved_cfg.workspace_root.resolve()
-                if not resolved_req.is_relative_to(resolved_server):
-                    raise PermissionError(
-                        f"workspace_path '{resolved_req}' escapes server workspace_root '{resolved_server}'."
-                    )
-            return resolved_cfg.workspace_root or self.base_config.workspace_root
-        candidate = Path(ws_str)
-        resolved_ws = candidate.resolve()
-        for root in (self.base_config.workspace_root, resolved_cfg.workspace_root):
-            if root is not None:
-                resolved_root = root.resolve()
-                if not resolved_ws.is_relative_to(resolved_root):
-                    raise PermissionError(
-                        f"workspace_path '{ws_str}' escapes server workspace_root '{resolved_root}'."
-                    )
-        return candidate
+        return resolve_jailed_workspace_path(
+            workspace_path,
+            self.base_config.workspace_root,
+            resolved_cfg.workspace_root,
+        )
 
     def __post_init__(self) -> None:
+        self.run_semaphore = asyncio.Semaphore(max(1, self.max_concurrent_runs))
         if not self.stored_overrides:
             self.stored_overrides = {
                 "provider": self.base_config.endpoint.provider,
@@ -369,15 +376,16 @@ def create_mcp_server(
                     pass
 
         try:
-            orchestrator = state.orchestrator_factory(cfg, store)
-            result = await orchestrator.run(
-                prompt,
-                run_id=run_id,
-                workspace_path=ws_arg,
-                apply_patches=apply_patches,
-                blind_output=blind_output,
-                progress_cb=_progress_cb,
-            )
+            async with state.run_semaphore:
+                orchestrator = state.orchestrator_factory(cfg, store)
+                result = await orchestrator.run(
+                    prompt,
+                    run_id=run_id,
+                    workspace_path=ws_arg,
+                    apply_patches=apply_patches,
+                    blind_output=blind_output,
+                    progress_cb=_progress_cb,
+                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -464,6 +472,12 @@ def create_mcp_server(
         except Exception as exc:
             raise ToolError(f"Configuration error: {exc}") from exc
 
+        active_count = sum(1 for t in state.tasks.values() if not t.done())
+        if active_count >= state.max_queued_runs:
+            raise ToolError(
+                f"Server overloaded: {active_count} runs queued/active (max {state.max_queued_runs})."
+            )
+
         rid = f"run_{uuid.uuid4().hex[:12]}"
         pending_status = RunStatus(
             run_id=rid,
@@ -479,15 +493,16 @@ def create_mcp_server(
 
         async def _runner() -> RunResult:
             try:
-                orchestrator = state.orchestrator_factory(cfg, store)
-                res = await orchestrator.run(
-                    prompt,
-                    run_id=rid,
-                    workspace_path=ws_validated,
-                    apply_patches=apply_patches,
-                    blind_output=blind_output,
-                    progress_cb=None,
-                )
+                async with state.run_semaphore:
+                    orchestrator = state.orchestrator_factory(cfg, store)
+                    res = await orchestrator.run(
+                        prompt,
+                        run_id=rid,
+                        workspace_path=ws_validated,
+                        apply_patches=apply_patches,
+                        blind_output=blind_output,
+                        progress_cb=None,
+                    )
                 ensure_run_persisted(
                     store,
                     res.run_id,
@@ -747,12 +762,13 @@ def create_mcp_server(
             if state.baseline_factory is resolve_default_baseline:
                 validate_endpoint_credentials(cfg.endpoint)
             ws_arg = state.validate_workspace_path(workspace_path, cfg)
-            runner = state.baseline_factory(cfg, store)
-            res = await runner.run(
-                prompt,
-                workspace_path=ws_arg,
-                apply_patches=apply_patches,
-            )
+            async with state.run_semaphore:
+                runner = state.baseline_factory(cfg, store)
+                res = await runner.run(
+                    prompt,
+                    workspace_path=ws_arg,
+                    apply_patches=apply_patches,
+                )
         except PermissionError as exc:
             raise ToolError(f"PermissionError: {exc}") from exc
         except Exception as exc:
@@ -971,6 +987,12 @@ def create_streamable_http_app(
         host=host,
         transport_security=effective_security,
     )
+
+    async def _health(_request: Request) -> JSONResponse:
+        return JSONResponse({"status": "ok"})
+
+    starlette_app.routes.insert(0, Route("/health", endpoint=_health, methods=["GET", "HEAD"]))
+    starlette_app.routes.insert(1, Route("/healthz", endpoint=_health, methods=["GET", "HEAD"]))
     starlette_app.add_middleware(_BYOKHeaderMiddleware, bearer_token=bearer_token)
     return starlette_app
 

@@ -2771,3 +2771,144 @@ async def test_specialist_stage_file_edit_guards_missing_content_and_accepts_ali
         assert any("missing required 'new_content' argument" in tr for tr in seen_tool_results)
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_specialist_drops_non_python_constraints_and_prompts_stage_file_edit(
+    tmp_path: Path,
+) -> None:
+    """Stress 6 regressions: invalid English ConstraintNode.expression_py is dropped & unapplied edits flagged."""
+    from chain_of_command.agents.specialist import _coerce_delta
+    from chain_of_command.graph.models import TaskNode
+
+    task = TaskNode(
+        task_id="T1",
+        title="Fix division",
+        objective="Update math_ops.py",
+        meta_skill="quantitative_modeler",
+        assigned_agent="spec_1",
+        owner_globs=["math_ops.py"],
+    )
+    delta, _ = _coerce_delta(
+        {
+            "draft_text": "Checked division.",
+            "delta": {
+                "constraints": [
+                    {
+                        "id": "K_T1_bad",
+                        "description": "English rule",
+                        "expression_py": "b == 0 implies raises ZeroDivisionError",
+                    },
+                    {
+                        "id": "K_T1_ok",
+                        "description": "Assert unwrap",
+                        "expression_py": "assert ratio > 0",
+                    },
+                ]
+            },
+        },
+        task,
+    )
+    assert [c.id for c in delta.constraints] == ["K_T1_ok"]
+    assert delta.constraints[0].expression_py == "ratio > 0"
+
+    ws_dir = tmp_path / "ws_s6"
+    ws_dir.mkdir()
+    math_py = ws_dir / "math_ops.py"
+    math_py.write_text("def divide(a, b):\n    return a * b\n", encoding="utf-8")
+    cfg = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "openai",
+            "OPENAI_API_KEY": "sk-test",
+            "COC_PROFILE": "low_mem",
+            "COC_DATA_DIR": str(tmp_path / "coc_s6"),
+        }
+    )
+    store = RunStore(tmp_path / "s6.db")
+    seen_spec_prompts: list[str] = []
+    spec_turns = 0
+
+    def _resp(msgs: list[dict[str, str]], _tmode: ThinkingMode, _idx: int) -> str:
+        nonlocal spec_turns
+        sys_txt = "\n".join(m["content"] for m in msgs if m["role"] == "system")
+        user_txt = "\n".join(m["content"] for m in msgs if m["role"] != "system")
+        if "Lead Architect" in user_txt:
+            return json.dumps(
+                {
+                    "decomposable": False,
+                    "rationale": "Fix math_ops.py.",
+                    "prompt_facts": [{"id": "P1", "quote": "Fix divide in math_ops.py."}],
+                    "tasks": [
+                        {
+                            "task_id": "T1",
+                            "title": "Fix math_ops",
+                            "objective": "Fix divide in math_ops.py.",
+                            "owner_globs": ["math_ops.py"],
+                        }
+                    ],
+                }
+            )
+        if "merged combined" in sys_txt or "combined verification auditor" in sys_txt:
+            return json.dumps({"tickets": []})
+        if "APPROVED SCADG SYNTHESIS OUTLINE" in user_txt:
+            return "Updated math_ops.py cleanly."
+        if "TASK T1:" in user_txt:
+            seen_spec_prompts.append(user_txt)
+            spec_turns += 1
+            if spec_turns == 1:
+                # Simulate model emitting prose code fence instead of stage_file_edit
+                return json.dumps(
+                    {
+                        "draft_text": "```python\ndef divide(a, b):\n    return a / b\n```",
+                        "delta": {},
+                    }
+                )
+            if spec_turns == 2:
+                return json.dumps(
+                    {
+                        "tool": "stage_file_edit",
+                        "args": {
+                            "path": "math_ops.py",
+                            "new_content": "def divide(a, b):\n    return a / b\n",
+                        },
+                    }
+                )
+            if spec_turns == 3:
+                return json.dumps(
+                    {
+                        "tool": "python_sandbox",
+                        "args": {
+                            "code": "from math_ops import divide\nassert divide(10, 2) == 5.0\nprint('OK_OVERLAY')"
+                        },
+                    }
+                )
+            return json.dumps(
+                {
+                    "draft_text": "Staged math_ops.py fix (@P1).",
+                    "delta": {
+                        "constraints": [
+                            {
+                                "id": "K_T1_bad",
+                                "description": "bad",
+                                "expression_py": "b == 0 raises",
+                            }
+                        ]
+                    },
+                }
+            )
+        return "{}"
+
+    orch = RunOrchestrator(cfg, store, llm_client=_RoutingScriptLLM(_resp))
+    try:
+        res = await orch.run(
+            "Fix divide in math_ops.py.",
+            run_id="run_s6_fix",
+            workspace_path=ws_dir,
+            apply_patches=True,
+        )
+        assert res.applied_patches == ["math_ops.py"]
+        assert "return a / b" in math_py.read_text(encoding="utf-8")
+        assert any("calling `stage_file_edit`" in p for p in seen_spec_prompts)
+        assert any("OK_OVERLAY" in p for p in seen_spec_prompts)
+    finally:
+        store.close()

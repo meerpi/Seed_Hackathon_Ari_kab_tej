@@ -16,7 +16,9 @@ from chain_of_command.graph.projector import PromptProjector
 from chain_of_command.numeric import _FENCED_CODE_BLOCK_RE
 
 _AGENT_SCRUB_RE = re.compile(
-    r"\b(?:spec|specialist|worker|agent)[_\-\s]?\d+\b|\[REDACTED_OWNER\]",
+    r"\b(?:spec|specialist|worker|agent)[_\-\s]?\d+\b"
+    r"|(?<![A-Za-z0-9_])(?:\[\s*)?(?:@T[0-9][A-Za-z0-9_\-]*|T\d+_gap|T_\d+)(?:\s*\])?(?![A-Za-z0-9_])"
+    r"|\[REDACTED_OWNER\]",
     re.IGNORECASE,
 )
 

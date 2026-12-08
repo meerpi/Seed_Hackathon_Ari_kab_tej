@@ -8,6 +8,7 @@ accepts optional dependency-injected `run_launcher` / `run_canceller` callbacks 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import random
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -52,6 +53,20 @@ _FAVICON_SVG = (
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _LOCAL_HOSTS: frozenset[str] = _LOOPBACK_HOSTS | {"testserver"}
+_MAX_LAUNCH_PROMPT_CHARS = 100_000
+
+
+def _is_trusted_proxy_ip(client_host: str) -> bool:
+    """Return True for loopback or private reverse-proxy edges (Docker bridge / PaaS ingress)."""
+    if client_host in _LOOPBACK_HOSTS:
+        return True
+    try:
+        addr = ipaddress.ip_address(client_host.split("%", 1)[0])
+    except ValueError:
+        return False
+    return addr.is_loopback or addr.is_private or addr.is_link_local
+
+
 _ACTIVE_STATES: frozenset[str] = frozenset(
     {"PENDING", "PLANNING", "RUNNING", "AUDITING", "SYNTHESIZING"}
 )
@@ -95,7 +110,7 @@ def _parse_request_host_and_scheme(
             forwarded_proto
             if (
                 is_allowlisted_share
-                and client_host in _LOOPBACK_HOSTS
+                and _is_trusted_proxy_ip(client_host)
                 and forwarded_proto in {"http", "https"}
             )
             else req_scheme
@@ -387,6 +402,13 @@ def create_observatory_app(
         prompt = str(body.get("prompt") or "").strip()
         if not prompt:
             return JSONResponse({"error": "Field 'prompt' is required."}, status_code=400)
+        if len(prompt) > _MAX_LAUNCH_PROMPT_CHARS:
+            return JSONResponse(
+                {
+                    "error": f"Field 'prompt' exceeds maximum length ({_MAX_LAUNCH_PROMPT_CHARS} chars)."
+                },
+                status_code=400,
+            )
 
         mode = str(body.get("mode") or "team").strip().lower()
         if mode not in {"team", "baseline", "ab_pair"}:
@@ -404,6 +426,8 @@ def create_observatory_app(
             launched = await run_launcher(payload)
         except PermissionError as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
+        except OverflowError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=429)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except Exception as exc:

@@ -562,7 +562,7 @@ async def test_observatory_security_guards_bulk_list_delete_409_and_terminal_sse
 
             # 4. UI static HTML/JS sanity (cache-bust, dead symbol cleanup, canonical schema fields)
             html = client.get("/").text
-            assert "/static/app.js?v=5" in html
+            assert "/static/app.js?v=6" in html
             for dead_sym in (
                 "ic-chevron-down",
                 "ic-arrow-left",
@@ -788,5 +788,87 @@ def test_observatory_no_account_gate_and_host_origin_validation() -> None:
         import asyncio
 
         asyncio.run(_verify_host_guards())
+
+        # Reverse proxy inside private Docker/PaaS bridge trusts X-Forwarded-Proto, public IP does not,
+        # oversized prompts fail 400, and OverflowError maps cleanly to 429.
+        async def _overflow_launcher(payload: dict[str, object]) -> dict[str, object]:
+            if payload.get("prompt") == "overflow":
+                raise OverflowError("queue full")
+            return {"mode": "team", "primary_run_id": "run_proxy_ok", "run_ids": ["run_proxy_ok"]}
+
+        proxy_app = create_observatory_app(
+            store,
+            run_launcher=_overflow_launcher,
+            allowed_hosts=["coc.onrender.com"],
+        )
+
+        async def _check_paas_and_limits() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=proxy_app, client=("172.18.0.2", 41234)),
+                base_url="http://coc.onrender.com",
+            ) as pclient:
+                r_ok = await pclient.post(
+                    "/api/runs/launch",
+                    json={"prompt": "PaaS launch"},
+                    headers={
+                        "Host": "coc.onrender.com",
+                        "Origin": "https://coc.onrender.com",
+                        "X-Forwarded-Proto": "https",
+                    },
+                )
+                assert r_ok.status_code == 202
+                r_big = await pclient.post(
+                    "/api/runs/launch",
+                    json={"prompt": "x" * 100_001},
+                    headers={
+                        "Host": "coc.onrender.com",
+                        "Origin": "https://coc.onrender.com",
+                        "X-Forwarded-Proto": "https",
+                    },
+                )
+                assert r_big.status_code == 400
+                r_ovf = await pclient.post(
+                    "/api/runs/launch",
+                    json={"prompt": "overflow"},
+                    headers={
+                        "Host": "coc.onrender.com",
+                        "Origin": "https://coc.onrender.com",
+                        "X-Forwarded-Proto": "https",
+                    },
+                )
+                assert r_ovf.status_code == 429
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=proxy_app, client=("93.184.216.34", 41234)),
+                base_url="http://coc.onrender.com",
+            ) as pub_client:
+                r_pub = await pub_client.post(
+                    "/api/runs/launch",
+                    json={"prompt": "Spoofed proto"},
+                    headers={
+                        "Host": "coc.onrender.com",
+                        "Origin": "https://coc.onrender.com",
+                        "X-Forwarded-Proto": "https",
+                    },
+                )
+                assert r_pub.status_code == 403
+
+        asyncio.run(_check_paas_and_limits())
+
+        from pathlib import Path
+
+        from chain_of_command.observatory._shared import scrub_blind_output
+
+        assert "@T1_gap" not in scrub_blind_output("Open item - @T1_gap: missing doc (@T2).")
+        app_js = (
+            Path(__file__).resolve().parents[1]
+            / "src"
+            / "chain_of_command"
+            / "observatory"
+            / "static"
+            / "app.js"
+        ).read_text(encoding="utf-8")
+        assert "closeProfilePopover" not in app_js
+        assert "fetchRuns({ autoSelect: true, skipUrlSync: true })" in app_js
     finally:
         store.close()

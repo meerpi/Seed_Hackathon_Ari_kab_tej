@@ -40,6 +40,8 @@ from chain_of_command.graph.models import (
     TaskNode,
 )
 from chain_of_command.llm.parser import extract_thought_and_payload
+from chain_of_command.numeric import sanitize_python_constraint_expr
+from chain_of_command.tools.workspace import WorkspaceTools
 
 _MAX_BATCH_TOOLS = 6
 _FLOAT_NUM_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
@@ -380,8 +382,8 @@ def _coerce_delta(payload: dict[str, Any], task: TaskNode) -> tuple[GraphDelta, 
     constraints: list[ConstraintNode] = []
     for idx, item in enumerate(_dict_items(raw_delta, "constraints"), start=1):
         desc = str(item.get("description") or "").strip()
-        expr = str(item.get("expression_py") or "").strip()
-        if not desc or not expr:
+        expr = sanitize_python_constraint_expr(item.get("expression_py"))
+        if not desc or expr is None:
             continue
         constraints.append(
             ConstraintNode(
@@ -541,7 +543,14 @@ class SpecialistRunner:
                 f"FINAL TURN (tools disabled). Emit ONLY valid JSON matching:\n{_DELTA_SCHEMA_HINT}"
             )
 
-        tools_doc: list[str] = ['- python_sandbox: {"code": "..."} (required for calculations)']
+        sbx_doc = (
+            '- python_sandbox: {"code": "..."} (required for calculations & verifying staged edits; '
+            "import modules directly from WORKSPACE_DIR and run pure-Python assert/try-except checks — "
+            "external CLI commands and test runners are unavailable in sandbox)"
+            if self._ws_enabled
+            else '- python_sandbox: {"code": "..."} (required for calculations)'
+        )
+        tools_doc: list[str] = [sbx_doc]
         if self._ws_enabled:
             tools_doc.extend(
                 [
@@ -677,22 +686,43 @@ class SpecialistRunner:
                         "Tool error (python_sandbox): missing required non-empty 'code' argument. "
                         'Pass {"tool": "python_sandbox", "args": {"code": "print(...)"}}.'
                     )
-                jail_root = getattr(self._ws, "jail_root", None)
+                ro_ws = (
+                    self._ws.overlay_dir(self._run_id)
+                    if isinstance(self._ws, WorkspaceTools) and self._ws.staged_patches
+                    else getattr(self._ws, "jail_root", None)
+                )
                 ev, res = await self._sandbox.execute(
                     code_str,
                     self._scadg,
                     agent_id,
-                    ro_workspace=jail_root,
+                    ro_workspace=ro_ws,
                 )
-                return json.dumps(
-                    {
-                        "evidence_id": ev.id,
-                        "ok": res.ok,
-                        "stdout": res.stdout,
-                        "stderr": res.stderr,
-                        "error": res.error,
-                    }
-                )
+                out_payload: dict[str, Any] = {
+                    "evidence_id": ev.id,
+                    "ok": res.ok,
+                    "stdout": res.stdout,
+                    "stderr": res.stderr,
+                    "error": res.error,
+                }
+                if (
+                    not res.ok
+                    and self._ws_enabled
+                    and any(
+                        tok in (res.error or "").lower()
+                        for tok in (
+                            "blocked import",
+                            "process execution",
+                            "pytest",
+                            "filenotfounderror",
+                        )
+                    )
+                ):
+                    out_payload["hint"] = (
+                        "Shell/CLI runners are disabled in sandbox and cwd is a scratch dir. "
+                        "Verify staged modules directly in pure Python via `from <module> import ...` "
+                        "or `open(WORKSPACE_DIR + '/<relpath>')` with assert / try-except."
+                    )
+                return json.dumps(out_payload)
             if tool_name == "web_search":
                 ev, text = await self._web.web_search(str(args.get("query", "")), self._scadg)
                 return f"[Evidence {ev.id}]\n{text}"
@@ -1073,6 +1103,33 @@ class SpecialistRunner:
                 getattr(p, "agent_id", None) == task.assigned_agent
                 for p in getattr(self._ws, "staged_patches", ())
             )
+            needs_staged_edit = (
+                self._ws_enabled
+                and bool(task.owner_globs)
+                and not has_staged_patches
+                and (
+                    "```" in probe_text
+                    or any(glob in probe_text for glob in task.owner_globs)
+                    or any("```" in c.text for c in probe_delta.claims)
+                )
+            )
+            if needs_staged_edit and not final_turn and not self._budget.exhausted():
+                messages.append(
+                    {"role": "assistant", "content": resp.text or parsed.reasoning or "{}"}
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Workspace edit required: you emitted code or file changes in prose without "
+                            f"calling `stage_file_edit` for {task.owner_globs}. Prose alone never writes "
+                            "to disk. Call `stage_file_edit` now with "
+                            '`{"tool": "stage_file_edit", "args": {"path": "...", "new_content": "..."}}` '
+                            "before submitting your final JSON GraphDelta."
+                        ),
+                    }
+                )
+                continue
             is_empty_submission = (
                 malformed_json_blob
                 or (not probe_text and not has_delta_nodes)

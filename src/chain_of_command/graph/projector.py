@@ -392,18 +392,34 @@ class PromptProjector:
             if (pf_nums & prelim_nums) or key_hit:
                 cited_ids.add(pf.id)
 
+        patched_paths = {p.relative_path for p in snapshot.patches}
         lines.extend(slice_body)
         for cid in sorted(cited_ids):
             cnode = node_map.get(cid)
             if cnode is None or getattr(cnode, "status", None) in _INACTIVE_BRIEF_STATUSES:
                 continue
             formatted = _format_audit_node(cnode)
+            if (
+                formatted
+                and patched_paths
+                and isinstance(cnode, EvidenceNode)
+                and cnode.source_type == EvidenceSourceType.FILE
+                and cnode.locator.split(":", 1)[0] in patched_paths
+            ):
+                rel_loc = cnode.locator.split(":", 1)[0]
+                formatted = (
+                    f"[PRE_EDIT_FILE_SNAPSHOT — SUPERSEDED BY STAGED_PATCH path={rel_loc}] "
+                    + formatted
+                )
             if formatted:
                 lines.append(formatted)
 
         for patch in snapshot.patches:
             excerpt = patch.new_content[:1500]
-            lines.append(f"STAGED_PATCH {patch.patch_id} path={patch.relative_path}: {excerpt}")
+            lines.append(
+                f"STAGED_PATCH {patch.patch_id} (ACTIVE PROPOSED FILE STATE for path={patch.relative_path}) "
+                f"path={patch.relative_path}: {excerpt}"
+            )
 
         return "\n".join(lines)
 

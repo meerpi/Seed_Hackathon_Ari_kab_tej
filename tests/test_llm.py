@@ -1095,3 +1095,78 @@ async def test_parser_truncated_nested_json_inner_backticks_and_max_tokens_repai
         )
     assert partial_parsed.payload == {"ok": True}
     assert partial_seen[1]["max_tokens"] == 3072
+
+
+async def test_anthropic_and_gemini_provider_wire_edge_cases() -> None:
+    """Verify Anthropic min thinking budget, cache breakpoint, Gemini 2.5 Pro/2.0 & models/ prefix."""
+    ant_seen: list[dict[str, Any]] = []
+    ant_headers: list[dict[str, str]] = []
+
+    def _ant_handler(request: httpx.Request) -> httpx.Response:
+        ant_headers.append(dict(request.headers))
+        ant_seen.append(json.loads(request.content.decode()))
+        if len(ant_seen) == 1:
+            return httpx.Response(200, json={"content": [{"type": "text", "text": "not json"}]})
+        return httpx.Response(200, json={"content": [{"type": "text", "text": '{"ok": true}'}]})
+
+    async with LLMClient(
+        ModelEndpointConfig(provider="anthropic", model="claude-sonnet-4-5", api_key="ant-key"),
+        transport=_mock_transport(_ant_handler),
+    ) as ant_client:
+        # Budget < 1024 clamps up to 1024 cleanly
+        _, parsed = await ant_client.complete_json_with_repair(
+            [
+                {"role": "system", "content": "Static system prefix."},
+                {"role": "user", "content": "Solve"},
+            ],
+            max_tokens=512,
+        )
+        assert parsed.payload == {"ok": True}
+        assert ant_headers[0]["x-api-key"] == "ant-key"
+        assert ant_seen[0]["thinking"]["budget_tokens"] == 1024
+        assert ant_seen[0]["max_tokens"] == 1280
+        # Repair turn marks cache_control on the static prefix block, not the appended JSON hint
+        assert ant_seen[1]["system"][0].get("cache_control") == {"type": "ephemeral"}
+        assert "cache_control" not in ant_seen[1]["system"][-1]
+
+        sub_resp = await ant_client.complete(
+            [{"role": "user", "content": "Small budget"}],
+            thinking_budget=256,
+            max_tokens=512,
+        )
+        assert sub_resp.model == "claude-sonnet-4-5"
+        assert ant_seen[-1]["thinking"]["budget_tokens"] == 1024
+
+    gem_urls: list[str] = []
+    gem_payloads: list[dict[str, Any]] = []
+
+    def _gem_handler(request: httpx.Request) -> httpx.Response:
+        gem_urls.append(str(request.url))
+        gem_payloads.append(json.loads(request.content.decode()))
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
+
+    async with LLMClient(
+        ModelEndpointConfig(
+            provider="gemini", model="models/gemini-2.5-pro", api_key="gem-pro-key"
+        ),
+        transport=_mock_transport(_gem_handler),
+    ) as gem_pro:
+        await gem_pro.complete([{"role": "user", "content": "hi"}], thinking_mode="off")
+    assert gem_urls[0].endswith("/v1beta/models/gemini-2.5-pro:generateContent")
+    assert "/models/models/" not in gem_urls[0]
+    assert gem_payloads[0]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 128}
+
+    gem20_payloads: list[dict[str, Any]] = []
+    async with LLMClient(
+        ModelEndpointConfig(provider="gemini", model="gemini-2.0-flash", api_key="gem-20-key"),
+        transport=_mock_transport(
+            lambda req: (
+                gem20_payloads.append(json.loads(req.content.decode())),
+                httpx.Response(400, json={"error": {"message": "bad payload"}}),
+            )[1]
+        ),
+        retry_delay=0.0,
+    ) as gem_20:
+        with pytest.raises(httpx.HTTPStatusError, match="bad payload"):
+            await gem_20.complete([{"role": "user", "content": "hi"}], thinking_mode="off")
+    assert "thinkingConfig" not in gem20_payloads[0]["generationConfig"]

@@ -1835,5 +1835,33 @@ async def test_stage3a_fenced_code_blocks_and_multisource_replay() -> None:
         )
         url_tickets = await gate.audit_synthesis_prose(snap, forged_code_answer)
         assert [t.defect_class for t in url_tickets] == [DefectClass.CITATION_FORGERY]
+
+        from chain_of_command.graph.models import StagedPatch
+
+        patch_node = StagedPatch(
+            patch_id="patch_abc123",
+            run_id="run_patch_cite",
+            agent_id="spec_1",
+            relative_path="math_ops.py",
+            new_content="def divide(a, b):\n    return a / b\n",
+        )
+        patch_snap = GraphSnapshot(run_id="run_patch_cite", patches=[patch_node])
+        patch_delta = GraphDelta(
+            agent_id="spec_1",
+            task_id="T1",
+            claims=[
+                ClaimNode(
+                    id="C_T1_p",
+                    text="Updated divide implementation.",
+                    epistemic_tier=EpistemicTier.DERIVED,
+                    supported_by=["patch_abc123"],
+                    owner_agent="spec_1",
+                )
+            ],
+        )
+        assert (
+            await gate.audit_submission(patch_snap, patch_delta, "Updated math_ops.py.", "spec_1")
+            == []
+        )
     finally:
         sbx.cleanup_all()

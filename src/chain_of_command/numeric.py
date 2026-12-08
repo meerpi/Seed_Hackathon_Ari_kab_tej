@@ -6,8 +6,10 @@ Single source of truth imported by `agents/det_gate.py`, `agents/constitution.py
 
 from __future__ import annotations
 
+import ast
 import math
 import re
+from typing import Any
 
 from chain_of_command.graph.models import StrictModel
 
@@ -877,6 +879,25 @@ class NumericMatcher:
         return False
 
 
+def sanitize_python_constraint_expr(raw: Any, *, unwrap_assert: bool = True) -> str | None:
+    """Unwrap optional single `assert ...` and validate Python expression syntax via AST."""
+    expr = str(raw or "").strip()
+    if not expr:
+        return None
+    if unwrap_assert and expr.startswith("assert "):
+        candidate = expr[len("assert ") :].strip()
+        try:
+            if not isinstance(ast.parse(candidate, mode="eval").body, ast.Tuple):
+                expr = candidate
+        except SyntaxError:
+            pass
+    try:
+        ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None
+    return expr
+
+
 __all__ = [
     "CURRENCY_CODES",
     "ExtractedQuantity",
@@ -886,5 +907,6 @@ __all__ = [
     "is_standard_constant_value",
     "is_universal_unit_constant",
     "normalize_value_and_unit",
+    "sanitize_python_constraint_expr",
     "units_compatible",
 ]

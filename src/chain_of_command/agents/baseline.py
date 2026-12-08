@@ -219,7 +219,8 @@ class SingleAgentBaseline:
                         "Tool error (python_sandbox): missing required non-empty 'code' argument. "
                         'Pass {"tool": "python_sandbox", "args": {"code": "print(...)"}}.'
                     )
-                ev, res = await sandbox.execute(code, scadg, "baseline", ro_workspace=ws.jail_root)
+                ro_ws = ws.overlay_dir(scadg.run_id) if ws.staged_patches else ws.jail_root
+                ev, res = await sandbox.execute(code, scadg, "baseline", ro_workspace=ro_ws)
                 return json.dumps(
                     {
                         "evidence_id": ev.id,

@@ -63,6 +63,9 @@ CREATE INDEX IF NOT EXISTS idx_backups_run_id ON patch_backups(run_id);
 """
 
 
+_MAX_DELETED_RUN_TOMBSTONES = 4096
+
+
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -78,7 +81,7 @@ class RunStore:
         self._lock = threading.RLock()
         self._sub_lock = threading.Lock()
         self._snapshot_cache: OrderedDict[str, GraphSnapshot] = OrderedDict()
-        self._deleted_runs: set[str] = set()
+        self._deleted_runs: OrderedDict[str, None] = OrderedDict()
         self._subscribers: dict[
             str, list[tuple[asyncio.AbstractEventLoop | None, asyncio.Queue[dict[str, Any]]]]
         ] = defaultdict(list)
@@ -140,7 +143,7 @@ class RunStore:
 
         with self._lock:
             self._run_write(_op)
-            self._deleted_runs.discard(status.run_id)
+            self._deleted_runs.pop(status.run_id, None)
 
     def update_run_status(self, status: RunStatus) -> None:
         """Update run status metadata cleanly in SQLite."""
@@ -408,7 +411,10 @@ class RunStore:
                 return cur.rowcount > 0
 
             deleted = self._run_write(_op)
-            self._deleted_runs.add(run_id)
+            self._deleted_runs.pop(run_id, None)
+            self._deleted_runs[run_id] = None
+            while len(self._deleted_runs) > _MAX_DELETED_RUN_TOMBSTONES:
+                self._deleted_runs.popitem(last=False)
             self._snapshot_cache.pop(run_id, None)
         with self._sub_lock:
             self._subscribers.pop(run_id, None)

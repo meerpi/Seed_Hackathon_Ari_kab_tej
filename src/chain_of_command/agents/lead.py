@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import json
 from typing import Any
@@ -20,6 +19,7 @@ from chain_of_command.graph.models import (
 )
 from chain_of_command.graph.projector import PromptProjector
 from chain_of_command.llm.voting import first_to_ahead_by_k, is_red_flagged
+from chain_of_command.numeric import sanitize_python_constraint_expr
 
 _MAX_TASKS = 8
 _VALID_META_SKILLS = tuple(META_SKILLS.keys())
@@ -37,14 +37,7 @@ def _normalize_meta_skill(raw: Any) -> str:
 
 
 def _valid_python_expr(expr: str) -> bool:
-    cleaned = expr.strip()
-    if not cleaned:
-        return False
-    try:
-        ast.parse(cleaned, mode="eval")
-        return True
-    except SyntaxError:
-        return False
+    return sanitize_python_constraint_expr(expr, unwrap_assert=False) is not None
 
 
 def _break_cycles(tasks: list[TaskNode]) -> list[TaskNode]:
@@ -141,16 +134,9 @@ def _coerce_plan(
         for idx, item in enumerate(raw_cons[:12], start=1):
             if not isinstance(item, dict):
                 continue
-            expr = str(item.get("expression_py") or "").strip()
-            if expr.startswith("assert "):
-                candidate = expr[len("assert ") :].strip()
-                try:
-                    if not isinstance(ast.parse(candidate, mode="eval").body, ast.Tuple):
-                        expr = candidate
-                except SyntaxError:
-                    pass
             desc = str(item.get("description") or "").strip()
-            if not desc or not _valid_python_expr(expr):
+            expr = sanitize_python_constraint_expr(item.get("expression_py"))
+            if not desc or expr is None:
                 continue
             raw_bound = item.get("bound_keys")
             bound_list = raw_bound if isinstance(raw_bound, list) else []
@@ -318,7 +304,8 @@ class LeadArchitect:
             "a unified deliverable task whose objective produces verified specifications AND complete runnable "
             "source code rather than merely a planning or design outline.\n"
             f"4. Each task chooses `meta_skill` from: {skill_list}. Keep `owner_globs` disjoint "
-            "(use `owner_globs: []` for non-file tasks).\n"
+            "(use `owner_globs: []` for non-file tasks). Whenever a task modifies or creates workspace files, "
+            "list the target filenames in `owner_globs` and require `stage_file_edit` in `verification_checklist`.\n"
             "Return ONLY a valid JSON object matching:\n"
             '{"decomposable": bool, "rationale": str, '
             '"prompt_facts": [{"id": "P1", "quote": str, "key": str, "value": str}], '

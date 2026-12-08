@@ -45,10 +45,10 @@ AGENT_LEAK_SCRUB_RE = re.compile(
     re.IGNORECASE,
 )
 _SCADG_REF_SCRUB_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:\[\s*)?@[PEFACDK](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*)(?:\s*\])?",
+    r"(?<![A-Za-z0-9_])(?:\[\s*)?@[PEFACDKT](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*)(?:\s*\])?",
 )
 _SCADG_BARE_ID_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:\[\s*)?(?:E_(?:sbx|file|web|fetch)_[A-Za-z0-9_]+|[FCADK]_[A-Za-z0-9_]+)(?:\s*\])?(?![A-Za-z0-9_])",
+    r"(?<![A-Za-z0-9_])(?:\[\s*)?(?:E_(?:sbx|file|web|fetch)_[A-Za-z0-9_]+|[FCADK]_[A-Za-z0-9_]+|T\d+_gap|T_\d+)(?:\s*\])?(?![A-Za-z0-9_])",
 )
 _INTERNAL_STAGE_TAG_RE = re.compile(
     r"(?:#\s*)?\[(?:COMPUTED|PROMPT_FACT|EVIDENCE|DERIVED|SCADG|"

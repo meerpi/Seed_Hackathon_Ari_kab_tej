@@ -803,3 +803,39 @@ async def test_workspace_mode_preserve_atomic_applied_and_search_limits(
     assert set(applied) == {"run.sh", "b.txt"}
     assert all(p.applied for p in ws.staged_patches)
     assert (script.stat().st_mode & 0o777) == 0o755
+
+
+def test_web_client_trust_env_false_sandbox_ast_workspace_and_shared_jail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chain_of_command.tools.sandbox import _uses_workspace_dir
+    from chain_of_command.tools.web_search import WebTools
+    from chain_of_command.tools.workspace import resolve_jailed_workspace_path
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    wt = WebTools(enabled=True)
+    client = wt._make_client()
+    try:
+        assert client._trust_env is False
+    finally:
+        import asyncio
+
+        asyncio.run(client.aclose())
+
+    assert _uses_workspace_dir("# comment mentioning WORKSPACE_DIR\nx = 'WORKSPACE_DIR'") is False
+    assert _uses_workspace_dir("import os\nprint(os.listdir(WORKSPACE_DIR))") is True
+
+    from chain_of_command.tools.sandbox import _uses_ro_workspace
+
+    (tmp_path / "pkg_ws").mkdir()
+    (tmp_path / "pkg_ws" / "math_ops.py").write_text("x = 1\n", encoding="utf-8")
+    assert _uses_ro_workspace("import math\nprint(math.pi)", tmp_path / "pkg_ws") is False
+    assert _uses_ro_workspace("from math_ops import x", tmp_path / "pkg_ws") is True
+
+    root = tmp_path / "jail"
+    sub = root / "pkg"
+    sub.mkdir(parents=True)
+    assert resolve_jailed_workspace_path(str(sub), root) == sub
+    with pytest.raises(PermissionError):
+        resolve_jailed_workspace_path(str(tmp_path), root)

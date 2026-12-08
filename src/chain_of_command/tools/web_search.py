@@ -192,6 +192,7 @@ class WebTools:
             transport=self._transport,
             timeout=self._timeout_sec,
             follow_redirects=follow_redirects,
+            trust_env=False,
             headers={"User-Agent": "chain-of-command/0.1 (+offline-first-opt-in)"},
         )
 

@@ -249,6 +249,10 @@ class BlindAuditors:
                 "EXPLICIT_ASSUMPTION and KNOWLEDGE_GAP claims backed by a declared ASSUMPTION (with sensitivity "
                 "threshold) or explicit CONDITIONAL_ON branch ARE valid transparent disclosures—never reject "
                 "them or conditional COMPUTED figures merely because the assumption is PROPOSED/unverified. "
+                "When STAGED_PATCH records exist, PRE_EDIT_FILE_SNAPSHOT E_file_* records show disk state BEFORE "
+                "patching—never reject fixed STAGED_PATCH edits, constraints, decisions, or matching claims for "
+                "differing from pre-edit snapshots or missing pre-edit new files, and ignore earlier failed CLI/subprocess "
+                "sandbox probes once STAGED_PATCH plus direct Python E_sbx_* checks verify behavior. "
                 'Emit ONLY JSON: {"tickets": [{"target_node_id", "defect_class", '
                 '"concrete_evidence", "required_fix"}], "z3_script": ""}.'
             )
@@ -273,7 +277,10 @@ class BlindAuditors:
                 "already present on sibling/component nodes in the same slice. Never reject an "
                 "ASSUMPTION, EXPLICIT_ASSUMPTION, or KNOWLEDGE_GAP node for disclosing a sensitivity "
                 "boundary, and never reject conditional COMPUTED figures solely because an accompanying "
-                "ASSUMPTION notes sensitivity. Reject ONLY falsifiable factual defects; never emit style "
+                "ASSUMPTION notes sensitivity. When STAGED_PATCH records exist, PRE_EDIT_FILE_SNAPSHOT E_file_* "
+                "snapshots show disk state BEFORE patching—never reject fixed STAGED_PATCH edits, constraints, or matching "
+                "claims for differing from pre-edit files or earlier blocked CLI/subprocess probes once STAGED_PATCH + "
+                "direct Python checks verify them. Reject ONLY falsifiable factual defects; never emit style "
                 'nitpicks. Return JSON: {"tickets": [{"target_node_id", "defect_class", '
                 '"concrete_evidence", "required_fix"}]}.'
             )

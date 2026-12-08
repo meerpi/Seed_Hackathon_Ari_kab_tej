@@ -577,4 +577,32 @@ class WorkspaceTools:
         return restored
 
 
-__all__ = ["WorkspaceTools"]
+def resolve_jailed_workspace_path(
+    workspace_path: str | Path | None,
+    *bound_roots: Path | None,
+) -> Path | None:
+    """Validate optional caller `workspace_path` against server/config workspace bounds."""
+    active_roots = [r for r in bound_roots if r is not None]
+    ws_str = str(workspace_path or "").strip()
+    if not ws_str:
+        if len(active_roots) >= 2:
+            server_root = active_roots[0].resolve()
+            for req_root in active_roots[1:]:
+                resolved_req = req_root.resolve()
+                if not resolved_req.is_relative_to(server_root):
+                    raise PermissionError(
+                        f"workspace_path '{resolved_req}' escapes server workspace_root '{server_root}'."
+                    )
+        return active_roots[-1] if active_roots else None
+    candidate = Path(ws_str)
+    resolved_ws = candidate.resolve()
+    for root in active_roots:
+        resolved_root = root.resolve()
+        if not resolved_ws.is_relative_to(resolved_root):
+            raise PermissionError(
+                f"workspace_path '{ws_str}' escapes server workspace_root '{resolved_root}'."
+            )
+    return candidate
+
+
+__all__ = ["WorkspaceTools", "resolve_jailed_workspace_path"]
