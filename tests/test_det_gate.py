@@ -1820,6 +1820,16 @@ async def test_stage3a_fenced_code_blocks_and_multisource_replay() -> None:
         )
         assert await gate.audit_synthesis_prose(snap, code_answer) == []
 
+        slash_ev = EvidenceNode(
+            id="E_sbx_div",
+            source_type=EvidenceSourceType.PYTHON_SANDBOX,
+            locator="sandbox://python_sandbox/div",
+            quote_or_stdout="10/2 = 5.0\n",
+            verified=True,
+        )
+        slash_snap = GraphSnapshot(run_id="run_slash", evidence=[slash_ev])
+        assert await gate.audit_synthesis_prose(slash_snap, "| 10 / 2 result | 5.0 |") == []
+
         forged_code_answer = (
             '```html\n<script src="https://cdn.forged.example/app.js"></script>\n```\n'
         )

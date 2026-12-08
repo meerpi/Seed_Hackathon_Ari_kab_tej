@@ -937,6 +937,12 @@ async def test_synthesizer_preserves_code_indentation_and_continuation_boundary(
             "spec_1 built it.\n\n```css\n  .box { margin: 8px; }\n```", GraphSnapshot(run_id="s")
         )
         assert "  .box { margin: 8px; }" in scrubbed
+        from chain_of_command.observatory._shared import scrub_blind_output
+
+        blind_code = scrub_blind_output(
+            "spec_1 verified it.\n\n```html\n<style>\n  .calc { width: 304px; }\n</style>\n```"
+        )
+        assert "```html\n<style>\n  .calc { width: 304px; }\n</style>\n```" in blind_code
     finally:
         sbx.cleanup_all()
 

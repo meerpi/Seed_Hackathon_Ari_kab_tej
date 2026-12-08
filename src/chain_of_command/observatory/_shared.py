@@ -23,13 +23,14 @@ from chain_of_command.graph.models import (
     StagedPatch,
 )
 from chain_of_command.numeric import (
+    _FENCED_CODE_BLOCK_RE,
+    NumericMatcher,
+)
+from chain_of_command.numeric import (
     CURRENCY_CODES as _CURRENCY_CODES,
 )
 from chain_of_command.numeric import (
     ExtractedQuantity as LightweightQuantity,
-)
-from chain_of_command.numeric import (
-    NumericMatcher,
 )
 from chain_of_command.numeric import (
     is_universal_unit_constant as _is_universal_unit_constant,
@@ -199,35 +200,46 @@ def _unwrap_legacy_final_answer(text: str) -> str:
 
 def scrub_blind_output(text: str) -> str:
     """Strip internal worker/specialist identifiers & SCADG citations without altering prose numbers."""
-    cleaned = _unwrap_legacy_final_answer(text)
-    cleaned = AGENT_LEAK_SCRUB_RE.sub("", cleaned)
-    cleaned = _INTERNAL_STAGE_TAG_RE.sub("", cleaned)
-    cleaned = _SCADG_REF_SCRUB_RE.sub("", cleaned)
-    cleaned = _SCADG_BARE_ID_RE.sub("", cleaned)
-    cleaned = _INTERNAL_LEAK_EXTRA_RE.sub("", cleaned)
-    # Remove empty inline code, parenthetical/bracket remnants, dangling labels, and orphaned punctuation.
-    cleaned = re.sub(r"`\s*`", "", cleaned)
-    cleaned = re.sub(
-        r"\(\s*(?:(?:via|per|from|see|citing|based\s+on|satisfying|grounded\s+in|ref\.?|"
-        r"evidence(?:\s+ids?)?|sources?|nodes?|refs?|ids?)\b[ \t,:;\.\-]*)*\s*\)",
-        "",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(
-        r"\[\s*(?:(?:evidence(?:\s+ids?)?|sources?|nodes?|refs?|ids?)\b[ \t,:;\.\-]*)*\s*\]",
-        "",
-        cleaned,
-        flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(r"\([ \t]*[,;]+[ \t]*", "(", cleaned)
-    cleaned = re.sub(r"[ \t]*[,;]+[ \t]*\)", ")", cleaned)
-    cleaned = re.sub(r"(?<=\|)[ \t]*[,;:]+[ \t]*(?=\|)", "", cleaned)
-    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
-    cleaned = re.sub(r"[ \t]+([,.;:!?])", r"\1", cleaned)
-    cleaned = re.sub(r"([,;])(?:[ \t]*[,;])+", r"\1", cleaned)
-    cleaned = re.sub(r"[,;]+[ \t]*([.;:!?])", r"\1", cleaned)
-    cleaned = _drop_empty_markdown_table_columns(cleaned)
+    unwrapped = _unwrap_legacy_final_answer(text)
+
+    def _scrub_prose(segment: str) -> str:
+        s = AGENT_LEAK_SCRUB_RE.sub("", segment)
+        s = _INTERNAL_STAGE_TAG_RE.sub("", s)
+        s = _SCADG_REF_SCRUB_RE.sub("", s)
+        s = _SCADG_BARE_ID_RE.sub("", s)
+        s = _INTERNAL_LEAK_EXTRA_RE.sub("", s)
+        # Remove empty inline code, parenthetical/bracket remnants, dangling labels, and orphaned punctuation.
+        s = re.sub(r"`\s*`", "", s)
+        s = re.sub(
+            r"\(\s*(?:(?:via|per|from|see|citing|based\s+on|satisfying|grounded\s+in|ref\.?|"
+            r"evidence(?:\s+ids?)?|sources?|nodes?|refs?|ids?)\b[ \t,:;\.\-]*)*\s*\)",
+            "",
+            s,
+            flags=re.IGNORECASE,
+        )
+        s = re.sub(
+            r"\[\s*(?:(?:evidence(?:\s+ids?)?|sources?|nodes?|refs?|ids?)\b[ \t,:;\.\-]*)*\s*\]",
+            "",
+            s,
+            flags=re.IGNORECASE,
+        )
+        s = re.sub(r"\([ \t]*[,;]+[ \t]*", "(", s)
+        s = re.sub(r"[ \t]*[,;]+[ \t]*\)", ")", s)
+        s = re.sub(r"(?<=\|)[ \t]*[,;:]+[ \t]*(?=\|)", "", s)
+        s = re.sub(r"[ \t]{2,}", " ", s)
+        s = re.sub(r"[ \t]+([,.;:!?])", r"\1", s)
+        s = re.sub(r"([,;])(?:[ \t]*[,;])+", r"\1", s)
+        s = re.sub(r"[,;]+[ \t]*([.;:!?])", r"\1", s)
+        return s
+
+    parts: list[str] = []
+    pos = 0
+    for m in _FENCED_CODE_BLOCK_RE.finditer(unwrapped):
+        parts.append(_scrub_prose(unwrapped[pos : m.start()]))
+        parts.append(m.group(0))
+        pos = m.end()
+    parts.append(_scrub_prose(unwrapped[pos:]))
+    cleaned = _drop_empty_markdown_table_columns("".join(parts))
     return cleaned.strip()
 
 

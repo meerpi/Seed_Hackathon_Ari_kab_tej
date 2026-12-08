@@ -329,6 +329,7 @@ class DeterministicGate:
         backing_qtys: list[ExtractedQuantity] | None = None,
         inactive_figures: list[FigureNode] | None = None,
         primary_backing_qtys: list[ExtractedQuantity] | None = None,
+        backing_texts: tuple[str, ...] | list[str] | None = None,
     ) -> bool:
         if is_universal_unit_constant(qty.value, qty.unit, qty.raw_text):
             return True
@@ -366,6 +367,19 @@ class DeterministicGate:
                 for b_qty in backing_qtys:
                     if self._matches_extracted(qty, b_qty):
                         return True
+        if (
+            backing_texts
+            and not qty.unit
+            and not any(
+                fig.status in {NodeStatus.DISPUTED, NodeStatus.STALE}
+                and self._matcher.values_match(qty, fig.value, fig.unit, fig.raw_text)
+                for fig in (inactive_figures or ())
+            )
+        ):
+            tok = re.escape(qty.raw_text.strip())
+            slash_re = re.compile(rf"(?<![A-Za-z0-9_.]){tok}\s*/\s*\d+(?:\.\d+)?\b")
+            if tok and any(slash_re.search(src) for src in backing_texts if src):
+                return True
         return False
 
     def _audit_figure_provenance_and_collisions(
@@ -962,7 +976,12 @@ class DeterministicGate:
         seen_draft_unsourced: set[tuple[float, str]] = set()
         for qty in self._matcher.extract_quantities(draft_text, mask_code_blocks=True):
             if not self._match_quantity_against_figures(
-                qty, active_figures, assumption_qtys, backing_qtys, inactive_figures
+                qty,
+                active_figures,
+                assumption_qtys,
+                backing_qtys,
+                inactive_figures,
+                backing_texts=(*prompt_texts, *evidence_texts),
             ):
                 dedup_key = (round(qty.normalized_value, 6), qty.normalized_unit)
                 if dedup_key in seen_draft_unsourced:
@@ -1158,6 +1177,7 @@ class DeterministicGate:
                 backing_qtys,
                 inactive_figures,
                 primary_backing_qtys=primary_backing_qtys,
+                backing_texts=(*prompt_texts, *evidence_texts),
             ):
                 tickets.append(
                     self._make_ticket(
