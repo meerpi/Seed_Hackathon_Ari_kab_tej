@@ -797,12 +797,16 @@ class DeterministicGate:
             constraint_checks[cid] = snippet
             check_meta[cid] = (con.id, con.expression_py, DefectClass.CONSTRAINT_VIOLATION)
 
-        if not replay_checks and not constraint_checks:
-            for errs in replay_error_tickets.values():
-                tickets.extend(errs)
+        def _append_unpassed_replay_tickets() -> None:
+            for fid, errs in replay_error_tickets.items():
+                if fid not in replay_passed:
+                    tickets.extend(errs)
             for fid, mismatch in replay_mismatch_tickets.items():
                 if fid not in replay_passed and fid not in replay_error_tickets:
                     tickets.append(mismatch)
+
+        if not replay_checks and not constraint_checks:
+            _append_unpassed_replay_tickets()
             return tickets
 
         ro_ws = getattr(self._workspace, "jail_root", None) if self._workspace is not None else None
@@ -873,12 +877,7 @@ class DeterministicGate:
                     )
                 )
 
-        for errs in replay_error_tickets.values():
-            tickets.extend(errs)
-        for fid, mismatch in replay_mismatch_tickets.items():
-            if fid not in replay_passed and fid not in replay_error_tickets:
-                tickets.append(mismatch)
-
+        _append_unpassed_replay_tickets()
         return tickets
 
     async def audit_submission(

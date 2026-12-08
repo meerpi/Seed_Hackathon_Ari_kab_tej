@@ -893,8 +893,15 @@ async def test_synthesizer_preserves_code_indentation_and_continuation_boundary(
                     input_tokens=10,
                     output_tokens=10,
                 )
+            if idx == 1:
+                return LLMResponse(
+                    text="else if (b) stop();\n",
+                    finish_reason="stop",
+                    input_tokens=5,
+                    output_tokens=5,
+                )
             return LLMResponse(
-                text="else if (b) stop();\n</script>\n```",
+                text="</script>\n```",
                 finish_reason="stop",
                 input_tokens=5,
                 output_tokens=5,

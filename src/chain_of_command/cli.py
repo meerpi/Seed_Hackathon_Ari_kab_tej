@@ -599,7 +599,20 @@ async def _serve_async(args: argparse.Namespace) -> int:
                 log_config=None if is_stdio else uvicorn.config.LOGGING_CONFIG,
             )
             ui_server = uvicorn.Server(ui_config)
-            tasks.append(asyncio.create_task(ui_server.serve(), name="coc-observatory"))
+
+            async def _serve_ui() -> None:
+                try:
+                    await ui_server.serve()
+                except (OSError, SystemExit) as exc:
+                    if not is_stdio:
+                        raise
+                    print(
+                        f"Warning: Observatory UI port {args.ui_port} unavailable ({exc}); continuing stdio MCP.",
+                        file=sys.stderr,
+                    )
+                    await asyncio.Event().wait()
+
+            tasks.append(asyncio.create_task(_serve_ui(), name="coc-observatory"))
 
         if args.transport == "stdio":
             tasks.append(asyncio.create_task(mcp.run_stdio_async(), name="coc-mcp-stdio"))
@@ -721,6 +734,10 @@ def _build_eval_subconfig(
 
 
 async def _eval_async(args: argparse.Namespace) -> int:
+    for candidate in (Path.cwd(), Path(__file__).resolve().parents[2]):
+        if (candidate / "eval" / "__init__.py").is_file() and str(candidate) not in sys.path:
+            sys.path.insert(0, str(candidate))
+            break
     from eval.fault_injection.suite import run_fault_injection_suite
     from eval.runner import format_eval_markdown, run_5_world_eval
 

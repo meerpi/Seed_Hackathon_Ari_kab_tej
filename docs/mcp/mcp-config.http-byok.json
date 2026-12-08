@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "chain-of-command": {
+      "url": "http://127.0.0.1:8000/mcp",
+      "headers": {
+        "X-LLM-Provider": "openai",
+        "X-LLM-Model": "gpt-4.1-mini",
+        "X-LLM-API-Key": "YOUR_API_KEY"
+      }
+    }
+  }
+}

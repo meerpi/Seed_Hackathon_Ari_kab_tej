@@ -894,6 +894,43 @@ async def test_cli_observatory_controller_security_ab_patches_shared_cancel_and_
         host_by_port = dict(seen_hosts)
         assert host_by_port[8765] == "127.0.0.1"
         assert host_by_port[8000] == "0.0.0.0"
+
+        # 6. stdio MCP survives when --ui-port fails (e.g. Observatory port already in use)
+        stdio_ran = asyncio.Event()
+
+        class _BusyUIServer:
+            def __init__(self, config: uvicorn.Config) -> None:
+                self.config = config
+
+            async def serve(self) -> None:
+                raise OSError("Address already in use")
+
+        async def _fake_stdio() -> None:
+            await asyncio.sleep(0.02)
+            stdio_ran.set()
+
+        monkeypatch.setattr(cli.uvicorn, "Server", _BusyUIServer)
+        stdio_args = parser.parse_args(
+            [
+                "serve",
+                "--transport",
+                "stdio",
+                "--ui-port",
+                "8765",
+                "--data-dir",
+                str(tmp_path / "serve_stdio_busy"),
+            ]
+        )
+        monkeypatch.setattr(
+            cli,
+            "create_mcp_server",
+            lambda cfg, s: (
+                type("_M", (), {"run_stdio_async": staticmethod(_fake_stdio)})(),
+                type("_S", (), {"tasks": {}})(),
+            ),
+        )
+        assert await cli._serve_async(stdio_args) == 0
+        assert stdio_ran.is_set()
     finally:
         store.close()
 

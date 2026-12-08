@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "chain-of-command": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--frozen",
+        "coc",
+        "serve",
+        "--transport",
+        "stdio",
+        "--ui-port",
+        "8765"
+      ]
+    }
+  }
+}

@@ -146,6 +146,11 @@ class Synthesizer:
             f"{req_section}{outline}"
         )
         t_mode = "off" if self._budget.is_degraded_mode() else "low"
+        synth_max_tokens = (
+            max(self._profile.max_output_tokens_reasoning, 4096)
+            if (user_prompt.strip() and self._profile.name != "low_mem")
+            else self._profile.max_output_tokens_reasoning
+        )
         synth_messages = [
             {"role": "system", "content": static_prefix},
             {"role": "user", "content": draft_prompt},
@@ -153,7 +158,7 @@ class Synthesizer:
         resp = await self._llm.complete(
             synth_messages,
             temperature=0.2,
-            max_tokens=self._profile.max_output_tokens_reasoning,
+            max_tokens=synth_max_tokens,
             thinking_mode=t_mode,
         )
         self._budget.record_call(resp.input_tokens, resp.output_tokens)
@@ -162,43 +167,62 @@ class Synthesizer:
             retry_resp = await self._llm.complete(
                 synth_messages,
                 temperature=0.2,
-                max_tokens=self._profile.max_output_tokens_reasoning,
+                max_tokens=synth_max_tokens,
                 thinking_mode="off",
             )
             self._budget.record_call(retry_resp.input_tokens, retry_resp.output_tokens)
             if retry_resp.text.strip():
                 resp = retry_resp
-        answer = _dedupe_repeated_pass(resp.text.strip()) or outline
-        hit_len_cap = (resp.finish_reason or "").strip().lower() in {"length", "max_tokens"}
-        if hit_len_cap and resp.text.strip() and not self._budget.exhausted():
-            cont_resp = await self._llm.complete(
-                [
-                    *synth_messages,
-                    {"role": "assistant", "content": answer},
-                    {
-                        "role": "user",
-                        "content": (
-                            "Continue seamlessly from the exact final tokens of your previous text, completing all "
-                            "remaining verified points cleanly without repeating trailing words, tags, or prior sections."
-                        ),
-                    },
-                ],
-                temperature=0.2,
-                max_tokens=self._profile.max_output_tokens_reasoning,
-                thinking_mode="off",
-            )
-            self._budget.record_call(cont_resp.input_tokens, cont_resp.output_tokens)
-            cont_text = _dedupe_repeated_pass(cont_resp.text.strip())
-            if cont_text:
+
+        async def _finish_truncated(
+            base_msgs: list[dict[str, str]], text: str, finish_reason: str | None
+        ) -> str:
+            cur = text
+            cur_reason = finish_reason
+            for _ in range(3):
+                truncated = (cur_reason or "").strip().lower() in {"length", "max_tokens"}
+                unclosed_fence = cur.count("```") % 2 == 1
+                if not (truncated or unclosed_fence) or not cur.strip() or self._budget.exhausted():
+                    break
+                cont_resp = await self._llm.complete(
+                    [
+                        *base_msgs,
+                        {"role": "assistant", "content": cur},
+                        {
+                            "role": "user",
+                            "content": (
+                                "Continue seamlessly from the exact final tokens of your previous text, "
+                                "completing any unfinished code block and remaining verified points cleanly "
+                                "without repeating trailing words, tags, or prior sections."
+                            ),
+                        },
+                    ],
+                    temperature=0.2,
+                    max_tokens=synth_max_tokens,
+                    thinking_mode="off",
+                )
+                self._budget.record_call(cont_resp.input_tokens, cont_resp.output_tokens)
+                cont_text = _dedupe_repeated_pass(cont_resp.text.strip())
+                cur_reason = cont_resp.finish_reason
+                if not cont_text:
+                    break
                 head_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]+)\b", cont_text.lstrip())
-                tail_m = re.search(r"\b([A-Za-z_][A-Za-z0-9_]+)$", answer.rstrip())
+                tail_m = re.search(r"\b([A-Za-z_][A-Za-z0-9_]+)$", cur.rstrip())
                 if head_m and tail_m and head_m.group(1) == tail_m.group(1):
                     # Drop duplicated boundary keyword when continuation restarted one token early.
                     cont_text = cont_text.lstrip()[len(head_m.group(1)) :]
-                    joined = f"{answer.rstrip()}{cont_text}"
+                    joined = f"{cur.rstrip()}{cont_text}"
                 else:
-                    joined = f"{answer.rstrip()}\n{cont_text.lstrip()}"
-                answer = _dedupe_repeated_pass(joined.strip())
+                    joined = f"{cur.rstrip()}\n{cont_text.lstrip()}"
+                cur = _dedupe_repeated_pass(joined.strip())
+            return cur
+
+        answer = (
+            await _finish_truncated(
+                synth_messages, _dedupe_repeated_pass(resp.text.strip()), resp.finish_reason
+            )
+            or outline
+        )
 
         tickets = await self._det_gate.audit_synthesis_prose(snapshot, answer)
         if tickets and not self._budget.exhausted():
@@ -215,18 +239,23 @@ class Synthesizer:
                 f"APPROVED OUTLINE:\n{outline}\n\n"
                 f"DRAFT PROSE:\n{answer}"
             )
+            patch_msgs = [
+                {"role": "system", "content": static_prefix},
+                {"role": "user", "content": patch_prompt},
+            ]
             patch_resp = await self._llm.complete(
-                [
-                    {"role": "system", "content": static_prefix},
-                    {"role": "user", "content": patch_prompt},
-                ],
+                patch_msgs,
                 temperature=0.2,
-                max_tokens=self._profile.max_output_tokens_reasoning,
+                max_tokens=synth_max_tokens,
                 thinking_mode="off",
             )
             self._budget.record_call(patch_resp.input_tokens, patch_resp.output_tokens)
             if patch_resp.text.strip():
-                answer = _dedupe_repeated_pass(patch_resp.text.strip())
+                answer = await _finish_truncated(
+                    patch_msgs,
+                    _dedupe_repeated_pass(patch_resp.text.strip()),
+                    patch_resp.finish_reason,
+                )
                 tickets = await self._det_gate.audit_synthesis_prose(snapshot, answer)
 
         if tickets:

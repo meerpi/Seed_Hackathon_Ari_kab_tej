@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "chain-of-command": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "/ABSOLUTE/PATH/TO/Seed_Hackathon_Ari_kab_tej",
+        "run",
+        "--frozen",
+        "coc",
+        "serve",
+        "--transport",
+        "stdio",
+        "--ui-port",
+        "8765"
+      ],
+      "env": {
+        "OPENAI_API_KEY": "YOUR_API_KEY",
+        "COC_LLM_PROVIDER": "openai",
+        "COC_LLM_MODEL": "gpt-4.1-mini"
+      }
+    }
+  }
+}

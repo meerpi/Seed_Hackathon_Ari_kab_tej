@@ -1781,10 +1781,10 @@ async def test_stage3a_fenced_code_blocks_and_multisource_replay() -> None:
             id="E_sbx_explore",
             source_type=EvidenceSourceType.PYTHON_SANDBOX,
             locator="sandbox://python_sandbox/explore",
-            quote_or_stdout="Grid initialized\n",
-            code="print('Grid initialized')\n",
+            quote_or_stdout="ValueError: not enough values to unpack\n",
+            code="raise ValueError('not enough values to unpack')\n",
             owner_agent="spec_1",
-            verified=True,
+            verified=False,
         )
         ev2 = EvidenceNode(
             id="E_sbx_calc",
