@@ -963,3 +963,39 @@ async def test_controller_launch_rejects_missing_cloud_api_key_cleanly(
         assert store.list_runs() == []
     finally:
         store.close()
+
+
+def test_cli_base_url_flag_preserves_env_api_key_for_controller_and_direct_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "nvapi-cli-env-key")
+    monkeypatch.delenv("COC_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("COC_LLM_PROVIDER", raising=False)
+
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            "serve",
+            "--provider",
+            "openai",
+            "--model",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "--base-url",
+            "https://integrate.api.nvidia.com/v1",
+            "--data-dir",
+            str(tmp_path / "cli_nim"),
+        ]
+    )
+    cfg = cli._resolve_cli_config(args)
+    assert cfg.endpoint.api_key == "nvapi-cli-env-key"
+    assert cfg.endpoint.base_url == "https://integrate.api.nvidia.com/v1"
+
+    store = RunStore(cfg.data_dir / "coc.db")
+    try:
+        ctrl = cli._ObservatoryRunController(cfg, store)
+        launch_cfg = ctrl._resolve_launch_config({"prompt": "Test", "mode": "team"})
+        assert launch_cfg.endpoint.api_key == "nvapi-cli-env-key"
+        assert launch_cfg.endpoint.base_url == "https://integrate.api.nvidia.com/v1"
+    finally:
+        store.close()

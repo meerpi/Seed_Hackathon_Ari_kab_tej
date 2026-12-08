@@ -194,16 +194,27 @@ def _load_local_dotenv() -> None:
 
 def _resolve_cli_config(args: argparse.Namespace) -> RuntimeConfig:
     _load_local_dotenv()
+    cli_env = dict(os.environ)
+    cli_provider = str(getattr(args, "provider", None) or "").strip()
+    cli_model = str(getattr(args, "model", None) or "").strip()
+    cli_base_url = str(getattr(args, "base_url", None) or "").strip()
+    if cli_provider:
+        prev_env_prov = str(cli_env.get("COC_LLM_PROVIDER") or "").strip().lower()
+        if prev_env_prov and cli_provider.lower() != prev_env_prov:
+            cli_env.pop("COC_LLM_BASE_URL", None)
+            cli_env.pop("COC_LLM_MODEL", None)
+        cli_env["COC_LLM_PROVIDER"] = cli_provider
+    if cli_model:
+        cli_env["COC_LLM_MODEL"] = cli_model
+    if cli_base_url:
+        cli_env["COC_LLM_BASE_URL"] = cli_base_url
     tool_args: dict[str, Any] = {
-        "provider": getattr(args, "provider", None),
-        "model": getattr(args, "model", None),
-        "base_url": getattr(args, "base_url", None),
         "profile": getattr(args, "profile", None),
         "enable_web_search": getattr(args, "web_search", None),
         "workspace_root": getattr(args, "workspace_root", None),
         "data_dir": getattr(args, "data_dir", None),
     }
-    return resolve_config(tool_args=tool_args)
+    return resolve_config(env=cli_env, tool_args=tool_args)
 
 
 class _ObservatoryRunController:
