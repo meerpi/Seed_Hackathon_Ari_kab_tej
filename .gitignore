@@ -11,5 +11,8 @@ __pycache__/
 dist/
 build/
 .env
+.impeccable/
+.import_linter_cache/
+pitch-deck/
 SEED Hackathon 2026 Abstract Guide.pdf
 Sample Abstract _ SEED Hackathon 2026.pdf

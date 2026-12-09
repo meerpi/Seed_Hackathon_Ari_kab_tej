@@ -26,13 +26,14 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ResourceNotFoundError, ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from chain_of_command.agents.baseline import SingleAgentBaseline
-from chain_of_command.config import RuntimeConfig, resolve_config
+from chain_of_command.config import RuntimeConfig, detect_profile, resolve_config
 from chain_of_command.contracts import (
     BaselineRunnerProtocol,
     OrchestratorProtocol,
@@ -209,12 +210,21 @@ class ServerRuntimeState:
     def __post_init__(self) -> None:
         self.run_semaphore = asyncio.Semaphore(max(1, self.max_concurrent_runs))
         if not self.stored_overrides:
+            detected_base_profile = detect_profile(
+                self.base_config.endpoint.base_url,
+                self.base_config.endpoint.model,
+                provider=self.base_config.endpoint.provider,
+            )
             self.stored_overrides = {
                 "provider": self.base_config.endpoint.provider,
                 "model": self.base_config.endpoint.model,
                 "api_key": self.base_config.endpoint.api_key,
                 "base_url": self.base_config.endpoint.base_url,
-                "profile": self.base_config.profile.name,
+                "profile": (
+                    self.base_config.profile.name
+                    if self.base_config.profile.name != detected_base_profile
+                    else None
+                ),
                 "enable_web_search": self.base_config.enable_web_search,
                 "web_search_provider": self.base_config.web_search_provider,
                 "workspace_root": (
@@ -994,6 +1004,13 @@ def create_streamable_http_app(
     starlette_app.routes.insert(0, Route("/health", endpoint=_health, methods=["GET", "HEAD"]))
     starlette_app.routes.insert(1, Route("/healthz", endpoint=_health, methods=["GET", "HEAD"]))
     starlette_app.add_middleware(_BYOKHeaderMiddleware, bearer_token=bearer_token)
+    starlette_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["*"],
+        expose_headers=["Mcp-Session-Id", "Mcp-Protocol-Version"],
+    )
     return starlette_app
 
 

@@ -8,7 +8,7 @@
 [![Python 3.11–3.13](https://img.shields.io/badge/Python-3.11%E2%80%933.13-3776AB?style=for-the-badge&logo=python&logoColor=white)](pyproject.toml)
 [![MCP 2.x](https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable%20HTTP-7C3AED?style=for-the-badge)](src/chain_of_command/mcp_server/server.py)
 [![Fault Traps Caught](https://img.shields.io/badge/Fault%20Injection-4%2F4%20Caught%20%7C%200%20Leaks-10B981?style=for-the-badge)](eval/fault_injection/suite.py)
-[![Automated Tests](https://img.shields.io/badge/Pytest-178%20Tests-0EA5E9?style=for-the-badge&logo=pytest&logoColor=white)](tests/)
+[![Pytest](https://img.shields.io/badge/Pytest-189%20Tests-0EA5E9?style=for-the-badge&logo=pytest&logoColor=white)](tests/)
 [![Architecture Contracts](https://img.shields.io/badge/Import--Linter-4%2F4%20Kept-6366F1?style=for-the-badge)](pyproject.toml)
 [![Offline-First](https://img.shields.io/badge/Mode-100%25%20Offline--First-0F172A?style=for-the-badge)](src/chain_of_command/config.py)
 [![Zero Hardcoding](https://img.shields.io/badge/Domains-Zero%20Topic%20Hardcoding-D97706?style=for-the-badge)](src/chain_of_command/agents/constitution.py)
@@ -33,10 +33,6 @@
 </p>
 
 </div>
-
----
-
-> **New teammates (Kabir & Tejas):** Start with [TEAMMATES_README.md](TEAMMATES_README.md) for setup steps, branch conventions, lane ownership, and coding guardrails.
 
 ---
 
@@ -65,7 +61,7 @@
       <sub><b>KV Prefix Reuse</b><br />700–1,200 tok briefs</sub>
     </td>
     <td align="center" width="16.6%">
-      <h3><code>178</code></h3>
+      <h3><code>189</code></h3>
       <sub><b>Automated Tests</b><br />4/4 import contracts</sub>
     </td>
   </tr>
@@ -337,6 +333,8 @@ Chain of Command implements **MCP 2.x** (`stdio` and stateless `Streamable HTTP`
 3. **Runtime stored overrides:** dynamic switching via `configure_model(...)` without restarting
 4. **Environment / `.env` defaults:** `COC_LLM_*`, `COC_PROFILE`, `COC_HTTP_AUTH_TOKEN`, plus `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `OLLAMA_HOST`
 
+Ready-to-paste client configs are also included in [`docs/mcp/mcp-config.http-byok.json`](docs/mcp/mcp-config.http-byok.json), [`docs/mcp/mcp-config.stdio.json`](docs/mcp/mcp-config.stdio.json), and [`.mcp.json`](.mcp.json). When exposing `/mcp` behind a remote host or tunnel (`cloudflared`/`ngrok`), bind with `--host 0.0.0.0` (or pass `--allowed-host <tunnel-host>`).
+
 <details>
 <summary><b>Copy-Paste MCP Client Configurations (Streamable HTTP &amp; Local Stdio)</b></summary>
 
@@ -391,9 +389,9 @@ Chain of Command implements **MCP 2.x** (`stdio` and stateless `Streamable HTTP`
 | **LLM Concurrency** | `1` (zero VRAM KV multiplication) | `6` (continuous batching + APC) | `6` |
 | **Dynamic Suffix Budget** | `700` tokens | `900` tokens | `1,200` tokens |
 | **Stage 3A Deterministic Gate** | 100% Full | 100% Full | 100% Full |
-| **Stage 3B Blind Audit** | Merged 1-call audit per specialist | 3 separate orthogonal auditors | 3 separate orthogonal auditors |
+| **Stage 3B Blind Audit** | Merged 1-call audit per specialist | 3 separate orthogonal auditors | Merged 1-call audit per specialist |
 | **MAKER Micro-Voting** | Off | **On** (high-leverage gates) | Off |
-| **Budget Governor Cap** | `28` calls / `180s` | `80` calls / `300s` | `80` calls / `300s` |
+| **Budget Governor Cap** | `28` calls / `300s` | `80` calls / `300s` | `80` calls / `720s` |
 | **Sandbox RSS / VMem Cap** | `256 MB` / `1,536 MB` | `512 MB` / `2,048 MB` | `512 MB` / `2,048 MB` |
 
 > **One-Click Colab Pro Server:** Open [`notebooks/colab_vllm_server.ipynb`](notebooks/colab_vllm_server.ipynb) (L4 / A100 / H100) to serve `qwen3-8b`, `qwen3-14b`, `qwen2.5-7b`, `phi-4`, `gemma-3-12b`, or `gpt-oss-20b` via `vllm` + `--enable-prefix-caching` behind a `cloudflared` tunnel, and paste the printed `/v1` URL into `configure_model(...)` or `--base-url`.
@@ -424,13 +422,13 @@ Each world runs in an isolated temporary clone of its workspace fixtures so Team
 | `world5_supply_chain` | Operations Research & Multi-Depot Cold-Chain Optimization | — |
 
 ### Enforced CI & Architectural Contracts (`.github/workflows/ci.yml`)
-Every commit is verified across 5 automated gates — including **4 `import-linter` contracts** across **88 files / 330 dependencies** (forbidding host-process `sympy`/`z3` imports, protecting the frozen spine, isolating the read-only Observatory layer, and isolating the `tools/` sandbox layer):
+Every commit is verified across 5 automated gates — including **4 `import-linter` contracts** across **88 files / 339 dependencies** (forbidding host-process `sympy`/`z3` imports, protecting the frozen spine, isolating the read-only Observatory layer, and isolating the `tools/` sandbox layer):
 ```bash
 uv run ruff check .         # All checks passed
 uv run ruff format --check .
 uv run basedpyright         # 0 errors, 0 warnings, 0 notes
 uv run lint-imports         # Contracts: 4 kept, 0 broken
-uv run pytest -v            # 178 unit, integration, MCP & Observatory tests
+uv run pytest -v            # 189 unit, integration, MCP & Observatory tests
 ```
 
 ---
@@ -455,7 +453,7 @@ Seed_Hackathon_Ari_kab_tej/
 │   └── eval/                  # Symmetric post-hoc prose analyzer & randomized blind A/B comparator
 ├── eval/                      # 4-case fault-injection suite + 5-world benchmark prompts & isolated fixtures
 ├── notebooks/                 # One-click Colab Pro vLLM + APC + cloudflared notebook
-├── tests/                     # 178 unit, integration, contract, MCP protocol, and Observatory tests
+├── tests/                     # 189 unit, integration, contract, MCP protocol, and Observatory tests
 ├── docs/                      # Architecture assets, System Design Spec, 13-Task Plan, Team Workflow
 └── Dockerfile & docker-compose.yml
 ```
@@ -474,7 +472,6 @@ Seed_Hackathon_Ari_kab_tej/
 - **Submission Abstract:** [abstract.md](abstract.md) ([PDF](abstract.pdf))
 - **System Design Specification:** [docs/superpowers/specs/2026-11-24-chain-of-command-design.md](docs/superpowers/specs/2026-11-24-chain-of-command-design.md)
 - **Implementation Plan (13 Tasks):** [docs/superpowers/plans/2026-12-01-chain-of-command.md](docs/superpowers/plans/2026-12-01-chain-of-command.md)
-- **Product & Design Specs:** [PRODUCT.md](PRODUCT.md) · [DESIGN.md](DESIGN.md)
 - **Teammate Workflow & Guardrails:** [TEAMMATES_README.md](TEAMMATES_README.md) · [docs/TEAM_WORKFLOW.md](docs/TEAM_WORKFLOW.md) · [AGENTS.md](AGENTS.md)
 
 ---

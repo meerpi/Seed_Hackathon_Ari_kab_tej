@@ -1133,3 +1133,100 @@ async def test_paas_port_allowed_hosts_health_and_12_concurrent_runs_load(
                 assert len(store.list_messages(rid)) == 1
     finally:
         store.close()
+
+
+def test_http_byok_profile_autodetect_and_cors_preflight(tmp_path: Path) -> None:
+    """BYOK callers auto-detect low_mem/slm unless server pinned a profile; /mcp supports CORS."""
+    from starlette.testclient import TestClient
+
+    from chain_of_command.mcp_server.server import _HTTP_BYOK_HEADERS, ServerRuntimeState
+
+    store = RunStore(tmp_path / "byok_profile.db")
+    try:
+        base_cfg = resolve_config(env={})
+        assert base_cfg.profile.name == "standard"
+        state = ServerRuntimeState(base_config=base_cfg, store=store, env={})
+
+        tok_ollama = _HTTP_BYOK_HEADERS.set(
+            {
+                "x-llm-provider": "ollama",
+                "x-llm-model": "qwen2.5:7b-instruct",
+                "x-llm-base-url": "http://127.0.0.1:11434",
+            }
+        )
+        try:
+            assert state.resolve_request_config().profile.name == "low_mem"
+        finally:
+            _HTTP_BYOK_HEADERS.reset(tok_ollama)
+
+        tok_slm = _HTTP_BYOK_HEADERS.set(
+            {
+                "x-llm-provider": "openai",
+                "x-llm-model": "qwen/qwen3-8b",
+                "x-llm-base-url": "https://demo.trycloudflare.com/v1",
+                "x-llm-api-key": "sk-test",
+            }
+        )
+        try:
+            assert state.resolve_request_config().profile.name == "slm"
+        finally:
+            _HTTP_BYOK_HEADERS.reset(tok_slm)
+
+        tok_explicit = _HTTP_BYOK_HEADERS.set(
+            {
+                "x-llm-provider": "openai",
+                "x-llm-model": "gpt-4.1-mini",
+                "x-llm-api-key": "sk-test",
+                "x-llm-profile": "low_mem",
+            }
+        )
+        try:
+            assert state.resolve_request_config().profile.name == "low_mem"
+        finally:
+            _HTTP_BYOK_HEADERS.reset(tok_explicit)
+
+        pinned_cfg = resolve_config(env={}, tool_args={"profile": "low_mem"})
+        pinned_state = ServerRuntimeState(base_config=pinned_cfg, store=store, env={})
+        tok_pinned = _HTTP_BYOK_HEADERS.set(
+            {
+                "x-llm-provider": "openai",
+                "x-llm-model": "gpt-4.1-mini",
+                "x-llm-api-key": "sk-test",
+            }
+        )
+        try:
+            assert pinned_state.resolve_request_config().profile.name == "low_mem"
+        finally:
+            _HTTP_BYOK_HEADERS.reset(tok_pinned)
+
+        mcp, _ = create_mcp_server(base_cfg, store, env={})
+        app = create_streamable_http_app(
+            mcp,
+            host="0.0.0.0",
+            stateless_http=True,
+            bearer_token="secret-tok",
+        )
+        with TestClient(app) as tc:
+            opt = tc.options(
+                "/mcp",
+                headers={
+                    "Origin": "http://localhost:6274",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": (
+                        "content-type, authorization, x-llm-provider, x-llm-model, x-llm-api-key"
+                    ),
+                },
+            )
+            assert opt.status_code == 200
+            assert opt.headers.get("access-control-allow-origin") == "*"
+            allow_headers = (opt.headers.get("access-control-allow-headers") or "").lower()
+            assert "x-llm-api-key" in allow_headers
+            assert "authorization" in allow_headers
+
+            unauth_post = tc.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            )
+            assert unauth_post.status_code == 401
+    finally:
+        store.close()
