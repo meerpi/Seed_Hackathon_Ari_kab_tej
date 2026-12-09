@@ -229,6 +229,38 @@ def _load_local_dotenv() -> None:
         return
 
 
+def _parse_flag_bool(value: Any, *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if not lowered:
+            return default
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off"}:
+            return False
+        raise ValueError(f"Invalid boolean flag value: {value!r}")
+    return bool(value)
+
+
+def _infer_cli_env_provider(env_map: Mapping[str, str]) -> str:
+    explicit = str(env_map.get("COC_LLM_PROVIDER") or "").strip().lower()
+    if explicit:
+        return explicit
+    if env_map.get("ANTHROPIC_API_KEY"):
+        return "anthropic"
+    if env_map.get("GEMINI_API_KEY"):
+        return "gemini"
+    if env_map.get("OPENROUTER_API_KEY"):
+        return "openrouter"
+    if env_map.get("OLLAMA_HOST"):
+        return "ollama"
+    return "openai"
+
+
 def _resolve_cli_config(args: argparse.Namespace) -> RuntimeConfig:
     _load_local_dotenv()
     cli_env = dict(os.environ)
@@ -236,8 +268,8 @@ def _resolve_cli_config(args: argparse.Namespace) -> RuntimeConfig:
     cli_model = str(getattr(args, "model", None) or "").strip()
     cli_base_url = str(getattr(args, "base_url", None) or "").strip()
     if cli_provider:
-        prev_env_prov = str(cli_env.get("COC_LLM_PROVIDER") or "").strip().lower()
-        if prev_env_prov and cli_provider.lower() != prev_env_prov:
+        prev_env_prov = _infer_cli_env_provider(cli_env)
+        if cli_provider.lower() != prev_env_prov:
             cli_env.pop("COC_LLM_BASE_URL", None)
             cli_env.pop("COC_LLM_MODEL", None)
         cli_env["COC_LLM_PROVIDER"] = cli_provider
@@ -264,6 +296,7 @@ class _ObservatoryRunController:
         *,
         external_tasks: Mapping[str, asyncio.Task[Any]] | None = None,
         cancel_timeout_sec: float = 2.0,
+        run_semaphore: asyncio.Semaphore | None = None,
     ) -> None:
         self._base_config = base_config
         self._store = store
@@ -272,7 +305,7 @@ class _ObservatoryRunController:
         self._cancel_timeout_sec = cancel_timeout_sec
         self._max_concurrent_runs = _env_int("COC_MAX_CONCURRENT_RUNS", 12)
         self._max_queued_runs = _env_int("COC_MAX_QUEUED_RUNS", 64)
-        self._run_semaphore = asyncio.Semaphore(self._max_concurrent_runs)
+        self._run_semaphore = run_semaphore or asyncio.Semaphore(self._max_concurrent_runs)
 
     def runtime_defaults(self) -> dict[str, Any]:
         env_key_map = {
@@ -322,22 +355,42 @@ class _ObservatoryRunController:
         workspace_path: str | None,
         resolved_cfg: RuntimeConfig,
     ) -> Path | None:
+        ws_str = str(workspace_path or "").strip()
+        if self._base_config.workspace_root is None and ws_str:
+            raise PermissionError(
+                "Workspace file access is disabled unless --workspace-root is configured."
+            )
+        effective_ws: str | None = ws_str or None
+        if effective_ws and self._base_config.workspace_root is not None:
+            cand = Path(effective_ws)
+            if not cand.is_absolute():
+                effective_ws = str(self._base_config.workspace_root / cand)
         return resolve_jailed_workspace_path(
-            workspace_path,
+            effective_ws,
             self._base_config.workspace_root,
             resolved_cfg.workspace_root,
         )
 
     def _resolve_launch_config(self, payload: dict[str, Any]) -> RuntimeConfig:
-        provider = str(payload.get("provider") or "").strip() or self._base_config.endpoint.provider
+        provider = (
+            str(payload.get("provider") or "").strip().lower()
+            or self._base_config.endpoint.provider
+        )
         model_raw = str(payload.get("model") or "").strip()
-        same_provider = provider == self._base_config.endpoint.provider
+        same_provider = provider == self._base_config.endpoint.provider.lower()
+        same_model = not model_raw or model_raw == self._base_config.endpoint.model
+        raw_profile = str(payload.get("profile") or "").strip()
+        effective_profile: str | None = (
+            raw_profile
+            if raw_profile
+            else (self._base_config.profile.name if same_provider and same_model else None)
+        )
         tool_args: dict[str, Any] = {
             "provider": provider,
             "model": model_raw or (self._base_config.endpoint.model if same_provider else None),
             "base_url": self._base_config.endpoint.base_url if same_provider else None,
-            "profile": str(payload.get("profile") or "").strip() or self._base_config.profile.name,
-            "enable_web_search": bool(payload.get("enable_web_search", False)),
+            "profile": effective_profile,
+            "enable_web_search": _parse_flag_bool(payload.get("enable_web_search"), default=False),
             "workspace_root": (
                 str(self._base_config.workspace_root)
                 if self._base_config.workspace_root is not None
@@ -514,7 +567,11 @@ class _ObservatoryRunController:
     async def launch(self, payload: dict[str, Any]) -> dict[str, Any]:
         prompt = str(payload["prompt"]).strip()
         mode = str(payload.get("mode") or "team").strip().lower()
-        apply_patches = False if mode == "ab_pair" else bool(payload.get("apply_patches", True))
+        apply_patches = (
+            False
+            if mode == "ab_pair"
+            else _parse_flag_bool(payload.get("apply_patches"), default=True)
+        )
         raw_ws = str(payload.get("workspace_path") or "").strip() or None
 
         cfg = self._resolve_launch_config(payload)
@@ -617,25 +674,39 @@ async def _serve_async(args: argparse.Namespace) -> int:
     cfg = _resolve_cli_config(args)
     store = RunStore(cfg.data_dir / "coc.db")
     mcp, mcp_state = create_mcp_server(cfg, store)
-    controller = _ObservatoryRunController(cfg, store, external_tasks=mcp_state.tasks)
+    controller = _ObservatoryRunController(
+        cfg,
+        store,
+        external_tasks=mcp_state.tasks,
+        run_semaphore=getattr(mcp_state, "run_semaphore", None),
+    )
     try:
         tasks: list[asyncio.Task[Any]] = []
 
         allowed_hosts = _merge_allowed_hosts(args.allowed_hosts)
+        auth_token = (
+            getattr(args, "auth_token", None) or os.environ.get("COC_HTTP_AUTH_TOKEN") or None
+        )
         if args.ui_port is not None:
+            ui_host = getattr(args, "ui_host", None) or "127.0.0.1"
+            ui_exposed = ui_host not in {"127.0.0.1", "localhost", "::1"} or bool(allowed_hosts)
+            allow_unauth_mut = os.environ.get("COC_OBSERVATORY_ALLOW_UNAUTH_MUTATIONS") == "1"
+            ui_read_only = ui_exposed and auth_token is None and not allow_unauth_mut
             obs_app = create_observatory_app(
                 store,
                 comparator=SymmetricComparator(),
-                run_launcher=controller.launch,
-                run_canceller=controller.cancel,
+                run_launcher=None if ui_read_only else controller.launch,
+                run_canceller=None if ui_read_only else controller.cancel,
                 runtime_defaults=controller.runtime_defaults(),
                 allowed_hosts=allowed_hosts,
+                bearer_token=auth_token if ui_exposed else None,
+                allow_delete=not ui_read_only,
             )
             # In stdio mode, stdout carries MCP JSON-RPC frames — silence uvicorn stdout noise.
             is_stdio = args.transport == "stdio"
             ui_config = uvicorn.Config(
                 obs_app,
-                host=getattr(args, "ui_host", None) or "127.0.0.1",
+                host=ui_host,
                 port=args.ui_port,
                 timeout_graceful_shutdown=3,
                 log_level="warning" if is_stdio else "info",
@@ -661,7 +732,6 @@ async def _serve_async(args: argparse.Namespace) -> int:
         if args.transport == "stdio":
             tasks.append(asyncio.create_task(mcp.run_stdio_async(), name="coc-mcp-stdio"))
         else:
-            auth_token = args.auth_token or os.environ.get("COC_HTTP_AUTH_TOKEN") or None
             http_app = create_streamable_http_app(
                 mcp,
                 host=args.host,
@@ -736,13 +806,20 @@ async def _ui_async(args: argparse.Namespace) -> int:
     store = RunStore(cfg.data_dir / "coc.db")
     controller = _ObservatoryRunController(cfg, store)
     try:
+        allowed_hosts = _merge_allowed_hosts(args.allowed_hosts)
+        auth_token = os.environ.get("COC_HTTP_AUTH_TOKEN") or None
+        ui_exposed = args.host not in {"127.0.0.1", "localhost", "::1"} or bool(allowed_hosts)
+        allow_unauth_mut = os.environ.get("COC_OBSERVATORY_ALLOW_UNAUTH_MUTATIONS") == "1"
+        ui_read_only = ui_exposed and auth_token is None and not allow_unauth_mut
         app = create_observatory_app(
             store,
             comparator=SymmetricComparator(),
-            run_launcher=controller.launch,
-            run_canceller=controller.cancel,
+            run_launcher=None if ui_read_only else controller.launch,
+            run_canceller=None if ui_read_only else controller.cancel,
             runtime_defaults=controller.runtime_defaults(),
-            allowed_hosts=_merge_allowed_hosts(args.allowed_hosts),
+            allowed_hosts=allowed_hosts,
+            bearer_token=auth_token if ui_exposed else None,
+            allow_delete=not ui_read_only,
         )
         server = uvicorn.Server(
             uvicorn.Config(
@@ -768,8 +845,8 @@ def _build_eval_subconfig(
 ) -> Any | None:
     if not model:
         return None
-    target_provider = provider or base_cfg.endpoint.provider
-    same_provider = target_provider == base_cfg.endpoint.provider
+    target_provider = (provider or base_cfg.endpoint.provider).strip().lower()
+    same_provider = target_provider == base_cfg.endpoint.provider.lower()
     effective_base_url = (
         base_url
         if base_url is not None

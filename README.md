@@ -8,7 +8,7 @@
 [![Python 3.11–3.13](https://img.shields.io/badge/Python-3.11%E2%80%933.13-3776AB?style=for-the-badge&logo=python&logoColor=white)](pyproject.toml)
 [![MCP 2.x](https://img.shields.io/badge/MCP-stdio%20%2B%20Streamable%20HTTP-7C3AED?style=for-the-badge)](src/chain_of_command/mcp_server/server.py)
 [![Fault Traps Caught](https://img.shields.io/badge/Fault%20Injection-4%2F4%20Caught%20%7C%200%20Leaks-10B981?style=for-the-badge)](eval/fault_injection/suite.py)
-[![Pytest](https://img.shields.io/badge/Pytest-189%20Tests-0EA5E9?style=for-the-badge&logo=pytest&logoColor=white)](tests/)
+[![Pytest](https://img.shields.io/badge/Pytest-198%20Tests-0EA5E9?style=for-the-badge&logo=pytest&logoColor=white)](tests/)
 [![Architecture Contracts](https://img.shields.io/badge/Import--Linter-4%2F4%20Kept-6366F1?style=for-the-badge)](pyproject.toml)
 [![Offline-First](https://img.shields.io/badge/Mode-100%25%20Offline--First-0F172A?style=for-the-badge)](src/chain_of_command/config.py)
 [![Zero Hardcoding](https://img.shields.io/badge/Domains-Zero%20Topic%20Hardcoding-D97706?style=for-the-badge)](src/chain_of_command/agents/constitution.py)
@@ -61,7 +61,7 @@
       <sub><b>KV Prefix Reuse</b><br />700–1,200 tok briefs</sub>
     </td>
     <td align="center" width="16.6%">
-      <h3><code>189</code></h3>
+      <h3><code>198</code></h3>
       <sub><b>Automated Tests</b><br />4/4 import contracts</sub>
     </td>
   </tr>
@@ -422,13 +422,13 @@ Each world runs in an isolated temporary clone of its workspace fixtures so Team
 | `world5_supply_chain` | Operations Research & Multi-Depot Cold-Chain Optimization | — |
 
 ### Enforced CI & Architectural Contracts (`.github/workflows/ci.yml`)
-Every commit is verified across 5 automated gates — including **4 `import-linter` contracts** across **88 files / 339 dependencies** (forbidding host-process `sympy`/`z3` imports, protecting the frozen spine, isolating the read-only Observatory layer, and isolating the `tools/` sandbox layer):
+Every commit is verified across 5 automated gates — including **4 `import-linter` contracts** across **88 files / 347 dependencies** (forbidding host-process `sympy`/`z3` imports, protecting the frozen spine, isolating the read-only Observatory layer, and isolating the `tools/` sandbox layer):
 ```bash
 uv run ruff check .         # All checks passed
 uv run ruff format --check .
 uv run basedpyright         # 0 errors, 0 warnings, 0 notes
 uv run lint-imports         # Contracts: 4 kept, 0 broken
-uv run pytest -v            # 189 unit, integration, MCP & Observatory tests
+uv run pytest -v            # 198 unit, integration, MCP & Observatory tests
 ```
 
 ---
@@ -453,7 +453,7 @@ Seed_Hackathon_Ari_kab_tej/
 │   └── eval/                  # Symmetric post-hoc prose analyzer & randomized blind A/B comparator
 ├── eval/                      # 4-case fault-injection suite + 5-world benchmark prompts & isolated fixtures
 ├── notebooks/                 # One-click Colab Pro vLLM + APC + cloudflared notebook
-├── tests/                     # 189 unit, integration, contract, MCP protocol, and Observatory tests
+├── tests/                     # 198 unit, integration, contract, MCP protocol, and Observatory tests
 ├── docs/                      # Architecture assets, System Design Spec, 13-Task Plan, Team Workflow
 └── Dockerfile & docker-compose.yml
 ```

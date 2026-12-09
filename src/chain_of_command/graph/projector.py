@@ -238,6 +238,7 @@ class PromptProjector:
         ]
         if peers:
             role_parts.append(f"Peer Specialists: {', '.join(peers)}")
+        max_chars = suffix_budget_tokens * 4
         if task.owner_globs:
             role_parts.append(f"Editable Globs: {', '.join(task.owner_globs)}")
         if task.verification_checklist:
@@ -252,11 +253,23 @@ class PromptProjector:
             own_node_ids.update(n.id for n in coll if n.owner_agent == task.assigned_agent)
 
         constraint_ids = {k.id for k in snapshot.constraints}
-        ticket_lines = [
-            f"[{t.defect_class.value}] target={t.target_node_id}: {t.concrete_evidence} | Fix: {t.required_fix}"
-            for t in snapshot.rejections
-            if t.target_node_id in {task.task_id, *own_node_ids, *constraint_ids}
-        ]
+        seen_tickets: set[tuple[str, str]] = set()
+        ticket_lines: list[str] = []
+        for t in reversed(snapshot.rejections):
+            if t.target_node_id not in {task.task_id, *own_node_ids, *constraint_ids}:
+                continue
+            t_key = (t.target_node_id, t.defect_class.value)
+            if t_key in seen_tickets:
+                continue
+            seen_tickets.add(t_key)
+            ticket_lines.append(
+                f"[{t.defect_class.value}] target={t.target_node_id}: {t.concrete_evidence} | Fix: {t.required_fix}"
+            )
+
+        if ticket_lines:
+            header_cap = max(400, int(max_chars * 0.55))
+            if len(role_header) > header_cap:
+                role_header = role_header[: header_cap - 16].rstrip() + "\n... [header capped]"
 
         constraint_lines = [
             f"@{k.id}: {k.description} [{k.expression_py}]"
@@ -415,7 +428,7 @@ class PromptProjector:
                 lines.append(formatted)
 
         for patch in snapshot.patches:
-            excerpt = patch.new_content[:1500]
+            excerpt = patch.new_content[:4000]
             lines.append(
                 f"STAGED_PATCH {patch.patch_id} (ACTIVE PROPOSED FILE STATE for path={patch.relative_path}) "
                 f"path={patch.relative_path}: {excerpt}"

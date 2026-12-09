@@ -839,3 +839,92 @@ def test_web_client_trust_env_false_sandbox_ast_workspace_and_shared_jail(
     assert resolve_jailed_workspace_path(str(sub), root) == sub
     with pytest.raises(PermissionError):
         resolve_jailed_workspace_path(str(tmp_path), root)
+
+
+@pytest.mark.asyncio
+async def test_audit_hardening_sandbox_workspace_and_web_guards(tmp_path: Path) -> None:
+    """Verify sandbox resource/dir_fd blocks & output cap, workspace shadow restore & ReDoS/size cap, and web guards."""
+    import asyncio
+    from unittest.mock import patch
+
+    from chain_of_command.graph.scadg import SCADGEngine
+    from chain_of_command.tools.sandbox import PythonSandbox
+    from chain_of_command.tools.web_search import WebTools
+    from chain_of_command.tools.workspace import WorkspaceTools
+
+    scadg = SCADGEngine("run_audit_tools")
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    try:
+        # 1. resource module and os.open dir_fd escapes blocked inside sandbox.
+        _, res_mod = await sbx.execute("import resource", scadg, "spec_1")
+        assert not res_mod.ok
+
+        _, res_dirfd = await sbx.execute(
+            "import os\nos.open('.', os.O_RDONLY, dir_fd=0)",
+            scadg,
+            "spec_1",
+        )
+        assert not res_dirfd.ok
+
+        # 2. >2 MiB stdout is bounded cleanly without unbounded buffering.
+        _, res_big = await sbx.execute("print('A' * (3 * 1024 * 1024))", scadg, "spec_1")
+        assert not res_big.ok
+        assert "2 MiB" in (res_big.error or "")
+        assert len(res_big.stdout.encode("utf-8")) <= 2 * 1024 * 1024 + 512
+    finally:
+        sbx.cleanup_all()
+
+    # 3. WorkspaceTools cross-agent shadow restore, read size cap, and ReDoS guard.
+    ws_dir = tmp_path / "ws_tools_guard"
+    ws_dir.mkdir()
+    (ws_dir / "big.txt").write_bytes(b"x" * (6 * 1024 * 1024))
+    (ws_dir / "code.py").write_text("alpha = 1\nbeta = 2\n", encoding="utf-8")
+    ws = WorkspaceTools(
+        ws_dir,
+        scadg,
+        owner_globs={"spec_1": ["**/*.py"], "spec_2": ["code.py"]},
+        run_id="run_audit_tools",
+    )
+    ws.stage_file_edit("spec_1", "code.py", "alpha = 10\n")
+    ws.stage_file_edit("spec_2", "code.py", "alpha = 20\n")
+    ws.restore_agent_staged_patches("spec_2", [])
+    assert [p.new_content for p in ws.staged_patches] == ["alpha = 10\n"]
+
+    with pytest.raises(ValueError, match="exceeds"):
+        ws.read_file("big.txt")
+
+    (ws_dir / "redos.txt").write_text("a" * 35 + "!\n(a+)+$\n", encoding="utf-8")
+    redos_hits = ws.search_files(r"(a+)+$")
+    assert redos_hits == ["redos.txt:2:(a+)+$"]
+
+    # 4. WebTools empty DNS resolution and null/non-dict search JSON are handled safely.
+    web = WebTools(enabled=True, provider="brave", api_key="brave-test")
+    with (
+        patch("chain_of_command.tools.web_search.socket.getaddrinfo", return_value=[]),
+        pytest.raises(PermissionError),
+    ):
+        await web.web_fetch("https://example.com/doc", scadg)
+
+    class _StreamResp:
+        status_code = 200
+        encoding = "utf-8"
+        headers: dict[str, str] = {"content-type": "application/json"}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_bytes(self, _chunk_size: int = 8192) -> Any:
+            yield b"null"
+
+        async def __aenter__(self) -> _StreamResp:
+            return self
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    with patch("chain_of_command.tools.web_search.httpx.AsyncClient") as mock_cli:
+        mock_cli.return_value.__aenter__.return_value.stream = lambda *_a, **_kw: _StreamResp()
+        ev, summary = await web.web_search("test query", scadg)
+        assert ev.verified
+        assert summary
+    await asyncio.sleep(0)

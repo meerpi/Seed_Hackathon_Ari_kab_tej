@@ -8,6 +8,8 @@ accepts optional dependency-injected `run_launcher` / `run_canceller` callbacks 
 from __future__ import annotations
 
 import asyncio
+import hmac
+import inspect
 import ipaddress
 import json
 import random
@@ -21,6 +23,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from chain_of_command.contracts import ComparatorProtocol, RunStoreProtocol
 from chain_of_command.graph.models import ComparisonReport, GraphSnapshot, ProseAuditMetrics
@@ -28,6 +31,7 @@ from chain_of_command.observatory._shared import (
     ASSUMPTION_MARKER_RE,
     GAP_MARKER_RE,
     LightweightProseMatcher,
+    build_anonymized_pair,
     build_patch_diffs,
     compute_prompt_hash,
     extract_prompt_preview,
@@ -35,7 +39,6 @@ from chain_of_command.observatory._shared import (
     read_final_answer,
     read_store_events,
     read_store_prompt,
-    scrub_blind_output,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -54,6 +57,35 @@ _FAVICON_SVG = (
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _LOCAL_HOSTS: frozenset[str] = _LOOPBACK_HOSTS | {"testserver"}
 _MAX_LAUNCH_PROMPT_CHARS = 100_000
+_MAX_SSE_STREAMS = 64
+
+
+class _ObservatoryBearerAuthMiddleware:
+    """Protect Observatory `/api/*` endpoints when a Bearer token is configured."""
+
+    def __init__(self, app: ASGIApp, bearer_token: str) -> None:
+        self.app = app
+        self._expected = f"Bearer {bearer_token}"
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+        method = str(scope.get("method") or "GET").upper()
+        if path.startswith("/api/") and not (
+            method in {"GET", "HEAD"} and path in {"/api/health", "/api/healthz"}
+        ):
+            auth_header = ""
+            for raw_key, raw_val in scope.get("headers", ()):
+                if raw_key.decode("latin-1").strip().lower() == "authorization":
+                    auth_header = raw_val.decode("latin-1").strip()
+                    break
+            if not auth_header or not hmac.compare_digest(auth_header, self._expected):
+                resp = JSONResponse({"error": "Unauthorized"}, status_code=401)
+                await resp(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
 def _is_trusted_proxy_ip(client_host: str) -> bool:
@@ -200,6 +232,7 @@ class _ReadOnlyFallbackComparator:
         output_tokens: int = 0,
         latency_sec: float = 0.0,
         applied_patches_count: int = 0,
+        url_evidence_texts: list[str] | None = None,
     ) -> ProseAuditMetrics:
         stats = self._matcher.analyze_prose(
             prompt,
@@ -211,6 +244,7 @@ class _ReadOnlyFallbackComparator:
             output_tokens=output_tokens,
             latency_sec=latency_sec,
             applied_patches_count=applied_patches_count,
+            url_evidence_texts=url_evidence_texts,
         )
         return ProseAuditMetrics(
             **stats,
@@ -234,6 +268,7 @@ class _ReadOnlyFallbackComparator:
             prompt = read_store_prompt(store, rid, events, snap)
             answer = read_final_answer(events)
             ev_texts = extract_verified_evidence_texts(snap)
+            url_texts = extract_verified_evidence_texts(snap, include_sandbox=False)
             latency = _compute_latency(status)
             patches = sum(1 for p in snap.patches if p.applied) if snap else 0
             metrics.append(
@@ -247,6 +282,7 @@ class _ReadOnlyFallbackComparator:
                     output_tokens=status.output_tokens,
                     latency_sec=round(latency, 4),
                     applied_patches_count=patches,
+                    url_evidence_texts=url_texts,
                 )
             )
         return ComparisonReport(team=metrics[0], baseline=metrics[1])
@@ -260,12 +296,16 @@ def create_observatory_app(
     run_canceller: RunCanceller | None = None,
     runtime_defaults: dict[str, Any] | None = None,
     allowed_hosts: Sequence[str] | None = None,
+    bearer_token: str | None = None,
+    allow_delete: bool = True,
 ) -> Starlette:
     """Create the Starlette Observatory API + SSE + static UI application."""
     comp = comparator or _ReadOnlyFallbackComparator()
     defaults = dict(runtime_defaults or {})
     extra_allowed_hosts = _normalize_allowed_hosts(allowed_hosts)
     sys_rng = random.SystemRandom()
+    active_sse_streams = 0
+    supports_url_evidence = "url_evidence_texts" in inspect.signature(comp.analyze_prose).parameters
 
     def _check_host(request: Request) -> JSONResponse | None:
         parsed = _parse_request_host_and_scheme(request, allowed_hosts=extra_allowed_hosts)
@@ -294,11 +334,15 @@ def create_observatory_app(
     async def health(_request: Request) -> Response:
         return JSONResponse({"status": "ok"})
 
-    async def capabilities(_request: Request) -> Response:
+    async def capabilities(request: Request) -> Response:
+        err = _check_host(request)
+        if err is not None:
+            return err
         return JSONResponse(
             {
                 "can_launch": run_launcher is not None,
                 "can_cancel": run_canceller is not None,
+                "can_delete": allow_delete,
                 "defaults": defaults,
             }
         )
@@ -346,6 +390,11 @@ def create_observatory_app(
         if final_answer:
             ev_texts = extract_verified_evidence_texts(resolved_snap)
             applied_patches_count = sum(1 for p in resolved_snap.patches if p.applied)
+            extra_kwargs: dict[str, Any] = {}
+            if supports_url_evidence:
+                extra_kwargs["url_evidence_texts"] = extract_verified_evidence_texts(
+                    resolved_snap, include_sandbox=False
+                )
             audit_metrics = comp.analyze_prose(
                 prompt,
                 final_answer,
@@ -356,6 +405,7 @@ def create_observatory_app(
                 output_tokens=status.output_tokens if status is not None else 0,
                 latency_sec=latency_sec,
                 applied_patches_count=applied_patches_count,
+                **extra_kwargs,
             )
             prose_audit = audit_metrics.model_dump(mode="json")
 
@@ -466,6 +516,11 @@ def create_observatory_app(
         guard = _check_mutation_request(request, allowed_hosts=extra_allowed_hosts)
         if guard is not None:
             return guard
+        if not allow_delete:
+            return JSONResponse(
+                {"error": "Run deletion is disabled in read-only mode."},
+                status_code=403,
+            )
         run_id = str(request.path_params["run_id"])
         status = store.get_run_status(run_id)
         snapshot = store.load_graph_snapshot(run_id)
@@ -510,9 +565,15 @@ def create_observatory_app(
         return JSONResponse({"run_id": run_id, "deleted": deleted}, status_code=200)
 
     async def stream_run(request: Request) -> Response:
+        nonlocal active_sse_streams
         err = _check_host(request)
         if err is not None:
             return err
+        if active_sse_streams >= _MAX_SSE_STREAMS:
+            return JSONResponse(
+                {"error": "Too many concurrent SSE streams."},
+                status_code=429,
+            )
         run_id = str(request.path_params["run_id"])
         if store.get_run_status(run_id) is None and store.load_graph_snapshot(run_id) is None:
             return JSONResponse({"error": f"Run '{run_id}' not found"}, status_code=404)
@@ -521,7 +582,10 @@ def create_observatory_app(
         max_events_raw = request.query_params.get("max_events")
         max_events = int(max_events_raw) if max_events_raw and max_events_raw.isdigit() else None
 
+        active_sse_streams += 1
+
         async def _event_stream() -> AsyncIterator[bytes]:
+            nonlocal active_sse_streams
             sent_count = 0
             queue: asyncio.Queue[dict[str, Any]] | None = None
             try:
@@ -554,6 +618,23 @@ def create_observatory_app(
                     try:
                         event = await asyncio.wait_for(queue.get(), timeout=10.0)
                     except TimeoutError:
+                        latest_status = await asyncio.to_thread(store.get_run_status, run_id)
+                        if latest_status is None:
+                            break
+                        if str(latest_status.state).upper() in _TERMINAL_STATES:
+                            latest_snap = await asyncio.to_thread(store.load_graph_snapshot, run_id)
+                            final_sync = {
+                                "type": "snapshot_sync",
+                                "payload": {
+                                    "run_id": run_id,
+                                    "status": latest_status.model_dump(mode="json"),
+                                    "snapshot_version": (
+                                        latest_snap.version if latest_snap is not None else 0
+                                    ),
+                                },
+                            }
+                            yield f"event: snapshot_sync\ndata: {json.dumps(final_sync)}\n\n".encode()
+                            break
                         yield b": keepalive\n\n"
                         continue
 
@@ -571,6 +652,7 @@ def create_observatory_app(
             except asyncio.CancelledError:
                 return
             finally:
+                active_sse_streams = max(0, active_sse_streams - 1)
                 if queue is not None:
                     unsub = getattr(store, "unsubscribe", None)
                     if callable(unsub):
@@ -626,16 +708,12 @@ def create_observatory_app(
             and compute_prompt_hash(team_prompt) == compute_prompt_hash(base_prompt)
         )
 
-        team_text = scrub_blind_output(read_final_answer(team_events))
-        base_text = scrub_blind_output(read_final_answer(base_events))
-
-        rng = random.Random(seed)
-        if rng.random() < 0.5:
-            label_mapping = {"A": "team", "B": "baseline"}
-            responses = {"A": team_text, "B": base_text}
-        else:
-            label_mapping = {"A": "baseline", "B": "team"}
-            responses = {"A": base_text, "B": team_text}
+        label_mapping, shown_a, shown_b = build_anonymized_pair(
+            read_final_answer(team_events),
+            read_final_answer(base_events),
+            seed=seed,
+        )
+        responses = {"A": shown_a, "B": shown_b}
 
         report_with_map = report.model_copy(update={"label_mapping": label_mapping})
         return JSONResponse(
@@ -667,7 +745,10 @@ def create_observatory_app(
     if STATIC_DIR.exists():
         routes.append(Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"))
 
-    return Starlette(routes=routes)
+    app = Starlette(routes=routes)
+    if bearer_token is not None:
+        app.add_middleware(_ObservatoryBearerAuthMiddleware, bearer_token=bearer_token)
+    return app
 
 
 __all__ = ["STATIC_DIR", "RunCanceller", "RunLauncher", "create_observatory_app"]

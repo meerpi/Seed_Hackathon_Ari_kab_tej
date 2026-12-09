@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 
 import pytest
 
@@ -302,5 +303,33 @@ async def test_receive_zero_timeout_drains_queued_messages_immediately() -> None
             got = await bus.receive("spec_2", timeout=0.0)
             assert got is not None and got.msg_id == "m_zero"
             assert await bus.receive("spec_2", timeout=0.0) is None
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_audit_hardening_bus_refcount_wait_and_pair_count_precheck(tmp_path: Path) -> None:
+    """Verify wait-for edge refcounts survive partial waiter exit and rejected sends do not burn pair quota."""
+    store = RunStore(tmp_path / "bus_ref.db")
+    try:
+        scadg = SCADGEngine("run_bus_ref", store=store)
+        bus = MessageBus("run_bus_ref", store, scadg=scadg, max_pair_exchanges=2)
+        bus.register("spec_1")
+        bus.register("spec_2")
+        bus.register("spec_3")
+
+        # 1. Valid send increments pair count; exited/unregistered send returns False without burning quota.
+        assert await bus.send(_env(msg_id="m1", run_id="run_bus_ref", payload="first")) is True
+        bus.mark_exited("spec_2")
+        assert await bus.send(_env(msg_id="m2", run_id="run_bus_ref", payload="second")) is False
+        assert bus._pair_counts[("spec_1", "spec_2")] == 1
+
+        # 2. Wait-for edge refcount stays positive until all concurrent waiters release.
+        bus._wait_for["spec_1"]["spec_3"] = 2
+        assert bus.would_deadlock("spec_3", "spec_1")
+        bus._wait_for["spec_1"]["spec_3"] -= 1
+        assert bus.would_deadlock("spec_3", "spec_1")
+        bus._wait_for["spec_1"].pop("spec_3", None)
+        assert not bus.would_deadlock("spec_3", "spec_1")
     finally:
         store.close()

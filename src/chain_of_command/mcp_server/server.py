@@ -13,6 +13,7 @@ import hmac
 import importlib
 import json
 import os
+import re
 import uuid
 import warnings
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -59,6 +60,10 @@ from chain_of_command.tools.workspace import WorkspaceTools, resolve_jailed_work
 
 _HTTP_BYOK_HEADERS: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "coc_http_byok_headers",
+    default=None,
+)
+_HTTP_REQUEST_MODE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "coc_http_request_mode",
     default=None,
 )
 
@@ -114,9 +119,16 @@ def resolve_default_baseline(
 class _BYOKHeaderMiddleware:
     """ASGI middleware extracting `X-LLM-*` / `X-COC-*` headers and optional Bearer auth."""
 
-    def __init__(self, app: ASGIApp, bearer_token: str | None = None) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        bearer_token: str | None = None,
+        *,
+        http_mode: str = "stateless",
+    ) -> None:
         self.app = app
         self._bearer_token = bearer_token
+        self._http_mode = http_mode
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http":
@@ -145,9 +157,11 @@ class _BYOKHeaderMiddleware:
                 return
 
         token = _HTTP_BYOK_HEADERS.set(extracted or None)
+        mode_token = _HTTP_REQUEST_MODE.set(self._http_mode)
         try:
             await self.app(scope, receive, send)
         finally:
+            _HTTP_REQUEST_MODE.reset(mode_token)
             _HTTP_BYOK_HEADERS.reset(token)
 
 
@@ -181,7 +195,8 @@ class ServerRuntimeState:
     max_queued_runs: int = field(
         default_factory=lambda: _env_positive_int("COC_MAX_QUEUED_RUNS", 64)
     )
-    run_semaphore: asyncio.Semaphore = field(init=False, repr=False)
+    run_semaphore: asyncio.Semaphore | None = field(default=None, repr=False)
+    active_sync_runs: int = 0
 
     def record_result(self, run_id: str, result: RunResult) -> None:
         self.results.pop(run_id, None)
@@ -201,14 +216,29 @@ class ServerRuntimeState:
         resolved_cfg: RuntimeConfig,
     ) -> Path | None:
         """Enforce server `workspace_root` jail on caller-supplied `workspace_path`."""
+        ws_str = str(workspace_path or "").strip()
+        if (
+            _HTTP_REQUEST_MODE.get() is not None
+            and self.base_config.workspace_root is None
+            and ws_str
+        ):
+            raise PermissionError(
+                "Workspace file access is disabled over HTTP MCP unless --workspace-root is configured on the server."
+            )
+        effective_ws: str | None = ws_str or None
+        if effective_ws and self.base_config.workspace_root is not None:
+            cand = Path(effective_ws)
+            if not cand.is_absolute():
+                effective_ws = str(self.base_config.workspace_root / cand)
         return resolve_jailed_workspace_path(
-            workspace_path,
+            effective_ws,
             self.base_config.workspace_root,
             resolved_cfg.workspace_root,
         )
 
     def __post_init__(self) -> None:
-        self.run_semaphore = asyncio.Semaphore(max(1, self.max_concurrent_runs))
+        if self.run_semaphore is None:
+            self.run_semaphore = asyncio.Semaphore(max(1, self.max_concurrent_runs))
         if not self.stored_overrides:
             detected_base_profile = detect_profile(
                 self.base_config.endpoint.base_url,
@@ -266,6 +296,14 @@ class ServerRuntimeState:
             tool_args=tool_args,
             request_meta=request_meta or None,
         )
+        if (
+            _HTTP_REQUEST_MODE.get() is not None
+            and self.base_config.workspace_root is None
+            and resolved.workspace_root is not None
+        ):
+            raise PermissionError(
+                "Workspace file access is disabled over HTTP MCP unless --workspace-root is configured on the server."
+            )
         # Preserve server-level workspace_root boundary whenever base_config set one.
         if self.base_config.workspace_root is not None and resolved.workspace_root is not None:
             server_root = self.base_config.workspace_root.resolve()
@@ -314,6 +352,7 @@ def create_mcp_server(
     orchestrator_factory: OrchestratorFactory | None = None,
     baseline_factory: BaselineFactory | None = None,
     env: Mapping[str, str] | None = None,
+    run_semaphore: asyncio.Semaphore | None = None,
 ) -> tuple[MCPServer[ServerRuntimeState], ServerRuntimeState]:
     """Create the configured `MCPServer` exposing 9 tools and 6 `chain://` resources."""
     state = ServerRuntimeState(
@@ -322,6 +361,7 @@ def create_mcp_server(
         orchestrator_factory=orchestrator_factory or resolve_default_orchestrator,
         baseline_factory=baseline_factory or resolve_default_baseline,
         env=env,
+        run_semaphore=run_semaphore,
     )
 
     @asynccontextmanager
@@ -385,6 +425,14 @@ def create_mcp_server(
                 except Exception:
                     pass
 
+        active_count = sum(1 for t in state.tasks.values() if not t.done()) + state.active_sync_runs
+        if active_count >= state.max_queued_runs:
+            raise ToolError(
+                f"Server overloaded: {active_count} runs queued/active (max {state.max_queued_runs})."
+            )
+
+        assert state.run_semaphore is not None
+        state.active_sync_runs += 1
         try:
             async with state.run_semaphore:
                 orchestrator = state.orchestrator_factory(cfg, store)
@@ -400,6 +448,8 @@ def create_mcp_server(
             raise
         except Exception as exc:
             raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+        finally:
+            state.active_sync_runs = max(0, state.active_sync_runs - 1)
 
         ensure_run_persisted(
             store,
@@ -482,7 +532,7 @@ def create_mcp_server(
         except Exception as exc:
             raise ToolError(f"Configuration error: {exc}") from exc
 
-        active_count = sum(1 for t in state.tasks.values() if not t.done())
+        active_count = sum(1 for t in state.tasks.values() if not t.done()) + state.active_sync_runs
         if active_count >= state.max_queued_runs:
             raise ToolError(
                 f"Server overloaded: {active_count} runs queued/active (max {state.max_queued_runs})."
@@ -503,6 +553,7 @@ def create_mcp_server(
 
         async def _runner() -> RunResult:
             try:
+                assert state.run_semaphore is not None
                 async with state.run_semaphore:
                     orchestrator = state.orchestrator_factory(cfg, store)
                     res = await orchestrator.run(
@@ -610,6 +661,10 @@ def create_mcp_server(
             raise ToolError(
                 f"Run '{run_id}' failed: {status.error or state.errors.get(run_id, '')}"
             )
+        if status.state != RunState.COMPLETED:
+            raise ToolError(
+                f"Run '{run_id}' is still {status.state.value} and has not completed yet."
+            )
 
         _prompt, final_answer, _ev, _meta = extract_run_artifacts(run_id, store)
         if blind_output:
@@ -698,9 +753,19 @@ def create_mcp_server(
                                 )
                             target_jail = recorded
                             break
-                restored = WorkspaceTools.rollback_run_patches(run_id, store, jail_root=target_jail)
+                restored = await asyncio.to_thread(
+                    WorkspaceTools.rollback_run_patches,
+                    run_id,
+                    store,
+                    jail_root=target_jail,
+                )
             else:
-                restored = WorkspaceTools.rollback_run_patches(run_id, store, jail_root=None)
+                restored = await asyncio.to_thread(
+                    WorkspaceTools.rollback_run_patches,
+                    run_id,
+                    store,
+                    jail_root=None,
+                )
         except Exception as exc:
             raise ToolError(f"Patch rollback failed for '{run_id}': {exc}") from exc
         return {"run_id": run_id, "restored_paths": restored, "count": len(restored)}
@@ -717,6 +782,11 @@ def create_mcp_server(
         profile: str | None = None,
         enable_web_search: bool | None = None,
     ) -> dict[str, Any]:
+        if _HTTP_REQUEST_MODE.get() is not None:
+            raise ToolError(
+                "configure_model is disabled over shared HTTP MCP to prevent cross-tenant API key leaks. "
+                "Pass per-request X-LLM-* HTTP headers instead."
+            )
         new_stored: dict[str, Any] = {
             "provider": provider,
             "model": model,
@@ -772,13 +842,25 @@ def create_mcp_server(
             if state.baseline_factory is resolve_default_baseline:
                 validate_endpoint_credentials(cfg.endpoint)
             ws_arg = state.validate_workspace_path(workspace_path, cfg)
-            async with state.run_semaphore:
-                runner = state.baseline_factory(cfg, store)
-                res = await runner.run(
-                    prompt,
-                    workspace_path=ws_arg,
-                    apply_patches=apply_patches,
+            active_count = (
+                sum(1 for t in state.tasks.values() if not t.done()) + state.active_sync_runs
+            )
+            if active_count >= state.max_queued_runs:
+                raise ToolError(
+                    f"Server overloaded: {active_count} runs queued/active (max {state.max_queued_runs})."
                 )
+            assert state.run_semaphore is not None
+            state.active_sync_runs += 1
+            try:
+                async with state.run_semaphore:
+                    runner = state.baseline_factory(cfg, store)
+                    res = await runner.run(
+                        prompt,
+                        workspace_path=ws_arg,
+                        apply_patches=apply_patches,
+                    )
+            finally:
+                state.active_sync_runs = max(0, state.active_sync_runs - 1)
         except PermissionError as exc:
             raise ToolError(f"PermissionError: {exc}") from exc
         except Exception as exc:
@@ -813,14 +895,56 @@ def create_mcp_server(
             )
         try:
             if judge_model:
-                cfg = state.resolve_request_config(
-                    ctx=ctx,
+                judge_meta: dict[str, Any] = {}
+                raw_http = _HTTP_BYOK_HEADERS.get()
+                if raw_http:
+                    judge_meta.update(raw_http)
+                if ctx is not None and getattr(ctx, "_request_context", None) is not None:
+                    ctx_headers = ctx.headers
+                    if ctx_headers:
+                        for raw_k, raw_v in ctx_headers.items():
+                            lowered = str(raw_k).strip().lower()
+                            if lowered in _BYOK_HEADER_KEYS and raw_v:
+                                judge_meta[lowered] = str(raw_v).strip()
+                    raw_meta = ctx.request_context.meta
+                    if raw_meta is not None:
+                        for k, v in dict(raw_meta).items():
+                            if v is not None:
+                                judge_meta[str(k)] = v
+
+                # Do not let worker X-LLM-* headers clobber explicit judge_* parameters.
+                hdr_prov = (
+                    str(judge_meta.get("x-llm-provider") or judge_meta.get("provider") or "")
+                    .strip()
+                    .lower()
+                )
+                if judge_provider and hdr_prov and hdr_prov != judge_provider.strip().lower():
+                    judge_meta.pop("x-llm-api-key", None)
+                    judge_meta.pop("api_key", None)
+                for worker_key in (
+                    "x-llm-provider",
+                    "provider",
+                    "x-llm-model",
+                    "model",
+                    "model_override",
+                    "x-llm-base-url",
+                    "base_url",
+                    "x-llm-profile",
+                    "profile",
+                ):
+                    judge_meta.pop(worker_key, None)
+
+                cfg = resolve_config(
+                    env=state.env,
+                    stored=state.stored_overrides,
                     tool_args={
                         "model": judge_model,
                         "provider": judge_provider,
                         "base_url": judge_base_url,
                     },
+                    request_meta=judge_meta or None,
                 )
+                validate_endpoint_credentials(cfg.endpoint)
                 async with LLMClient(cfg.endpoint) as judge_llm:
                     report = await comparator.compare_and_judge_runs(
                         team_run_id,
@@ -962,6 +1086,55 @@ def create_mcp_server(
     return mcp, state
 
 
+def _derive_allowed_origins(
+    allowed_hosts: Sequence[str] | None,
+    explicit_origins: Sequence[str] | None = None,
+) -> list[str]:
+    origins: list[str] = []
+
+    def _add(origin: str) -> None:
+        cleaned = origin.strip().rstrip("/")
+        if cleaned and cleaned not in origins:
+            origins.append(cleaned)
+
+    for raw in explicit_origins or ():
+        _add(str(raw))
+    env_origins = (os.environ.get("COC_ALLOWED_ORIGINS") or "").strip()
+    if env_origins:
+        for item in env_origins.split(","):
+            _add(item)
+    for host_pat in allowed_hosts or ():
+        cleaned = str(host_pat).strip()
+        if not cleaned:
+            continue
+        base = cleaned[:-2] if cleaned.endswith(":*") else cleaned
+        _add(f"https://{base}")
+        _add(f"http://{base}")
+        if (
+            cleaned.endswith(":*")
+            or ":" not in base
+            or (base.startswith("[") and base.endswith("]"))
+        ):
+            _add(f"https://{base}:*")
+            _add(f"http://{base}:*")
+    return origins
+
+
+def _cors_config_for_origins(origins: Sequence[str]) -> tuple[list[str], str | None]:
+    if not origins or "*" in origins:
+        return ["*"], None
+    exact: list[str] = []
+    regex_parts: list[str] = []
+    for origin in origins:
+        if origin.endswith(":*"):
+            prefix = re.escape(origin[:-2])
+            regex_parts.append(f"{prefix}(?::\\d+)?")
+        else:
+            exact.append(origin)
+    regex = f"^(?:{'|'.join(regex_parts)})$" if regex_parts else None
+    return exact, regex
+
+
 def create_streamable_http_app(
     mcp: MCPServer[Any],
     *,
@@ -970,14 +1143,17 @@ def create_streamable_http_app(
     streamable_http_path: str = "/mcp",
     transport_security: TransportSecuritySettings | None = None,
     allowed_hosts: Sequence[str] | None = None,
+    allowed_origins: Sequence[str] | None = None,
     bearer_token: str | None = None,
 ) -> Starlette:
     """Build Streamable HTTP Starlette app wrapped in ASGI BYOK header middleware."""
     effective_security = transport_security
+    derived_origins = _derive_allowed_origins(allowed_hosts, allowed_origins)
     if effective_security is None and allowed_hosts:
         effective_security = TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=list(allowed_hosts),
+            allowed_origins=derived_origins,
         )
     if (
         host not in {"127.0.0.1", "localhost", "::1"}
@@ -1003,10 +1179,22 @@ def create_streamable_http_app(
 
     starlette_app.routes.insert(0, Route("/health", endpoint=_health, methods=["GET", "HEAD"]))
     starlette_app.routes.insert(1, Route("/healthz", endpoint=_health, methods=["GET", "HEAD"]))
-    starlette_app.add_middleware(_BYOKHeaderMiddleware, bearer_token=bearer_token)
+    starlette_app.add_middleware(
+        _BYOKHeaderMiddleware,
+        bearer_token=bearer_token,
+        http_mode="stateless" if stateless_http else "stateful",
+    )
+    cors_origins, cors_regex = _cors_config_for_origins(
+        effective_security.allowed_origins
+        if effective_security is not None and effective_security.allowed_origins
+        else (
+            derived_origins if allowed_origins or os.environ.get("COC_ALLOWED_ORIGINS") else ["*"]
+        )
+    )
     starlette_app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=cors_origins,
+        allow_origin_regex=cors_regex,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
         allow_headers=["*"],
         expose_headers=["Mcp-Session-Id", "Mcp-Protocol-Version"],

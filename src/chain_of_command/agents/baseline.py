@@ -22,6 +22,7 @@ from chain_of_command.graph.models import (
     EvidenceNode,
     EvidenceSourceType,
     GraphDelta,
+    LLMResponse,
     PromptFactNode,
     RunState,
     RunStatus,
@@ -155,18 +156,20 @@ class SingleAgentBaseline:
     ) -> str:
         try:
             if tool_name == "list_files":
-                files = ws.list_files()
+                files = await asyncio.to_thread(ws.list_files)
                 return json.dumps({"files": files[:200], "total": len(files)})
             if tool_name == "read_file":
                 path = str(args.get("path", ""))
                 start_line = int(args.get("start_line", 1) or 1)
                 end_line = int(args.get("end_line", 200) or 200)
-                ev, excerpt = ws.read_file(path, start_line=start_line, end_line=end_line)
+                ev, excerpt = await asyncio.to_thread(
+                    ws.read_file, path, start_line=start_line, end_line=end_line
+                )
                 await ws.flush_pending_commits()
                 return f"[Evidence {ev.id} | {ev.locator}]\n{excerpt}"
             if tool_name == "search_files":
                 pattern = str(args.get("pattern", ""))
-                hits = ws.search_files(pattern)[:100]
+                hits = (await asyncio.to_thread(ws.search_files, pattern))[:100]
                 ev = EvidenceNode(
                     id=f"E_search_{uuid.uuid4().hex[:8]}",
                     source_type=EvidenceSourceType.FILE,
@@ -198,7 +201,9 @@ class SingleAgentBaseline:
                         "Tool error (stage_file_edit): missing required 'new_content' argument. "
                         'Pass {"tool": "stage_file_edit", "args": {"path": "...", "new_content": "..."}}.'
                     )
-                patch = ws.stage_file_edit("baseline", path, str(raw_content))
+                patch = await asyncio.to_thread(
+                    ws.stage_file_edit, "baseline", path, str(raw_content)
+                )
                 return json.dumps(
                     {
                         "staged": True,
@@ -219,7 +224,11 @@ class SingleAgentBaseline:
                         "Tool error (python_sandbox): missing required non-empty 'code' argument. "
                         'Pass {"tool": "python_sandbox", "args": {"code": "print(...)"}}.'
                     )
-                ro_ws = ws.overlay_dir(scadg.run_id) if ws.staged_patches else ws.jail_root
+                ro_ws = (
+                    await asyncio.to_thread(ws.overlay_dir, scadg.run_id)
+                    if ws.staged_patches
+                    else ws.jail_root
+                )
                 ev, res = await sandbox.execute(code, scadg, "baseline", ro_workspace=ro_ws)
                 return json.dumps(
                     {
@@ -234,13 +243,23 @@ class SingleAgentBaseline:
                 query = str(args.get("query", ""))
                 ev, text = await web.web_search(query, scadg)
                 return f"[Evidence {ev.id}]\n{text}"
-            if tool_name == "web_fetch":
-                url = str(args.get("url", ""))
-                ev, text = await web.web_fetch(url, scadg)
-                return f"[Evidence {ev.id} | {ev.url}]\n{text}"
-            return f"Error: unknown tool '{tool_name}'."
+            if tool_name != "web_fetch":
+                raise ValueError(f"Unknown tool '{tool_name}'")
+            url = str(args.get("url", ""))
+            ev, text = await web.web_fetch(url, scadg)
+            return f"[Evidence {ev.id} | {ev.url}]\n{text}"
         except Exception as exc:
             return f"Tool error ({tool_name}): {type(exc).__name__}: {exc}"
+
+    @staticmethod
+    def _looks_like_tool_payload(payload: dict[str, Any] | None) -> bool:
+        if not isinstance(payload, dict) or "final_answer" in payload:
+            return False
+        if any(k in payload for k in ("tool", "tool_calls", "function")):
+            return True
+        return isinstance(payload.get("name"), str) and (
+            "args" in payload or "arguments" in payload or "input" in payload
+        )
 
     @staticmethod
     def _extract_tool_calls(payload: dict[str, Any] | None) -> list[tuple[str, dict[str, Any]]]:
@@ -488,15 +507,110 @@ class SingleAgentBaseline:
                     llm_calls += 1
                     input_tokens += cont_resp.input_tokens
                     output_tokens += cont_resp.output_tokens
+                    raw_combined = f"{(resp.text or final_answer).rstrip()}{cont_resp.text}"
+                    combined_parsed = extract_thought_and_payload(
+                        LLMResponse(
+                            text=raw_combined,
+                            model=cont_resp.model,
+                            thinking=cont_resp.thinking,
+                        )
+                    )
+                    combined_payload = (
+                        combined_parsed.payload
+                        if isinstance(combined_parsed.payload, dict)
+                        else None
+                    )
                     cont_parsed = extract_thought_and_payload(cont_resp)
                     cont_payload = (
                         cont_parsed.payload if isinstance(cont_parsed.payload, dict) else None
                     )
-                    cont_text = (
-                        _extract_final_answer_payload(cont_payload) or cont_resp.text.strip()
+                    combined_calls = (
+                        self._extract_tool_calls(combined_payload) if tools_allowed else []
                     )
-                    if cont_text:
-                        final_answer = f"{final_answer.rstrip()}\n{cont_text.lstrip()}".strip()
+                    if combined_calls and turn < self._max_turns:
+                        payload = combined_payload
+                        tool_calls = combined_calls
+                        observations = []
+                        for tool_name, tool_args in tool_calls:
+                            self._store.append_event(
+                                rid,
+                                "baseline_tool_call",
+                                {
+                                    "turn": turn + 1,
+                                    "tool": tool_name,
+                                    "args": list(tool_args.keys()),
+                                },
+                            )
+                            observation = await self._dispatch_tool(
+                                tool_name,
+                                tool_args,
+                                ws=ws,
+                                sandbox=sandbox,
+                                web=web,
+                                scadg=scadg,
+                            )
+                            observations.append(f"TOOL_RESULT ({tool_name}):\n{observation}")
+                        messages.append(
+                            {
+                                "role": "assistant",
+                                "content": raw_combined.strip() or json.dumps(payload),
+                            }
+                        )
+                        next_is_final = (turn + 1) >= (self._max_turns - 1)
+                        suffix = (
+                            "\n\nFinal turn reached: do not call further tools. "
+                            "Provide your complete final answer now."
+                            if next_is_final
+                            else ""
+                        )
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": "\n\n".join(observations) + suffix,
+                            }
+                        )
+                        turn += 1
+                        continue
+                    combined_final = _extract_final_answer_payload(combined_payload)
+                    if combined_final is not None:
+                        payload = combined_payload
+                        final_answer = combined_final
+                    else:
+                        cont_text = (
+                            _extract_final_answer_payload(cont_payload) or cont_resp.text.strip()
+                        )
+                        if cont_text:
+                            final_answer = f"{final_answer.rstrip()}\n{cont_text.lstrip()}".strip()
+                        if cont_payload is not None:
+                            payload = cont_payload
+                    unwrapped_final = _extract_final_answer_payload(payload)
+                    if not (unwrapped_final is None and self._looks_like_tool_payload(payload)):
+                        break
+                if unwrapped_final is None and self._looks_like_tool_payload(payload):
+                    if tools_allowed and empty_retries < 2 and (turn + 1) < self._max_turns:
+                        empty_retries += 1
+                        turn += 1
+                        messages.append(
+                            {
+                                "role": "assistant",
+                                "content": (resp.text or final_answer or json.dumps(payload)),
+                            }
+                        )
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Unknown or invalid tool call JSON. Allowed tools: "
+                                    f"{', '.join(sorted(_ALLOWED_TOOLS))}. "
+                                    "Call an allowed tool with valid arguments or provide your "
+                                    'complete final answer in plain prose or {"final_answer": "..."}.'
+                                ),
+                            }
+                        )
+                        continue
+                    final_answer = (
+                        "Tool execution budget closed before a prose synthesis was produced."
+                    )
                     break
                 if (
                     payload is None
@@ -533,7 +647,7 @@ class SingleAgentBaseline:
 
             await ws.flush_pending_commits()
             if apply_patches and ws.staged_patches:
-                applied_patches = await ws.apply_run_patches(rid, self._store)
+                applied_patches = await ws.apply_run_patches(rid, self._store, strict_cas=True)
 
             snap = scadg.get_snapshot()
             if ws.staged_patches:
@@ -608,8 +722,8 @@ class SingleAgentBaseline:
             )
             raise
         finally:
-            ws.cleanup_overlays()
-            sandbox.cleanup_all()
+            await asyncio.to_thread(ws.cleanup_overlays)
+            await asyncio.to_thread(sandbox.cleanup_all)
             if owns_client and isinstance(llm, LLMClient):
                 await llm.aclose()
 

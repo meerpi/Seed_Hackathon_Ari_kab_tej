@@ -39,9 +39,6 @@ class BudgetGovernor:
     def remaining_calls(self) -> int:
         return max(0, self.profile.max_llm_calls - self.calls_used)
 
-    def remaining_time_sec(self) -> float:
-        return max(0.0, float(self.profile.time_budget_sec) - self.elapsed_sec())
-
     def record_call(self, tokens_in: int, tokens_out: int) -> None:
         """Record one completed LLM API call and its token usage."""
         self.calls_used += 1

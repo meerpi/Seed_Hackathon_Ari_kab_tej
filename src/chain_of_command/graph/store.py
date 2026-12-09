@@ -73,17 +73,17 @@ def _now_iso() -> str:
 class RunStore:
     """Thread-safe SQLite WAL persistence store implementing `RunStoreProtocol`."""
 
-    def __init__(self, db_path: Path | str, *, max_cached_snapshots: int = 8) -> None:
+    def __init__(self, db_path: Path | str, *, max_cached_snapshots: int = 32) -> None:
         self.db_path = Path(db_path) if str(db_path) != ":memory:" else Path(":memory:")
         if str(db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._max_cached = max(1, max_cached_snapshots)
         self._lock = threading.RLock()
         self._sub_lock = threading.Lock()
-        self._snapshot_cache: OrderedDict[str, GraphSnapshot] = OrderedDict()
+        self._snapshot_cache: OrderedDict[str, tuple[GraphSnapshot, str]] = OrderedDict()
         self._deleted_runs: OrderedDict[str, None] = OrderedDict()
         self._subscribers: dict[
-            str, list[tuple[asyncio.AbstractEventLoop | None, asyncio.Queue[dict[str, Any]]]]
+            str, list[tuple[asyncio.AbstractEventLoop | None, int, asyncio.Queue[dict[str, Any]]]]
         ] = defaultdict(list)
 
         self._conn = sqlite3.connect(
@@ -163,6 +163,7 @@ class RunStore:
                         state = excluded.state,
                         status_json = excluded.status_json,
                         updated_at = excluded.updated_at
+                    WHERE runs.state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
                     """,
                     (status.run_id, status.run_type, status.state, status_json, now, now),
                 )
@@ -248,7 +249,7 @@ class RunStore:
             if snapshot.run_id in self._deleted_runs:
                 return
             existing = self._snapshot_cache.get(snapshot.run_id)
-            if existing is not None and existing.version > snapshot.version:
+            if existing is not None and existing[0].version > snapshot.version:
                 return
 
             def _op(conn: sqlite3.Connection) -> bool:
@@ -267,7 +268,7 @@ class RunStore:
                 return cur.rowcount > 0
 
             if self._run_write(_op):
-                self._snapshot_cache[snapshot.run_id] = snapshot.model_copy(deep=True)
+                self._snapshot_cache[snapshot.run_id] = (snapshot.model_copy(deep=True), now)
                 self._snapshot_cache.move_to_end(snapshot.run_id)
                 while len(self._snapshot_cache) > self._max_cached:
                     self._snapshot_cache.popitem(last=False)
@@ -275,22 +276,27 @@ class RunStore:
     def load_graph_snapshot(self, run_id: str) -> GraphSnapshot | None:
         """Load `GraphSnapshot` from bounded cache or SQLite (invalidating on newer DB versions)."""
         with self._lock:
-            cached = self._snapshot_cache.get(run_id)
-            if cached is not None:
+            cached_entry = self._snapshot_cache.get(run_id)
+            if cached_entry is not None:
+                cached_snap, cached_updated_at = cached_entry
                 ver_row = self._conn.execute(
-                    "SELECT version FROM snapshots WHERE run_id = ?", (run_id,)
+                    "SELECT version, updated_at FROM snapshots WHERE run_id = ?", (run_id,)
                 ).fetchone()
-                if ver_row is not None and int(ver_row["version"]) == cached.version:
+                if (
+                    ver_row is not None
+                    and int(ver_row["version"]) == cached_snap.version
+                    and str(ver_row["updated_at"]) == cached_updated_at
+                ):
                     self._snapshot_cache.move_to_end(run_id)
-                    return cached.model_copy(deep=True)
+                    return cached_snap.model_copy(deep=True)
                 self._snapshot_cache.pop(run_id, None)
             row = self._conn.execute(
-                "SELECT snapshot_json FROM snapshots WHERE run_id = ?", (run_id,)
+                "SELECT snapshot_json, updated_at FROM snapshots WHERE run_id = ?", (run_id,)
             ).fetchone()
             if row is None:
                 return None
             loaded = GraphSnapshot.model_validate_json(row["snapshot_json"])
-            self._snapshot_cache[run_id] = loaded.model_copy(deep=True)
+            self._snapshot_cache[run_id] = (loaded.model_copy(deep=True), str(row["updated_at"]))
             self._snapshot_cache.move_to_end(run_id)
             while len(self._snapshot_cache) > self._max_cached:
                 self._snapshot_cache.popitem(last=False)
@@ -377,8 +383,9 @@ class RunStore:
         except RuntimeError:
             loop = None
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1024)
+        tid = threading.get_ident()
         with self._sub_lock:
-            self._subscribers[run_id].append((loop, queue))
+            self._subscribers[run_id].append((loop, tid, queue))
         return queue
 
     def unsubscribe(self, run_id: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
@@ -387,7 +394,7 @@ class RunStore:
             subs = self._subscribers.get(run_id)
             if not subs:
                 return
-            kept = [(loop, q) for loop, q in subs if q is not queue]
+            kept = [(loop, tid, q) for loop, tid, q in subs if q is not queue]
             if kept:
                 self._subscribers[run_id] = kept
             else:
@@ -430,8 +437,9 @@ class RunStore:
         except RuntimeError:
             running_loop = None
 
+        cur_tid = threading.get_ident()
         dead_queues: list[asyncio.Queue[dict[str, Any]]] = []
-        for sub_loop, queue in subs:
+        for sub_loop, sub_tid, queue in subs:
             if sub_loop is not None:
                 if sub_loop.is_closed():
                     dead_queues.append(queue)
@@ -443,7 +451,7 @@ class RunStore:
                         sub_loop.call_soon_threadsafe(self._enqueue_safe, queue, event)
                 except RuntimeError:
                     dead_queues.append(queue)
-            else:
+            elif cur_tid == sub_tid:
                 self._enqueue_safe(queue, event)
 
         if dead_queues:
@@ -451,7 +459,11 @@ class RunStore:
             with self._sub_lock:
                 cur = self._subscribers.get(run_id)
                 if cur:
-                    self._subscribers[run_id] = [(lp, q) for lp, q in cur if id(q) not in dead_ids]
+                    kept = [(lp, tid, q) for lp, tid, q in cur if id(q) not in dead_ids]
+                    if kept:
+                        self._subscribers[run_id] = kept
+                    else:
+                        self._subscribers.pop(run_id, None)
 
     @staticmethod
     def _enqueue_safe(queue: asyncio.Queue[dict[str, Any]], event: dict[str, Any]) -> None:

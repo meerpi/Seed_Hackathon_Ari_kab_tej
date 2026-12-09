@@ -8,9 +8,11 @@ Zero LLM calls, zero rubber-stamping.
 from __future__ import annotations
 
 import ast
+import asyncio
 import math
 import re
 import uuid
+from pathlib import Path
 from typing import Any
 
 from chain_of_command.contracts import SandboxProtocol, WorkspaceToolsProtocol
@@ -140,7 +142,7 @@ def strip_unbacked_tokens(text: str, matcher: NumericMatcher | None = None) -> s
     """Deterministically redact empirical figures and URLs from unverified prose."""
     active_matcher = matcher or NumericMatcher()
     cleaned = text
-    for url in active_matcher.extract_urls(cleaned):
+    for url in sorted(active_matcher.extract_urls(cleaned), key=len, reverse=True):
         cleaned = cleaned.replace(url, "[unverified-url-removed]")
     for qty in reversed(active_matcher.extract_quantities(cleaned, mask_code_blocks=True)):
         cleaned = (
@@ -273,11 +275,13 @@ class DeterministicGate:
         ]
         if delta is not None:
             assumptions.extend(a for a in delta.assumptions if a.status not in _INACTIVE_STATUSES)
+            active_assumption_ids = {a.id for a in assumptions}
             claims.extend(
                 c
                 for c in delta.claims
                 if c.status not in _INACTIVE_STATUSES
                 and c.epistemic_tier == EpistemicTier.EXPLICIT_ASSUMPTION
+                and any(sid in active_assumption_ids for sid in c.supported_by)
             )
         texts: list[str] = []
         for a in assumptions:
@@ -396,6 +400,11 @@ class DeterministicGate:
             for f in list(snapshot.figures) + list(delta.figures)
             if f.status not in _INACTIVE_STATUSES
         }
+        active_assumption_ids = {
+            a.id
+            for a in list(snapshot.assumptions) + list(delta.assumptions)
+            if a.status not in _INACTIVE_STATUSES and a.id not in superseded_ids
+        }
         prompt_by_id = {p.id: p for p in list(snapshot.prompt_facts) + list(delta.prompt_facts)}
         ev_by_id = {e.id: e for e in list(snapshot.evidence) + list(delta.evidence)}
 
@@ -437,15 +446,23 @@ class DeterministicGate:
                     continue
             elif fig.origin == FigureOrigin.ASSUMPTION:
                 missing_srcs = [sid for sid in fig.source_ids if sid not in all_ids]
-                if missing_srcs:
+                if (
+                    not fig.source_ids
+                    or missing_srcs
+                    or not any(sid in active_assumption_ids for sid in fig.source_ids)
+                ):
                     tickets.append(
                         self._make_ticket(
                             target_node_id=fig.id,
                             defect_class=DefectClass.UNSOURCED_FIGURE,
-                            concrete_evidence=f"Assumption figure '{fig.id}' references missing IDs: {missing_srcs}.",
-                            required_fix="Link to an existing AssumptionNode ID.",
+                            concrete_evidence=(
+                                f"Assumption figure '{fig.id}' must cite at least one active AssumptionNode ID "
+                                f"(source_ids={fig.source_ids}, missing={missing_srcs})."
+                            ),
+                            required_fix="Link to an existing active AssumptionNode ID in source_ids.",
                         )
                     )
+                    continue
             else:
                 if not fig.source_ids:
                     tickets.append(
@@ -470,6 +487,8 @@ class DeterministicGate:
                     continue
 
             # 2. Check against referenced source figures/evidence for unit & denominator mismatches
+            text_source_matched = False
+            pending_text_mismatches: list[RejectionTicket] = []
             for sid in fig.source_ids:
                 src_fig = figure_by_id.get(sid)
                 if src_fig is not None and fig.origin != FigureOrigin.COMPUTED:
@@ -544,8 +563,10 @@ class DeterministicGate:
                         and self._matches_small_literal_source(src_text, fig, norm_unit)
                     ):
                         matched_src = True
-                    if not src_qtys and not matched_src:
-                        tickets.append(
+                    if matched_src:
+                        text_source_matched = True
+                    elif not src_qtys:
+                        pending_text_mismatches.append(
                             self._make_ticket(
                                 target_node_id=fig.id,
                                 defect_class=DefectClass.UNSOURCED_FIGURE,
@@ -556,8 +577,8 @@ class DeterministicGate:
                                 required_fix="Cite a source containing the figure or declare an EXPLICIT_ASSUMPTION.",
                             )
                         )
-                    elif not matched_src:
-                        tickets.append(
+                    else:
+                        pending_text_mismatches.append(
                             self._make_ticket(
                                 target_node_id=fig.id,
                                 defect_class=DefectClass.UNIT_MISMATCH,
@@ -569,6 +590,8 @@ class DeterministicGate:
                                 required_fix="Match the exact numeric magnitude and unit in the cited source.",
                             )
                         )
+            if pending_text_mismatches and not text_source_matched:
+                tickets.extend(pending_text_mismatches)
 
             # 3. Check (entity, metric, time_scope) collisions against existing snapshot figures
             key = (
@@ -757,6 +780,70 @@ class DeterministicGate:
                 )
                 continue
 
+            forbidden_attrs = {
+                "__traceback__",
+                "tb_frame",
+                "f_locals",
+                "f_globals",
+                "f_builtins",
+                "__globals__",
+                "__builtins__",
+                "__subclasses__",
+                "__mro__",
+                "__class__",
+                "__bases__",
+                "__import__",
+            }
+            forbidden_names = {
+                "__import__",
+                "eval",
+                "exec",
+                "open",
+                "compile",
+                "getattr",
+                "setattr",
+                "delattr",
+                "globals",
+                "locals",
+                "vars",
+            }
+            unsafe_node = False
+            comp_bound_names: set[str] = set()
+            for ast_node in ast.walk(expr_ast):
+                if isinstance(ast_node, ast.Attribute) and ast_node.attr in forbidden_attrs:
+                    unsafe_node = True
+                    break
+                if isinstance(ast_node, ast.Name) and ast_node.id in forbidden_names:
+                    unsafe_node = True
+                    break
+                if isinstance(ast_node, ast.comprehension):
+                    for tnode in ast.walk(ast_node.target):
+                        if isinstance(tnode, ast.Name):
+                            comp_bound_names.add(tnode.id)
+                elif isinstance(ast_node, ast.Lambda):
+                    for arg in (
+                        *ast_node.args.posonlyargs,
+                        *ast_node.args.args,
+                        *ast_node.args.kwonlyargs,
+                    ):
+                        comp_bound_names.add(arg.arg)
+                    if ast_node.args.vararg is not None:
+                        comp_bound_names.add(ast_node.args.vararg.arg)
+                    if ast_node.args.kwarg is not None:
+                        comp_bound_names.add(ast_node.args.kwarg.arg)
+            if unsafe_node:
+                tickets.append(
+                    self._make_ticket(
+                        target_node_id=con.id,
+                        defect_class=DefectClass.CONSTRAINT_VIOLATION,
+                        concrete_evidence=(
+                            f"Constraint '{con.id}' uses disallowed reflection or builtin call."
+                        ),
+                        required_fix="Use only pure arithmetic/boolean expressions in ConstraintNode.expression_py.",
+                    )
+                )
+                continue
+
             ignored_names = {
                 "abs",
                 "min",
@@ -776,7 +863,7 @@ class DeterministicGate:
                 "False",
                 "math",
                 "sympy",
-            }
+            } | comp_bound_names
             referenced_names = {
                 node.id
                 for node in ast.walk(expr_ast)
@@ -823,7 +910,15 @@ class DeterministicGate:
             _append_unpassed_replay_tickets()
             return tickets
 
-        ro_ws = getattr(self._workspace, "jail_root", None) if self._workspace is not None else None
+        ro_ws: Path | None = None
+        if self._workspace is not None:
+            staged_list = getattr(self._workspace, "staged_patches", None)
+            overlay_fn = getattr(self._workspace, "overlay_dir", None)
+            if isinstance(staged_list, list) and staged_list and callable(overlay_fn):
+                overlay_res = await asyncio.to_thread(overlay_fn, snapshot.run_id)
+                ro_ws = overlay_res if isinstance(overlay_res, Path) else None
+            else:
+                ro_ws = getattr(self._workspace, "jail_root", None)
         transient_scadg = _TransientSCADG(snapshot)
         batch_results: dict[str, SandboxResult] = {}
         # Isolate untrusted specialist replay scripts from trusted Lead constraint checks.
@@ -1013,19 +1108,23 @@ class DeterministicGate:
             if n.status not in _INACTIVE_STATUSES
         }
         rejected_ids = (
-            {
-                n.id
-                for coll in (
-                    snapshot.figures,
-                    snapshot.assumptions,
-                    snapshot.claims,
-                    snapshot.decisions,
-                )
-                for n in coll
-                if n.status in _INACTIVE_STATUSES
-            }
-            - updated_active_ids
-        ) | superseded_ids
+            (
+                {
+                    n.id
+                    for coll in (
+                        snapshot.figures,
+                        snapshot.assumptions,
+                        snapshot.claims,
+                        snapshot.decisions,
+                    )
+                    for n in coll
+                    if n.status in _INACTIVE_STATUSES
+                }
+                - updated_active_ids
+            )
+            | superseded_ids
+            | {e.id for e in (*snapshot.evidence, *delta.evidence) if not e.verified}
+        )
         for claim in delta.claims:
             if claim.epistemic_tier not in {
                 EpistemicTier.EXPLICIT_ASSUMPTION,
@@ -1144,19 +1243,29 @@ class DeterministicGate:
         )
         evidence_texts = self._collect_evidence_texts(snapshot)
 
+        primary_evidence_qtys = [
+            q for text in primary_evidence_texts for q in self._matcher.extract_quantities(text)
+        ]
+        prompt_qtys = [q for text in prompt_texts for q in self._matcher.extract_quantities(text)]
+        extra_evidence_texts = self._collect_evidence_texts(
+            snapshot,
+            source_types=frozenset(
+                {
+                    EvidenceSourceType.PYTHON_SANDBOX,
+                    EvidenceSourceType.Z3_SOLVER,
+                    EvidenceSourceType.WEB_FETCH,
+                    EvidenceSourceType.WEB_SEARCH,
+                }
+            ),
+        )
+        extra_evidence_qtys = [
+            q for text in extra_evidence_texts for q in self._matcher.extract_quantities(text)
+        ]
         assumption_qtys = [
             q for text in assumption_texts for q in self._matcher.extract_quantities(text)
         ]
-        primary_backing_qtys = [
-            q
-            for text in (*prompt_texts, *primary_evidence_texts)
-            for q in self._matcher.extract_quantities(text)
-        ]
-        backing_qtys = [
-            q
-            for text in (*prompt_texts, *evidence_texts)
-            for q in self._matcher.extract_quantities(text)
-        ]
+        primary_backing_qtys = [*prompt_qtys, *primary_evidence_qtys]
+        backing_qtys = [*primary_backing_qtys, *extra_evidence_qtys]
 
         for url in self._matcher.extract_urls(final_text):
             if url not in allowed_urls:

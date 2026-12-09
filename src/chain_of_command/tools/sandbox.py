@@ -78,6 +78,7 @@ def _uses_ro_workspace(code: str, ro_workspace: Path | None) -> bool:
             isinstance(node, ast.Constant)
             and isinstance(node.value, str)
             and node.value
+            and node.value not in {".", ".."}
             and not node.value.startswith(("/", "\\"))
             and (ro_workspace / node.value).exists()
         ):
@@ -103,6 +104,7 @@ import io
 import json
 import os
 import re
+import stat
 import sys
 import time
 import traceback
@@ -117,20 +119,20 @@ def _apply_rlimits(timeout_sec: int, vmem_limit_mb: int) -> None:
         return
     if hasattr(resource, "RLIMIT_CPU"):
         try:
-            soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
+            _soft, hard = resource.getrlimit(resource.RLIMIT_CPU)
             target_cpu = max(1, int(timeout_sec) + 2)
             if hard != resource.RLIM_INFINITY:
                 target_cpu = min(target_cpu, hard)
-            resource.setrlimit(resource.RLIMIT_CPU, (target_cpu, hard))
+            resource.setrlimit(resource.RLIMIT_CPU, (target_cpu, target_cpu))
         except (OSError, ValueError):
             pass
     if hasattr(resource, "RLIMIT_AS"):
         try:
-            soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+            _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
             target_vmem = max(512, int(vmem_limit_mb)) * 1024 * 1024
             if hard != resource.RLIM_INFINITY:
                 target_vmem = min(target_vmem, hard)
-            resource.setrlimit(resource.RLIMIT_AS, (target_vmem, hard))
+            resource.setrlimit(resource.RLIMIT_AS, (target_vmem, target_vmem))
         except (OSError, ValueError):
             pass
 
@@ -161,6 +163,7 @@ def _install_security_barrier(
         "xmlrpc",
         "ssl",
         "_ssl",
+        "resource",
     })
     blocked_fullnames = frozenset({
         "http.client",
@@ -182,10 +185,14 @@ def _install_security_barrier(
         "subprocess.Popen",
         "sys._getframe",
     })
-    realpath = os.path.realpath
-    abspath = os.path.abspath
-    commonpath = os.path.commonpath
-    fsdecode = os.fsdecode
+    _lstat = os.lstat
+    _readlink = os.readlink
+    _getcwd = os.getcwd
+    _s_islnk = stat.S_ISLNK
+    _fsdecode = os.fsdecode
+    _raw_os_open = os.open
+    _raw_posix = sys.modules.get("posix")
+    _raw_posix_open = getattr(_raw_posix, "open", None) if _raw_posix is not None else None
     write_open_flags = (
         getattr(os, "O_WRONLY", 1)
         | getattr(os, "O_RDWR", 2)
@@ -194,18 +201,67 @@ def _install_security_barrier(
         | getattr(os, "O_TRUNC", 512)
     )
 
+    def _private_realpath(raw_path):
+        path_str = _fsdecode(raw_path)
+        if not path_str:
+            path_str = _getcwd()
+        elif not path_str.startswith("/"):
+            cwd = _getcwd()
+            path_str = (cwd.rstrip("/") or "") + "/" + path_str
+        stack = [part for part in path_str.split("/") if part and part != "."]
+        stack.reverse()
+        resolved = ""
+        seen = {}
+        while stack:
+            part = stack.pop()
+            if part == "..":
+                if resolved:
+                    idx = resolved.rfind("/")
+                    resolved = resolved[:idx] if idx > 0 else ""
+                continue
+            candidate = resolved + "/" + part
+            if candidate in seen:
+                if seen[candidate] is None:
+                    resolved = candidate
+                    continue
+                resolved = seen[candidate]
+                continue
+            try:
+                st = _lstat(candidate)
+            except OSError:
+                resolved = candidate
+                continue
+            if _s_islnk(st.st_mode):
+                seen[candidate] = None
+                try:
+                    link_target = _readlink(candidate)
+                except OSError:
+                    resolved = candidate
+                    continue
+                if link_target.startswith("/"):
+                    resolved = ""
+                link_parts = [p for p in link_target.split("/") if p and p != "."]
+                link_parts.reverse()
+                stack.extend(link_parts)
+                if len(seen) > 128:
+                    return candidate
+            else:
+                resolved = candidate
+        return resolved or "/"
+
     def _under_root(path_val, root):
         if not root:
             return False
-        try:
-            return commonpath([path_val, root]) == root
-        except ValueError:
-            return False
+        norm_root = root.rstrip("/") or "/"
+        norm_path = path_val.rstrip("/") or "/"
+        if norm_root == "/":
+            return norm_path.startswith("/")
+        return norm_path == norm_root or norm_path.startswith(norm_root + "/")
 
     def _check_scratch_write(raw_path, event_name):
         if not isinstance(raw_path, (str, bytes)):
             raise PermissionError(f"Sandbox blocked {event_name} on non-path descriptor")
-        target = realpath(abspath(fsdecode(raw_path)))
+        target = _private_realpath(raw_path)
         if (
             not _under_root(target, scratch_real)
             or _under_root(target, ws_real)
@@ -233,7 +289,7 @@ def _install_security_barrier(
         elif event == "os.chdir":
             raise PermissionError("Sandbox blocked os.chdir outside scratch dir")
         elif event in ("os.listdir", "os.scandir") and args and isinstance(args[0], (str, bytes)):
-            target = realpath(abspath(fsdecode(args[0])))
+            target = _private_realpath(args[0])
             if not any(_under_root(target, root) for root in allowed_read_roots):
                 raise PermissionError(
                     f"Sandbox blocked directory read outside allowed roots: '{target}'"
@@ -258,7 +314,7 @@ def _install_security_barrier(
                 _check_scratch_write(args[0], event)
                 _check_scratch_write(args[1], event)
         elif event == "open" and args and isinstance(args[0], (str, bytes)):
-            target = realpath(abspath(fsdecode(args[0])))
+            target = _private_realpath(args[0])
             mode = args[1] if len(args) > 1 else None
             flags = args[2] if len(args) > 2 else 0
             is_write = (
@@ -273,6 +329,15 @@ def _install_security_barrier(
                 raise PermissionError(
                     f"Sandbox blocked file read outside allowed roots: '{target}'"
                 )
+
+    def _safe_os_open(path, flags, mode=0o777, *, dir_fd=None):
+        if dir_fd is not None:
+            raise PermissionError("Sandbox blocked os.open with dir_fd")
+        return _raw_os_open(path, flags, mode)
+
+    os.open = _safe_os_open
+    if _raw_posix is not None and _raw_posix_open is not None:
+        _raw_posix.open = _safe_os_open
 
     os.environ.clear()
 
@@ -388,6 +453,8 @@ def main() -> int:
             if _k != "__builtins__":
                 old_main.__dict__.pop(_k, None)
     real_stdout = _sys.stdout
+    real_sys_stdout = _sys.__stdout__
+    real_sys_stderr = _sys.__stderr__
 
     results = {}
     for check_id, code in checks.items():
@@ -403,6 +470,8 @@ def main() -> int:
             if workspace_dir not in _sys.path:
                 _sys.path.insert(0, workspace_dir)
         try:
+            _sys.__stdout__ = stdout_buf
+            _sys.__stderr__ = stderr_buf
             with _contextlib.redirect_stdout(stdout_buf), _contextlib.redirect_stderr(stderr_buf):
                 compiled = compile(code, f"<sandbox:{check_id}>", "exec")
                 exec(compiled, exec_globals, exec_globals)
@@ -410,6 +479,9 @@ def main() -> int:
             ok = False
             error = f"{type(exc).__name__}: {exc}"
             stderr_buf.write(_traceback.format_exc())
+        finally:
+            _sys.__stdout__ = real_sys_stdout
+            _sys.__stderr__ = real_sys_stderr
         duration_ms = (_time.perf_counter() - start) * 1000.0
         results[check_id] = {
             "ok": ok,
@@ -645,13 +717,50 @@ class PythonSandbox:
 
             monitor_task = asyncio.create_task(_monitor_rss())
             timed_out = False
+            pipe_exceeded = False
             raw_stdout = b""
             raw_stderr = b""
+            max_pipe_bytes = 2 * 1024 * 1024
+
+            async def _read_bounded(
+                stream: asyncio.StreamReader | None,
+            ) -> tuple[bytes, bool]:
+                if stream is None:
+                    return b"", False
+                chunks: list[bytes] = []
+                total = 0
+                exceeded = False
+                while True:
+                    chunk = await stream.read(65536)
+                    if not chunk:
+                        break
+                    if not exceeded:
+                        remain = max_pipe_bytes - total
+                        if len(chunk) > remain:
+                            if remain > 0:
+                                chunks.append(chunk[:remain])
+                            total = max_pipe_bytes
+                            exceeded = True
+                            try:
+                                assert proc is not None
+                                proc.kill()
+                            except ProcessLookupError:
+                                pass
+                        else:
+                            chunks.append(chunk)
+                            total += len(chunk)
+                return b"".join(chunks), exceeded
+
             try:
-                raw_stdout, raw_stderr = await asyncio.wait_for(
-                    proc.communicate(),
+                (raw_stdout, out_over), (raw_stderr, err_over), _rc = await asyncio.wait_for(
+                    asyncio.gather(
+                        _read_bounded(proc.stdout),
+                        _read_bounded(proc.stderr),
+                        proc.wait(),
+                    ),
                     timeout=float(self.timeout_sec),
                 )
+                pipe_exceeded = out_over or err_over
             except TimeoutError:
                 timed_out = True
                 try:
@@ -673,6 +782,21 @@ class PythonSandbox:
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
             stderr_text = raw_stderr.decode("utf-8", errors="replace")
             stdout_text = raw_stdout.decode("utf-8", errors="replace")
+
+            if pipe_exceeded:
+                return {
+                    cid: SandboxResult(
+                        ok=False,
+                        stdout=stdout_text[:_MAX_EVIDENCE_STDOUT_CHARS],
+                        stderr=stderr_text[:_MAX_EVIDENCE_STDOUT_CHARS],
+                        exit_code=proc.returncode if proc.returncode is not None else -1,
+                        duration_ms=elapsed_ms,
+                        peak_rss_mb=round(peak_rss_mb, 2),
+                        timed_out=False,
+                        error="Sandbox output exceeded 2 MiB pipe limit",
+                    )
+                    for cid in checks
+                }
 
             if timed_out:
                 return {
@@ -757,7 +881,7 @@ class PythonSandbox:
             }
         finally:
             self._active_temp_dirs.discard(scratch_dir)
-            _force_cleanup_dir(scratch_dir)
+            await asyncio.to_thread(_force_cleanup_dir, scratch_dir)
 
     async def execute(
         self,

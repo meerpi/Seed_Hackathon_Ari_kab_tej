@@ -243,32 +243,44 @@ def _is_json_object_start(text: str, brace_idx: int, *, allow_single_quote: bool
 def _scan_balanced_spans(text: str, *, allow_single_quote: bool) -> list[tuple[int, int]]:
     """Return outermost balanced `{...}` JSON `(start, end)` spans in a single O(n) pass."""
     spans: list[tuple[int, int]] = []
-    stack: list[int] = []
-    in_quote: str | None = None
-    escaped = False
+    pos = 0
+    n = len(text)
+    while pos < n:
+        stack: list[int] = []
+        in_quote: str | None = None
+        escaped = False
 
-    for idx, ch in enumerate(text):
-        if in_quote is not None:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == in_quote:
-                in_quote = None
-            continue
+        for idx in range(pos, n):
+            ch = text[idx]
+            if in_quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_quote or (in_quote == "“" and ch == "”"):
+                    in_quote = None
+                continue
 
-        if stack and (
-            ch == '"'
-            or (allow_single_quote and ch == "'" and (idx == 0 or not text[idx - 1].isalnum()))
-        ):
-            in_quote = ch
-        elif ch == "{":
-            if stack or _is_json_object_start(text, idx, allow_single_quote=allow_single_quote):
-                stack.append(idx)
-        elif ch == "}" and stack:
-            start = stack.pop()
-            if not stack:
-                spans.append((start, idx + 1))
+            if stack and (
+                ch in {'"', "“"}
+                or (allow_single_quote and ch == "'" and (idx == 0 or not text[idx - 1].isalnum()))
+            ):
+                in_quote = ch
+            elif ch == "{":
+                if stack or _is_json_object_start(text, idx, allow_single_quote=allow_single_quote):
+                    stack.append(idx)
+            elif ch == "}" and stack:
+                start = stack.pop()
+                if not stack:
+                    spans.append((start, idx + 1))
+
+        if not stack:
+            break
+        # Only advance past an unclosed `{` if it was NOT a real JSON `"key": ...` object start
+        # (prevents extracting inner nested objects from truncated outer JSON payloads).
+        if re.match(r'\s*"[^"\n]+"\s*:', text[stack[0] + 1 :]):
+            break
+        pos = stack[0] + 1
 
     return spans
 
@@ -477,27 +489,48 @@ def scan_thought_hesitation(
                     )
 
     if logprobs:
+        # Build token-level entries plus merged consecutive numeric BPE spans (e.g. "42", ".", "5").
+        lp_candidates: list[tuple[set[str], float, str, float, float]] = []
+        run_toks: list[str] = []
+        run_margins: list[tuple[float, float, float]] = []
+
+        def _flush_run() -> None:
+            if len(run_toks) >= 2:
+                joined = "".join(run_toks)
+                j_nums = _norm_numbers(joined)
+                if j_nums:
+                    min_m, p0, p1 = min(run_margins, key=lambda x: x[0])
+                    lp_candidates.append((j_nums, min_m, joined.strip(), p0, p1))
+            run_toks.clear()
+            run_margins.clear()
+
         for entry in logprobs:
             tok = str(entry.get("token", ""))
-            tok_nums = _norm_numbers(tok)
-            if not tok_nums:
-                continue
             pairs = _extract_top_logprobs(entry)
-            if len(pairs) < 2:
-                continue
-            margin = pairs[0][1] - pairs[1][1]
+            margin = (pairs[0][1] - pairs[1][1]) if len(pairs) >= 2 else 999.0
+            if re.fullmatch(r"\s*[+-]?[\d.,]+%?\s*", tok) and len(pairs) >= 2:
+                run_toks.append(tok.strip())
+                run_margins.append((margin, pairs[0][1], pairs[1][1]))
+            else:
+                _flush_run()
+            tok_nums = _norm_numbers(tok)
+            if tok_nums and len(pairs) >= 2 and margin < 0.5:
+                lp_candidates.append((tok_nums, margin, tok.strip(), pairs[0][1], pairs[1][1]))
+        _flush_run()
+
+        for cand_nums, margin, tok_label, top1, top2 in lp_candidates:
             if margin >= 0.5:
                 continue
             severity = "hard" if margin < 0.2 else "soft"
             for node_id, text, claim_nums, _ in eligible:
                 if node_id in flags_by_node:
                     continue
-                if tok_nums & claim_nums:
+                if cand_nums & claim_nums:
                     flags_by_node[node_id] = HesitationFlag(
                         node_id=node_id,
                         claim_text=text,
-                        matched_phrase=f"low_logprob_margin({tok.strip()}={margin:.2f})",
-                        evidence_snippet=f"top1={pairs[0][1]:.2f}, top2={pairs[1][1]:.2f}",
+                        matched_phrase=f"low_logprob_margin({tok_label}={margin:.2f})",
+                        evidence_snippet=f"top1={top1:.2f}, top2={top2:.2f}",
                         severity=severity,
                     )
 

@@ -19,6 +19,8 @@ _NODE_REF_RE = re.compile(
     r"|\b(?:E_(?:sbx|file|web|fetch|prompt)|[FCADK]_T\d+|A_backoff)_[A-Za-z0-9_]+\b"
 )
 
+INACTIVE_STATUS_VALUES: frozenset[str] = frozenset({"REJECTED", "SUPERSEDED", "STALE", "DISPUTED"})
+
 STANDARD_CONSTANTS: dict[str, float] = {
     "seconds_per_minute": 60.0,
     "minutes_per_hour": 60.0,
@@ -310,17 +312,22 @@ _CURRENCY_NUM_RE = re.compile(
     + r"(?:(?<![A-Za-z\d])(?P<neg>[-\u2212]))?"
     + r"(?:(?P<sym>[₹\$€£¥])[ \t]*|(?P<code>\b(?:USD|EUR|GBP|JPY|CAD|AUD|CHF|INR)[ \t]+|\bRs\.?[ \t]*))"
     + rf"(?P<num>{_NUM_TOKEN})"
-    + r"(?:[ \t]*(?P<scale>thousand|million|billion|trillion|lakhs?|lacs?|crores?|mm|mn|bn|tn|cr|[KMBT])\b)?",
+    + r"(?:[ \t]*(?P<scale>thousand|million|billion|trillion|lakhs?|lacs?|crores?|mm|mn|bn|tn|cr)\b"
+    + r"|(?P<scale_tight>(?-i:[kKMBT]))(?![A-Za-z-]))?"
+    + r"(?:[ \t]*(?P<rate>/(?:year|yr|month|mo|week|wk|day|hr|h|min|s)\b))?",
     re.IGNORECASE,
 )
 _RANGE_CURRENCY_RE = re.compile(
     _APPROX_PREFIX_RE
     + r"(?:(?P<sym>[₹\$€£¥])[ \t]*|(?P<code>\b(?:USD|EUR|GBP|JPY|CAD|AUD|CHF|INR)[ \t]+|\bRs\.?[ \t]*))"
-    + rf"(?P<a>{_NUM_TOKEN})(?:[ \t]*(?P<scale_a>thousand|million|billion|trillion|lakhs?|lacs?|crores?|mm|mn|bn|tn|cr|[KMBT])\b)?"
+    + rf"(?P<a>{_NUM_TOKEN})"
+    + r"(?:[ \t]*(?P<scale_a>thousand|million|billion|trillion|lakhs?|lacs?|crores?|mm|mn|bn|tn|cr)\b"
+    + r"|(?P<scale_a_tight>(?-i:[kKMBT]))(?![A-Za-z-]))?"
     + r"[ \t]*[-–—][ \t]*"
     + r"(?:(?P<sym2>[₹\$€£¥])[ \t]*|(?P<code2>\b(?:USD|EUR|GBP|JPY|CAD|AUD|CHF|INR)[ \t]+|\bRs\.?[ \t]*))?"
     + rf"(?P<b>{_NUM_TOKEN})"
-    + r"(?:[ \t]*(?P<scale>thousand|million|billion|trillion|lakhs?|lacs?|crores?|mm|mn|bn|tn|cr|[KMBT])\b)?",
+    + r"(?:[ \t]*(?P<scale>thousand|million|billion|trillion|lakhs?|lacs?|crores?|mm|mn|bn|tn|cr)\b"
+    + r"|(?P<scale_tight>(?-i:[kKMBT]))(?![A-Za-z-]))?",
     re.IGNORECASE,
 )
 _RANGE_UNIT_RE = re.compile(
@@ -350,7 +357,7 @@ _NUM_UNIT_RE = re.compile(
     + r"(?:[ \t]*(?P<pct>%|percent\b|pct\b)"
     + r"|[ \t]*(?P<scale>thousand|million|billion|trillion|lakhs?|lacs?|crores?)\b"
     + rf"|(?P<unit_tight>{_UNIT_TIGHT_PAT})\b"
-    + r"|(?P<short_scale>[KMBT])\b"
+    + r"|(?P<short_scale>(?-i:[kKMBT]))(?![A-Za-z-])"
     + rf"|[ \t\-]+(?P<unit>{_UNIT_SPACED_PAT})\b)",
     re.IGNORECASE,
 )
@@ -465,7 +472,7 @@ def units_compatible(unit_a: str, unit_b: str) -> bool:
     for rate_u, base_u in ((ua, ub), (ub, ua)):
         if "/" in rate_u and "/" not in base_u:
             num_p, den_p = rate_u.split("/", 1)
-            if num_p == base_u and den_p in {"days", "weeks", "months", "years"}:
+            if num_p == base_u and den_p == "months":
                 return True
     return ua.lower() == ub.lower()
 
@@ -555,7 +562,7 @@ class NumericMatcher:
     ) -> list[ExtractedQuantity]:
         """Extract empirical quantities while excluding structural IDs, URLs, and small structural counts."""
         masked = self._mask_excluded_spans(text, mask_code_blocks=mask_code_blocks)
-        occupied: list[tuple[int, int]] = []
+        occupied_mask = bytearray(len(text))
         results: list[ExtractedQuantity] = []
 
         def _add_span(
@@ -569,7 +576,7 @@ class NumericMatcher:
             prec: int,
             approx: bool,
         ) -> None:
-            occupied.append((span_start, span_end))
+            occupied_mask[span_start:span_end] = b"\x01" * (span_end - span_start)
             results.append(
                 ExtractedQuantity(
                     raw_text=text[span_start:span_end].strip(),
@@ -598,8 +605,7 @@ class NumericMatcher:
             _add_span(m.start(), m.end(), val, unit, norm_val, norm_unit, scale, prec, approx)
 
         def _free(m: re.Match[str]) -> bool:
-            s, e = m.start(), m.end()
-            return not any(not (e <= os or s >= oe) for os, oe in occupied)
+            return not any(occupied_mask[m.start() : m.end()])
 
         for m in _ISO_DATE_RE.finditer(masked):
             if _free(m):
@@ -617,13 +623,15 @@ class NumericMatcher:
             if not _free(m):
                 continue
             unit = _currency_unit_from_groups(m.group("sym"), m.group("code"))
-            shared_scale = _SCALE_MAP.get((m.group("scale") or "").strip().lower(), 1.0)
-            scale_a = _SCALE_MAP.get((m.group("scale_a") or "").strip().lower(), shared_scale)
+            shared_scale_raw = (m.group("scale") or m.group("scale_tight") or "").strip().lower()
+            shared_scale = _SCALE_MAP.get(shared_scale_raw, 1.0)
+            scale_a_raw = (m.group("scale_a") or m.group("scale_a_tight") or "").strip().lower()
+            scale_a = _SCALE_MAP.get(scale_a_raw, shared_scale)
             unit_b = _currency_unit_from_groups(m.group("sym2"), m.group("code2")) or unit
             approx = bool(_IS_APPROX_RE.match(text[m.start() : m.end()].strip()))
             a_str, b_str = m.group("a"), m.group("b")
             va, vb = _parse_num_token(a_str), _parse_num_token(b_str)
-            occupied.append((m.start(), m.end()))
+            occupied_mask[m.start() : m.end()] = b"\x01" * (m.end() - m.start())
             _add_span(
                 m.start(),
                 m.end("a"),
@@ -660,7 +668,7 @@ class NumericMatcher:
             va, vb = _parse_num_token(a_str), _parse_num_token(b_str)
             scale_word = (m.group("scale") or "").strip().lower()
             unit_raw = (m.group("unit_tight") or m.group("unit") or "").strip()
-            occupied.append((m.start(), m.end()))
+            occupied_mask[m.start() : m.end()] = b"\x01" * (m.end() - m.start())
             for idx_ep, (num_s, num_v, sp_s, sp_e) in enumerate(
                 ((a_str, va, m.start(), m.end("a")), (b_str, vb, m.start("b"), m.end()))
             ):
@@ -683,7 +691,7 @@ class NumericMatcher:
             va, vb = _parse_num_token(a_str), _parse_num_token(b_str)
             nva, nua = normalize_value_and_unit(va, lead_u)
             nvb, nub = normalize_value_and_unit(vb, lead_u)
-            occupied.append((m.start(), m.end()))
+            occupied_mask[m.start() : m.end()] = b"\x01" * (m.end() - m.start())
             _add_span(
                 m.start("a"),
                 m.end("a"),
@@ -712,7 +720,7 @@ class NumericMatcher:
                 continue
             a_str, b_str = m.group("a"), m.group("b")
             va, vb = _parse_num_token(a_str), _parse_num_token(b_str)
-            occupied.append((m.start(), m.end()))
+            occupied_mask[m.start() : m.end()] = b"\x01" * (m.end() - m.start())
             _add_span(
                 m.start("a"), m.end("a"), va, "", va, "", 1.0, _precision_decimals(a_str), False
             )
@@ -725,15 +733,19 @@ class NumericMatcher:
                 continue
             num_str = m.group("num")
             val = (-1.0 if m.group("neg") else 1.0) * _parse_num_token(num_str)
-            scale = _SCALE_MAP.get((m.group("scale") or "").strip().lower(), 1.0)
-            unit = _currency_unit_from_groups(m.group("sym"), m.group("code"))
+            scale_raw = (m.group("scale") or m.group("scale_tight") or "").strip().lower()
+            scale = _SCALE_MAP.get(scale_raw, 1.0)
+            base_unit = _currency_unit_from_groups(m.group("sym"), m.group("code"))
+            rate_part = (m.group("rate") or "").strip()
+            unit = f"{base_unit}{rate_part}" if rate_part else base_unit
+            nv, nu = normalize_value_and_unit(val * scale, unit)
             prec = _precision_decimals(num_str)
             _add(
                 m,
                 val,
                 unit,
-                val * scale,
-                unit,
+                nv,
+                nu,
                 scale,
                 prec,
                 bool(_IS_APPROX_RE.match(text[m.start() : m.end()].strip())),
@@ -863,7 +875,13 @@ class NumericMatcher:
 
         # Percentage <-> decimal ratio equivalence (14% <-> 0.14).
         if ext_unit == "%" and norm_target_unit in {"", "ratio", "fraction"}:
-            if abs(ext_val - (norm_target_val * 100.0)) <= tol:
+            pct_tol = _tol_for(
+                norm_target_val * 100.0,
+                extracted.precision_decimals,
+                extracted.scale_factor,
+                extracted.is_approximate,
+            )
+            if abs(ext_val - (norm_target_val * 100.0)) <= pct_tol:
                 return True
         if norm_target_unit == "%" and ext_unit in {"", "ratio", "fraction"}:
             r_half = (
@@ -901,6 +919,7 @@ def sanitize_python_constraint_expr(raw: Any, *, unwrap_assert: bool = True) -> 
 __all__ = [
     "CURRENCY_CODES",
     "ExtractedQuantity",
+    "INACTIVE_STATUS_VALUES",
     "NumericMatcher",
     "STANDARD_CONSTANTS",
     "URL_RE",

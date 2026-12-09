@@ -80,7 +80,9 @@ class RunOrchestrator:
             default_agent_id="lead",
         )
         workspace_listing: list[str] | None = (
-            intake_ws.list_files() if intake_ws.jail_root is not None else None
+            await asyncio.to_thread(intake_ws.list_files)
+            if intake_ws.jail_root is not None
+            else None
         )
 
         started_at = datetime.now(UTC)
@@ -94,11 +96,12 @@ class RunOrchestrator:
             phase="planning",
             started_at=started_at,
         )
-        if self._store.get_run_status(rid) is None:
-            self._store.create_run(status, prompt)
+        if await asyncio.to_thread(self._store.get_run_status, rid) is None:
+            await asyncio.to_thread(self._store.create_run, status, prompt)
         else:
-            self._store.update_run_status(status)
-        self._store.append_event(
+            await asyncio.to_thread(self._store.update_run_status, status)
+        await asyncio.to_thread(
+            self._store.append_event,
             rid,
             "run_started",
             {
@@ -131,12 +134,14 @@ class RunOrchestrator:
         active_ws = intake_ws
         main_failed = False
         terminal_state = False
+        status_lock = asyncio.Lock()
         budget = BudgetGovernor(self._config.profile)
 
         try:
             projector = PromptProjector(EPISTEMIC_CONSTITUTION, META_SKILLS)
             lead = LeadArchitect(llm, projector, budget, self._config.profile)
-            self._store.append_event(
+            await asyncio.to_thread(
+                self._store.append_event,
                 rid,
                 "planning_started",
                 {
@@ -175,7 +180,8 @@ class RunOrchestrator:
                 )
             )
             await scadg.sync_tasks(plan.tasks)
-            self._store.append_event(
+            await asyncio.to_thread(
+                self._store.append_event,
                 rid,
                 "plan_compiled",
                 {
@@ -236,17 +242,18 @@ class RunOrchestrator:
                 web_enabled=self._config.enable_web_search,
             )
 
-            status = status.model_copy(
-                update={
-                    "state": RunState.RUNNING,
-                    "progress": 0.15,
-                    "phase": "executing_dag",
-                    "llm_calls": budget.calls_used,
-                    "input_tokens": budget.tokens_in,
-                    "output_tokens": budget.tokens_out,
-                }
-            )
-            self._store.update_run_status(status)
+            async with status_lock:
+                status = status.model_copy(
+                    update={
+                        "state": RunState.RUNNING,
+                        "progress": 0.15,
+                        "phase": "executing_dag",
+                        "llm_calls": budget.calls_used,
+                        "input_tokens": budget.tokens_in,
+                        "output_tokens": budget.tokens_out,
+                    }
+                )
+                await asyncio.to_thread(self._store.update_run_status, status)
             await _emit_progress(progress_cb, 0.15, "executing_dag")
 
             scheduler = DAGScheduler(
@@ -265,8 +272,6 @@ class RunOrchestrator:
                 profile=self._config.profile,
                 run_id=rid,
             )
-
-            status_lock = asyncio.Lock()
 
             async def _on_dag_progress(prog: float, phase: str) -> None:
                 nonlocal status
@@ -317,18 +322,22 @@ class RunOrchestrator:
                         "output_tokens": budget.tokens_out,
                     }
                 )
-                self._store.update_run_status(status)
+                await asyncio.to_thread(self._store.update_run_status, status)
             await _emit_progress(progress_cb, 0.85, "synthesizing")
 
             synthesizer = Synthesizer(llm, projector, det_gate, budget, self._config.profile)
             final_snap = scadg.get_snapshot()
+            synth_snap = (
+                final_snap if apply_patches else final_snap.model_copy(update={"patches": []})
+            )
             final_answer, _post_tickets = await synthesizer.compile_final_answer(
                 static_prefix,
-                final_snap,
+                synth_snap,
                 blind_output=blind_output,
                 user_prompt=prompt,
             )
-            self._store.append_event(
+            await asyncio.to_thread(
+                self._store.append_event,
                 rid,
                 "synthesis_completed",
                 {"final_answer": final_answer, "length": len(final_answer)},
@@ -371,8 +380,9 @@ class RunOrchestrator:
                         "finished_at": datetime.now(UTC),
                     }
                 )
-                self._store.update_run_status(final_status)
-            self._store.append_event(
+                await asyncio.to_thread(self._store.update_run_status, final_status)
+            await asyncio.to_thread(
+                self._store.append_event,
                 rid,
                 "run_completed",
                 {
@@ -395,55 +405,74 @@ class RunOrchestrator:
             )
         except asyncio.CancelledError:
             main_failed = True
-            terminal_state = True
-            self._store.update_run_status(
-                status.model_copy(
-                    update={
-                        "state": RunState.CANCELLED,
-                        "phase": "cancelled",
-                        "llm_calls": budget.calls_used,
-                        "input_tokens": budget.tokens_in,
-                        "output_tokens": budget.tokens_out,
-                        "finished_at": datetime.now(UTC),
-                        "error": "Run cancelled",
-                    }
+
+            async def _persist_cancelled() -> None:
+                nonlocal terminal_state
+                async with status_lock:
+                    terminal_state = True
+                    await asyncio.to_thread(
+                        self._store.update_run_status,
+                        status.model_copy(
+                            update={
+                                "state": RunState.CANCELLED,
+                                "phase": "cancelled",
+                                "llm_calls": budget.calls_used,
+                                "input_tokens": budget.tokens_in,
+                                "output_tokens": budget.tokens_out,
+                                "finished_at": datetime.now(UTC),
+                                "error": "Run cancelled",
+                            }
+                        ),
+                    )
+                await asyncio.to_thread(
+                    self._store.append_event, rid, "run_cancelled", {"run_id": rid}
                 )
-            )
-            self._store.append_event(rid, "run_cancelled", {"run_id": rid})
+
+            try:
+                await asyncio.shield(_persist_cancelled())
+            except BaseException:
+                pass
             raise
         except Exception as exc:
             main_failed = True
-            terminal_state = True
-            self._store.update_run_status(
-                status.model_copy(
-                    update={
-                        "state": RunState.FAILED,
-                        "phase": "failed",
-                        "llm_calls": budget.calls_used,
-                        "input_tokens": budget.tokens_in,
-                        "output_tokens": budget.tokens_out,
-                        "finished_at": datetime.now(UTC),
-                        "error": f"{type(exc).__name__}: {exc}",
-                    }
+            async with status_lock:
+                terminal_state = True
+                await asyncio.to_thread(
+                    self._store.update_run_status,
+                    status.model_copy(
+                        update={
+                            "state": RunState.FAILED,
+                            "phase": "failed",
+                            "llm_calls": budget.calls_used,
+                            "input_tokens": budget.tokens_in,
+                            "output_tokens": budget.tokens_out,
+                            "finished_at": datetime.now(UTC),
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    ),
                 )
+            await asyncio.to_thread(
+                self._store.append_event,
+                rid,
+                "run_failed",
+                {"error": f"{type(exc).__name__}: {exc}"},
             )
-            self._store.append_event(rid, "run_failed", {"error": f"{type(exc).__name__}: {exc}"})
             raise
         finally:
             cleanup_exc: BaseException | None = None
             try:
-                await active_ws.flush_pending_commits()
+                await asyncio.shield(active_ws.flush_pending_commits())
             except BaseException as exc:
                 cleanup_exc = exc
-            active_ws.cleanup_overlays()
-            sandbox.cleanup_all()
+            await asyncio.to_thread(active_ws.cleanup_overlays)
+            await asyncio.to_thread(sandbox.cleanup_all)
             if owns_llm and isinstance(llm, LLMClient):
                 try:
-                    await llm.aclose()
+                    await asyncio.shield(llm.aclose())
                 except BaseException as exc:
                     if cleanup_exc is None:
                         cleanup_exc = exc
-            self._store.flush_and_evict(rid)
+            await asyncio.to_thread(self._store.flush_and_evict, rid)
             if cleanup_exc is not None and not main_failed:
                 raise cleanup_exc
 

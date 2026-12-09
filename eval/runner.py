@@ -30,7 +30,7 @@ from chain_of_command.graph.models import (
     StrictModel,
 )
 from chain_of_command.graph.store import RunStore
-from chain_of_command.llm.client import LLMClient
+from chain_of_command.llm.client import LLMClient, validate_endpoint_credentials
 from chain_of_command.mcp_server.server import (
     resolve_default_baseline,
     resolve_default_orchestrator,
@@ -188,11 +188,20 @@ async def run_5_world_eval(
 
         team_fn = orchestrator_factory or resolve_default_orchestrator
         base_fn = baseline_factory or resolve_default_baseline
+        if orchestrator_factory is None:
+            validate_endpoint_credentials(t_cfg.endpoint)
+        if baseline_factory is None:
+            validate_endpoint_credentials(b_cfg.endpoint)
+        if judge_llm is None and judge_config is not None:
+            validate_endpoint_credentials(judge_config.endpoint)
 
         active_judge = judge_llm
         if active_judge is None and judge_config is not None:
             owned_judge = LLMClient(judge_config.endpoint)
             active_judge = owned_judge
+
+        if output_dir is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
 
         with tempfile.TemporaryDirectory(prefix="coc_eval_") as tmp_str:
             tmp_root = Path(tmp_str)
@@ -285,20 +294,24 @@ async def run_5_world_eval(
                     and status_by_id.get(e.source_id) not in inactive_statuses
                     and status_by_id.get(e.target_id) not in inactive_statuses
                 )
-                world_results.append(
-                    WorldResult(
-                        world_id=world.world_id,
-                        domain=world.domain,
-                        title=world.title,
-                        team_run_id=team_res.run_id,
-                        baseline_run_id=base_res.run_id,
-                        blind_winner=report.blind_winner,
-                        judge_rationale=report.judge_rationale,
-                        team_contradictions=contradictions,
-                        team_metrics=report.team,
-                        baseline_metrics=report.baseline,
-                    )
+                world_result = WorldResult(
+                    world_id=world.world_id,
+                    domain=world.domain,
+                    title=world.title,
+                    team_run_id=team_res.run_id,
+                    baseline_run_id=base_res.run_id,
+                    blind_winner=report.blind_winner,
+                    judge_rationale=report.judge_rationale,
+                    team_contradictions=contradictions,
+                    team_metrics=report.team,
+                    baseline_metrics=report.baseline,
                 )
+                world_results.append(world_result)
+                if output_dir is not None:
+                    (output_dir / f"world_{world.world_id}.json").write_text(
+                        world_result.model_dump_json(indent=2),
+                        encoding="utf-8",
+                    )
 
         n = len(world_results)
         judged = [r for r in world_results if r.blind_winner is not None]

@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import tempfile
+import threading
 import uuid
 import weakref
 from collections.abc import Coroutine
@@ -42,7 +43,15 @@ _SKIP_DIRS: frozenset[str] = frozenset(
     }
 )
 _MAX_SEARCH_FILE_BYTES = 5 * 1024 * 1024
+_MAX_READ_FILE_BYTES = 5 * 1024 * 1024
+_MAX_EVIDENCE_EXCERPT_CHARS = 32_000
+_MAX_OVERLAY_BYTES = 50 * 1024 * 1024
+_REDOS_NESTED_QUANT_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*{]")
 _WORKSPACE_LOCKS: weakref.WeakValueDictionary[Path, asyncio.Lock] = weakref.WeakValueDictionary()
+_WORKSPACE_SYNC_LOCKS: weakref.WeakValueDictionary[Path, threading.RLock] = (
+    weakref.WeakValueDictionary()
+)
+_SYNC_LOCK_GUARD = threading.Lock()
 _MAX_CACHED_RUN_ROOTS = 128
 
 
@@ -52,6 +61,15 @@ def _get_canonical_lock(resolved_root: Path) -> asyncio.Lock:
         lock = asyncio.Lock()
         _WORKSPACE_LOCKS[resolved_root] = lock
     return lock
+
+
+def _get_canonical_sync_lock(resolved_root: Path) -> threading.RLock:
+    with _SYNC_LOCK_GUARD:
+        lock = _WORKSPACE_SYNC_LOCKS.get(resolved_root)
+        if lock is None:
+            lock = threading.RLock()
+            _WORKSPACE_SYNC_LOCKS[resolved_root] = lock
+        return lock
 
 
 async def _await_yielded(value: Any) -> Any:
@@ -157,9 +175,12 @@ class WorkspaceTools:
         self._run_id = run_id or scadg.get_snapshot().run_id
         self._default_agent_id = default_agent_id
         self._staged: dict[str, StagedPatch] = {}
+        self._shadowed_staged: dict[str, list[StagedPatch]] = {}
         self._overlays: list[Path] = []
+        self._overlay_cache: dict[tuple[str, str], Path] = {}
         self._evidence_counter = 0
         self._pending_commits: set[asyncio.Task[Any]] = set()
+        self._commit_errors: list[BaseException] = []
 
         effective_root: Path | None = None
         if server_workspace_root is not None:
@@ -259,16 +280,27 @@ class WorkspaceTools:
             return
         task = loop.create_task(_resume_started_coro(first_yield, coro))
         self._pending_commits.add(task)
-        task.add_done_callback(self._pending_commits.discard)
+
+        def _on_commit_done(done_task: asyncio.Task[Any]) -> None:
+            self._pending_commits.discard(done_task)
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    self._commit_errors.append(exc)
+
+        task.add_done_callback(_on_commit_done)
 
     async def flush_pending_commits(self) -> None:
         """Await any background evidence commits scheduled from sync calls and surface errors."""
-        if not self._pending_commits:
-            return
-        results = await asyncio.gather(*list(self._pending_commits), return_exceptions=True)
-        for res in results:
-            if isinstance(res, BaseException):
-                raise res
+        if self._pending_commits:
+            results = await asyncio.gather(*list(self._pending_commits), return_exceptions=True)
+            for res in results:
+                if isinstance(res, BaseException):
+                    self._commit_errors.append(res)
+        if self._commit_errors:
+            err = self._commit_errors.pop(0)
+            self._commit_errors.clear()
+            raise err
 
     def list_files(self) -> list[str]:
         """List all regular files strictly inside the workspace jail as sorted POSIX paths."""
@@ -296,6 +328,10 @@ class WorkspaceTools:
         resolved, rel_posix = self._resolve_in_jail(path, allow_missing=False)
         if not resolved.is_file():
             raise IsADirectoryError(f"Path is not a file: {path}")
+        if resolved.stat().st_size > _MAX_READ_FILE_BYTES:
+            raise ValueError(
+                f"Workspace file '{rel_posix}' exceeds {_MAX_READ_FILE_BYTES // (1024 * 1024)} MiB read cap."
+            )
 
         raw_bytes = resolved.read_bytes()
         sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
@@ -307,13 +343,18 @@ class WorkspaceTools:
         selected = lines[start_idx - 1 : end_idx]
         actual_end = max(start_idx, min(len(lines), end_idx)) if selected else start_idx
         excerpt = "\n".join(selected)
+        evidence_excerpt = (
+            excerpt[: _MAX_EVIDENCE_EXCERPT_CHARS - 16] + "\n... [truncated]"
+            if len(excerpt) > _MAX_EVIDENCE_EXCERPT_CHARS
+            else excerpt
+        )
 
         self._evidence_counter += 1
         node = EvidenceNode(
             id=f"E_file_{self._evidence_counter}_{sha256_hex[:8]}",
             source_type=EvidenceSourceType.FILE,
             locator=f"{rel_posix}:L{start_idx}-L{actual_end}",
-            quote_or_stdout=excerpt,
+            quote_or_stdout=evidence_excerpt,
             code_hash=sha256_hex,
             owner_agent=self._default_agent_id,
             verified=True,
@@ -324,10 +365,13 @@ class WorkspaceTools:
     def search_files(self, pattern: str) -> list[str]:
         """Search files strictly inside the workspace jail for regex or literal matches."""
         jail = self._require_jail()
-        try:
-            regex = re.compile(pattern)
-        except re.error:
+        if _REDOS_NESTED_QUANT_RE.search(pattern):
             regex = re.compile(re.escape(pattern))
+        else:
+            try:
+                regex = re.compile(pattern)
+            except re.error:
+                regex = re.compile(re.escape(pattern))
 
         matches: list[str] = []
         for rel_posix in self.list_files():
@@ -368,6 +412,9 @@ class WorkspaceTools:
         """Stage a file modification in memory without touching disk until apply_run_patches."""
         resolved, rel_posix = self._resolve_in_jail(path, allow_missing=True)
         self._check_ownership(agent_id, rel_posix)
+        existing_patch = self._staged.get(rel_posix)
+        if existing_patch is not None and existing_patch.agent_id != agent_id:
+            self._shadowed_staged.setdefault(rel_posix, []).append(existing_patch)
 
         original_sha256: str | None = None
         if resolved.exists() and resolved.is_file():
@@ -383,6 +430,7 @@ class WorkspaceTools:
             applied=False,
         )
         self._staged[rel_posix] = patch
+        self._overlay_cache.clear()
         return patch
 
     def restore_agent_staged_patches(
@@ -393,26 +441,57 @@ class WorkspaceTools:
         """Roll back an agent's uncommitted edits from a discarded OCC retry without touching siblings."""
         for rel_path in [k for k, v in self._staged.items() if v.agent_id == agent_id]:
             self._staged.pop(rel_path, None)
+            shadowed = self._shadowed_staged.get(rel_path)
+            if shadowed:
+                self._staged[rel_path] = shadowed.pop()
+                if not shadowed:
+                    self._shadowed_staged.pop(rel_path, None)
         for patch in prior_patches:
             self._staged[patch.relative_path] = patch.model_copy(deep=True)
+        self._overlay_cache.clear()
 
     def overlay_dir(self, run_id: str) -> Path:
-        """Create a temporary workspace copy with staged patches for ``run_id`` applied."""
+        """Create (or reuse cached) temporary workspace copy with staged patches for ``run_id`` applied."""
         jail = self._require_jail()
+        run_patches = sorted(
+            (p for p in self._staged.values() if p.run_id == run_id),
+            key=lambda p: p.relative_path,
+        )
+        digest_h = hashlib.sha256()
+        for patch in run_patches:
+            digest_h.update(patch.relative_path.encode("utf-8"))
+            digest_h.update(b"\x00")
+            digest_h.update(patch.new_content.encode("utf-8"))
+            digest_h.update(b"\x00")
+        cache_key = (run_id, digest_h.hexdigest())
+        cached = self._overlay_cache.get(cache_key)
+        if cached is not None and cached.exists():
+            return cached
+
         tmp_dir = Path(tempfile.mkdtemp(prefix=f"coc_overlay_{run_id}_"))
         self._overlays.append(tmp_dir)
 
+        total_copied = 0
         for rel_posix in self.list_files():
             src = jail / rel_posix
+            try:
+                fsize = src.stat().st_size
+            except OSError:
+                continue
+            total_copied += fsize
+            if total_copied > _MAX_OVERLAY_BYTES:
+                raise ValueError(
+                    f"Workspace overlay exceeds {_MAX_OVERLAY_BYTES // (1024 * 1024)} MiB copy limit."
+                )
             dst = tmp_dir / rel_posix
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
-        for rel_posix, patch in self._staged.items():
-            if patch.run_id == run_id:
-                dst = tmp_dir / rel_posix
-                _atomic_write_text(dst, patch.new_content)
+        for patch in run_patches:
+            dst = tmp_dir / patch.relative_path
+            _atomic_write_text(dst, patch.new_content)
 
+        self._overlay_cache[cache_key] = tmp_dir
         return tmp_dir
 
     def cleanup_overlays(self) -> None:
@@ -420,6 +499,7 @@ class WorkspaceTools:
         for overlay in self._overlays:
             shutil.rmtree(overlay, ignore_errors=True)
         self._overlays.clear()
+        self._overlay_cache.clear()
 
     async def apply_run_patches(
         self,
@@ -437,80 +517,86 @@ class WorkspaceTools:
             return []
 
         lock = _get_canonical_lock(jail)
+        sync_lock = _get_canonical_sync_lock(jail)
         async with lock:
-            backups: list[PatchBackup] = []
-            resolved_targets: list[tuple[StagedPatch, Path]] = []
+            with sync_lock:
+                backups: list[PatchBackup] = []
+                resolved_targets: list[tuple[StagedPatch, Path]] = []
 
-            for patch in patches:
-                target, rel_posix = self._resolve_in_jail(patch.relative_path, allow_missing=True)
-                if target.exists() and not target.is_file():
-                    raise IsADirectoryError(f"Patch target is not a regular file: '{rel_posix}'.")
-                existed = target.exists() and target.is_file()
-                if existed:
-                    raw_bytes = target.read_bytes()
-                    if strict_cas:
-                        disk_sha = hashlib.sha256(raw_bytes).hexdigest()
-                        if patch.original_sha256 is None:
-                            raise RuntimeError(
-                                f"Workspace conflict: '{rel_posix}' was created on disk since patch was staged."
-                            )
-                        if disk_sha != patch.original_sha256:
-                            raise RuntimeError(
-                                f"Workspace conflict: '{rel_posix}' was modified on disk since patch was staged."
-                            )
-                    try:
-                        prev_content: str | None = raw_bytes.decode("utf-8")
-                    except UnicodeDecodeError as exc:
-                        raise ValueError(
-                            f"Cannot safely backup/patch non-UTF-8 file '{rel_posix}'."
-                        ) from exc
-                else:
-                    if strict_cas and patch.original_sha256 is not None:
-                        raise RuntimeError(
-                            f"Workspace conflict: '{rel_posix}' was deleted on disk since patch was staged."
-                        )
-                    prev_content = None
-                backups.append(
-                    PatchBackup(
-                        run_id=run_id,
-                        relative_path=rel_posix,
-                        existed_before=existed,
-                        previous_content=prev_content,
+                for patch in patches:
+                    target, rel_posix = self._resolve_in_jail(
+                        patch.relative_path, allow_missing=True
                     )
-                )
-                resolved_targets.append((patch, target))
-
-            self._RUN_JAIL_ROOTS[run_id] = jail
-            while len(self._RUN_JAIL_ROOTS) > _MAX_CACHED_RUN_ROOTS:
-                self._RUN_JAIL_ROOTS.pop(next(iter(self._RUN_JAIL_ROOTS)))
-            store.save_patch_backups(backups)
-
-            applied_paths: list[str] = []
-            written_backups: list[PatchBackup] = []
-            try:
-                for (patch, target), backup in zip(resolved_targets, backups, strict=True):
-                    _atomic_write_text(target, patch.new_content)
-                    written_backups.append(backup)
-                    applied_paths.append(patch.relative_path)
-            except BaseException:
-                # Roll back any files already written in this batch.
-                for backup in reversed(written_backups):
-                    target = jail / backup.relative_path
-                    if backup.existed_before:
-                        _atomic_write_text(target, backup.previous_content or "")
+                    if target.exists() and not target.is_file():
+                        raise IsADirectoryError(
+                            f"Patch target is not a regular file: '{rel_posix}'."
+                        )
+                    existed = target.exists() and target.is_file()
+                    if existed:
+                        raw_bytes = target.read_bytes()
+                        if strict_cas:
+                            disk_sha = hashlib.sha256(raw_bytes).hexdigest()
+                            if patch.original_sha256 is None:
+                                raise RuntimeError(
+                                    f"Workspace conflict: '{rel_posix}' was created on disk since patch was staged."
+                                )
+                            if disk_sha != patch.original_sha256:
+                                raise RuntimeError(
+                                    f"Workspace conflict: '{rel_posix}' was modified on disk since patch was staged."
+                                )
+                        try:
+                            prev_content: str | None = raw_bytes.decode("utf-8")
+                        except UnicodeDecodeError as exc:
+                            raise ValueError(
+                                f"Cannot safely backup/patch non-UTF-8 file '{rel_posix}'."
+                            ) from exc
                     else:
-                        target.unlink(missing_ok=True)
-                raise
+                        if strict_cas and patch.original_sha256 is not None:
+                            raise RuntimeError(
+                                f"Workspace conflict: '{rel_posix}' was deleted on disk since patch was staged."
+                            )
+                        prev_content = None
+                    backups.append(
+                        PatchBackup(
+                            run_id=run_id,
+                            relative_path=rel_posix,
+                            existed_before=existed,
+                            previous_content=prev_content,
+                        )
+                    )
+                    resolved_targets.append((patch, target))
 
-            for patch, _target in resolved_targets:
-                self._staged[patch.relative_path] = patch.model_copy(update={"applied": True})
+                self._RUN_JAIL_ROOTS[run_id] = jail
+                while len(self._RUN_JAIL_ROOTS) > _MAX_CACHED_RUN_ROOTS:
+                    self._RUN_JAIL_ROOTS.pop(next(iter(self._RUN_JAIL_ROOTS)))
+                store.save_patch_backups(backups)
 
-            store.append_event(
-                run_id,
-                "patches_applied",
-                {"jail_root": str(jail), "paths": applied_paths},
-            )
-            return applied_paths
+                applied_paths: list[str] = []
+                written_backups: list[PatchBackup] = []
+                try:
+                    for (patch, target), backup in zip(resolved_targets, backups, strict=True):
+                        _atomic_write_text(target, patch.new_content)
+                        written_backups.append(backup)
+                        applied_paths.append(patch.relative_path)
+                except BaseException:
+                    # Roll back any files already written in this batch.
+                    for backup in reversed(written_backups):
+                        target = jail / backup.relative_path
+                        if backup.existed_before:
+                            _atomic_write_text(target, backup.previous_content or "")
+                        else:
+                            target.unlink(missing_ok=True)
+                    raise
+
+                for patch, _target in resolved_targets:
+                    self._staged[patch.relative_path] = patch.model_copy(update={"applied": True})
+
+                store.append_event(
+                    run_id,
+                    "patches_applied",
+                    {"jail_root": str(jail), "paths": applied_paths},
+                )
+                return applied_paths
 
     @classmethod
     def rollback_run_patches(
@@ -555,26 +641,28 @@ class WorkspaceTools:
             )
 
         restored: list[str] = []
-        # Restore in reverse order so multi-write backups settle to the earliest pre-edit state.
-        for backup in reversed(backups):
-            target = Path(os.path.realpath(str(resolved_jail / backup.relative_path)))
-            if not cls._is_within(target, resolved_jail):
-                raise PermissionError(
-                    f"Backup path '{backup.relative_path}' escapes workspace jail '{resolved_jail}'."
-                )
-            if backup.existed_before:
-                _atomic_write_text(target, backup.previous_content or "")
-            else:
-                target.unlink(missing_ok=True)
-            restored.append(backup.relative_path)
+        sync_lock = _get_canonical_sync_lock(resolved_jail)
+        with sync_lock:
+            # Restore in reverse order so multi-write backups settle to the earliest pre-edit state.
+            for backup in reversed(backups):
+                target = Path(os.path.realpath(str(resolved_jail / backup.relative_path)))
+                if not cls._is_within(target, resolved_jail):
+                    raise PermissionError(
+                        f"Backup path '{backup.relative_path}' escapes workspace jail '{resolved_jail}'."
+                    )
+                if backup.existed_before:
+                    _atomic_write_text(target, backup.previous_content or "")
+                else:
+                    target.unlink(missing_ok=True)
+                restored.append(backup.relative_path)
 
-        store.append_event(
-            run_id,
-            "patches_rolled_back",
-            {"jail_root": str(resolved_jail), "paths": restored},
-        )
-        cls._RUN_JAIL_ROOTS.pop(run_id, None)
-        return restored
+            store.append_event(
+                run_id,
+                "patches_rolled_back",
+                {"jail_root": str(resolved_jail), "paths": restored},
+            )
+            cls._RUN_JAIL_ROOTS.pop(run_id, None)
+            return restored
 
 
 def resolve_jailed_workspace_path(

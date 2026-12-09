@@ -322,7 +322,28 @@ class LoopController:
         protected_ids = {
             n.id for n in (*snapshot.constraints, *snapshot.prompt_facts, *snapshot.evidence)
         }
-        supersedable_ids = snapshot_node_ids - protected_ids
+        disputed_ids = {
+            n.id
+            for n in (
+                *snapshot.figures,
+                *snapshot.assumptions,
+                *snapshot.claims,
+                *snapshot.decisions,
+            )
+            if n.status == NodeStatus.DISPUTED
+        }
+        supersedable_ids = snapshot_node_ids - protected_ids - disputed_ids - task_node_ids
+        used_backoff_ids = set(snapshot_node_ids)
+
+        def _unique_backoff_id(prefix: str) -> str:
+            cand = prefix
+            idx = 2
+            while cand in used_backoff_ids:
+                cand = f"{prefix}_{idx}"
+                idx += 1
+            used_backoff_ids.add(cand)
+            return cand
+
         active_cond_targets = {
             n.id
             for n in (
@@ -370,6 +391,8 @@ class LoopController:
                 )
                 if self._budget is not None:
                     self._budget.record_call(resp.input_tokens, resp.output_tokens)
+                    for _ in range(int(getattr(llm, "last_repair_calls", 0) or 0)):
+                        self._budget.record_call(0, 0)
                 payload = (
                     parsed.payload if parsed.payload and isinstance(parsed.payload, dict) else None
                 )
@@ -410,7 +433,9 @@ class LoopController:
                                 ev, sbx_res = await sandbox.execute(
                                     py_check, transient_scadg, "conformal_backoff"
                                 )
-                                if sbx_res.ok and sbx_res.stdout.strip():
+                                if not sbx_res.ok:
+                                    continue
+                                if sbx_res.stdout.strip():
                                     threshold = sbx_res.stdout.strip()[:200]
                                     py_ev = ev
                             if not val_range or not threshold:
@@ -419,7 +444,8 @@ class LoopController:
                                 new_evidence.append(py_ev)
                             handled_ids.add(nid)
                             draft_parts.append(revised_text)
-                            a_id = f"A_backoff_{nid}"
+                            a_id = _unique_backoff_id(f"A_backoff_{nid}")
+                            c_id = _unique_backoff_id(f"{nid}_backed_off")
                             new_assumptions.append(
                                 AssumptionNode(
                                     id=a_id,
@@ -433,7 +459,7 @@ class LoopController:
                             )
                             new_claims.append(
                                 ClaimNode(
-                                    id=f"{nid}_backed_off",
+                                    id=c_id,
                                     text=revised_text,
                                     epistemic_tier=EpistemicTier.EXPLICIT_ASSUMPTION,
                                     supported_by=[a_id],
@@ -444,7 +470,7 @@ class LoopController:
                             if nid in supersedable_ids:
                                 new_edges.append(
                                     GraphEdge(
-                                        source_id=f"{nid}_backed_off",
+                                        source_id=c_id,
                                         target_id=nid,
                                         edge_type=EdgeType.SUPERSEDES,
                                         reason="Conformal back-off promoted to explicit assumption",
@@ -459,9 +485,10 @@ class LoopController:
                             cond_target = str(item.get("conditional_on") or "").strip()
                             handled_ids.add(nid)
                             draft_parts.append(revised_text)
+                            cond_id = _unique_backoff_id(f"{nid}_conditional")
                             new_claims.append(
                                 ClaimNode(
-                                    id=f"{nid}_conditional",
+                                    id=cond_id,
                                     text=revised_text,
                                     epistemic_tier=EpistemicTier.KNOWLEDGE_GAP,
                                     supported_by=[],
@@ -472,7 +499,7 @@ class LoopController:
                             if nid in supersedable_ids:
                                 new_edges.append(
                                     GraphEdge(
-                                        source_id=f"{nid}_conditional",
+                                        source_id=cond_id,
                                         target_id=nid,
                                         edge_type=EdgeType.SUPERSEDES,
                                         reason="Conformal back-off replaced conflicting claim with conditional branch",
@@ -481,7 +508,7 @@ class LoopController:
                             if cond_target in active_cond_targets and cond_target != nid:
                                 new_edges.append(
                                     GraphEdge(
-                                        source_id=f"{nid}_conditional",
+                                        source_id=cond_id,
                                         target_id=cond_target,
                                         edge_type=EdgeType.CONDITIONAL_ON,
                                         reason="Preserved unresolved contradiction as conditional branch",
@@ -492,9 +519,10 @@ class LoopController:
                             handled_ids.add(nid)
                             draft_parts.append(revised_text)
                             tier = EpistemicTier.KNOWLEDGE_GAP
+                            bo_id = _unique_backoff_id(f"{nid}_backed_off")
                             new_claims.append(
                                 ClaimNode(
-                                    id=f"{nid}_backed_off",
+                                    id=bo_id,
                                     text=revised_text,
                                     epistemic_tier=tier,
                                     supported_by=[],
@@ -505,7 +533,7 @@ class LoopController:
                             if nid in supersedable_ids:
                                 new_edges.append(
                                     GraphEdge(
-                                        source_id=f"{nid}_backed_off",
+                                        source_id=bo_id,
                                         target_id=nid,
                                         edge_type=EdgeType.SUPERSEDES,
                                         reason=f"Conformal back-off ({strategy or 'MARK_KNOWLEDGE_GAP'})",
@@ -554,9 +582,10 @@ class LoopController:
                     if orig_claim
                     else f"Conditional position for {nid} pending conflict resolution."
                 )
+                cond_det_id = _unique_backoff_id(f"{nid}_conditional")
                 fallback_claims.append(
                     ClaimNode(
-                        id=f"{nid}_conditional",
+                        id=cond_det_id,
                         text=f"[CONDITIONAL_BRANCH] {safe_text}",
                         epistemic_tier=EpistemicTier.KNOWLEDGE_GAP,
                         supported_by=[],
@@ -567,10 +596,20 @@ class LoopController:
                 if nid in supersedable_ids:
                     fallback_edges.append(
                         GraphEdge(
-                            source_id=f"{nid}_conditional",
+                            source_id=cond_det_id,
                             target_id=nid,
                             edge_type=EdgeType.SUPERSEDES,
                             reason="Deterministic fallback preserving unresolved contradiction transparently.",
+                        )
+                    )
+                cond_partner = next(iter(sorted(active_cond_targets - {nid})), None)
+                if cond_partner is not None:
+                    fallback_edges.append(
+                        GraphEdge(
+                            source_id=cond_det_id,
+                            target_id=cond_partner,
+                            edge_type=EdgeType.CONDITIONAL_ON,
+                            reason="Preserved unresolved contradiction as conditional branch",
                         )
                     )
             else:
@@ -598,9 +637,10 @@ class LoopController:
                         }
                     )
                 )
+                gap_id = _unique_backoff_id(f"{nid}_gap")
                 fallback_claims.append(
                     ClaimNode(
-                        id=f"{nid}_gap",
+                        id=gap_id,
                         text=(
                             f"[KNOWLEDGE_GAP] {stripped} "
                             f"(Requires direct primary-source verification: {reasons}.)"
@@ -614,7 +654,7 @@ class LoopController:
                 if nid in supersedable_ids:
                     fallback_edges.append(
                         GraphEdge(
-                            source_id=f"{nid}_gap",
+                            source_id=gap_id,
                             target_id=nid,
                             edge_type=EdgeType.SUPERSEDES,
                             reason="Deterministic Conformal Back-Off safety net.",

@@ -1230,3 +1230,124 @@ def test_http_byok_profile_autodetect_and_cors_preflight(tmp_path: Path) -> None
             assert unauth_post.status_code == 401
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_audit_hardening_http_configure_workspace_judge_and_result_status(
+    tmp_path: Path,
+) -> None:
+    """Verify HTTP configure_model block, unjailed workspace block, judge isolation, CORS, and get_task_result error."""
+    from unittest.mock import patch
+
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from chain_of_command.graph.models import LLMResponse
+    from chain_of_command.mcp_server.server import (
+        _HTTP_BYOK_HEADERS,
+        _HTTP_REQUEST_MODE,
+        _cors_config_for_origins,
+        _derive_allowed_origins,
+    )
+
+    cfg = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "openai",
+            "OPENAI_API_KEY": "sk-test",
+            "COC_DATA_DIR": str(tmp_path / "data"),
+        }
+    )
+    store = RunStore(tmp_path / "mcp_audit.db")
+    mcp, state = create_mcp_server(cfg, store)
+    try:
+        # 1. CORS / TransportSecuritySettings derive allowed_origins from hosts/explicit origins.
+        derived = _derive_allowed_origins(["coc.example.com"], ["https://ui.example.com"])
+        assert "https://ui.example.com" in derived
+        assert "https://coc.example.com" in derived
+        origins, origin_re = _cors_config_for_origins(derived)
+        assert "https://ui.example.com" in origins
+        assert origin_re is not None
+
+        # 2. HTTP mode blocks configure_model and unjailed workspace_path.
+        token = _HTTP_REQUEST_MODE.set("http")
+        try:
+            with pytest.raises(PermissionError, match="workspace-root"):
+                state.validate_workspace_path(str(tmp_path / "ws"), cfg)
+            async with Client(mcp) as client:
+                cfg_res = await client.call_tool(
+                    "configure_model", {"provider": "openai", "model": "gpt-4o-mini"}
+                )
+                assert cfg_res.is_error
+                assert "HTTP" in str(cfg_res.content)
+        finally:
+            _HTTP_REQUEST_MODE.reset(token)
+
+        # 3. get_task_result raises ToolError on FAILED runs rather than masquerading as empty result.
+        fail_status = RunStatus(
+            run_id="run_fail_1",
+            run_type="team",
+            state=RunState.FAILED,
+            profile=cfg.profile.name,
+            model=cfg.endpoint.model,
+            error="Boom failure",
+        )
+        store.create_run(fail_status, "Fail prompt")
+        async with Client(mcp) as client:
+            fail_res = await client.call_tool("get_task_result", {"run_id": "run_fail_1"})
+            assert fail_res.is_error
+            assert "Boom failure" in str(fail_res.content)
+
+        # 4. compare_runs isolates judge credentials from request X-LLM-* worker headers.
+        for rid, r_kind, ans in (
+            ("run_cmp_t", "team", "Cost is $100 based on prompt."),
+            ("run_cmp_b", "baseline", "Cost is $100."),
+        ):
+            r_lit: Literal["team", "baseline"] = "team" if r_kind == "team" else "baseline"
+            st = RunStatus(
+                run_id=rid,
+                run_type=r_lit,
+                state=RunState.COMPLETED,
+                profile=cfg.profile.name,
+                model=cfg.endpoint.model,
+                progress=1.0,
+            )
+            store.create_run(st, "Cost is $100.")
+            store.append_event(
+                rid,
+                "run_completed",
+                {"run_type": r_lit, "prompt": "Cost is $100.", "final_answer": ans},
+            )
+
+        seen_judge_models: list[str] = []
+
+        class _JudgeCaptureClient:
+            def __init__(self, endpoint: Any) -> None:
+                seen_judge_models.append(f"{endpoint.provider}:{endpoint.model}:{endpoint.api_key}")
+
+            async def complete(self, *_args: Any, **_kwargs: Any) -> Any:
+                return LLMResponse(text='{"winner": "TIE", "rationale": "Equal."}', model="judge")
+
+            async def aclose(self) -> None:
+                return None
+
+        assert issubclass(ToolError, Exception)
+        hdr_tok = _HTTP_BYOK_HEADERS.set(
+            {"provider": "anthropic", "model": "claude-haiku-4-5", "api_key": "sk-worker"}
+        )
+        try:
+            with patch("chain_of_command.mcp_server.server.LLMClient", _JudgeCaptureClient):
+                async with Client(mcp) as client:
+                    await client.call_tool(
+                        "compare_runs",
+                        {
+                            "team_run_id": "run_cmp_t",
+                            "baseline_run_id": "run_cmp_b",
+                            "judge_model": "gpt-4o",
+                            "judge_provider": "openai",
+                        },
+                    )
+        finally:
+            _HTTP_BYOK_HEADERS.reset(hdr_tok)
+        assert seen_judge_models == ["openai:gpt-4o:sk-test"]
+    finally:
+        await state.shutdown()
+        store.close()

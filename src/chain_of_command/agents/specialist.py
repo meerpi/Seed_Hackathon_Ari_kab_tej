@@ -33,6 +33,7 @@ from chain_of_command.graph.models import (
     FigureOrigin,
     GraphDelta,
     GraphEdge,
+    LLMResponse,
     MessageIntent,
     NodeStatus,
     PeerEnvelope,
@@ -615,10 +616,11 @@ class SpecialistRunner:
     ) -> str:
         try:
             if tool_name == "list_files":
-                files = self._ws.list_files()
+                files = await asyncio.to_thread(self._ws.list_files)
                 return json.dumps({"files": files[:150], "total": len(files)})
             if tool_name == "read_file":
-                ev, excerpt = self._ws.read_file(
+                ev, excerpt = await asyncio.to_thread(
+                    self._ws.read_file,
                     str(args.get("path", "")),
                     start_line=int(args.get("start_line", 1) or 1),
                     end_line=int(args.get("end_line", 200) or 200),
@@ -629,7 +631,7 @@ class SpecialistRunner:
                 return f"[Evidence {ev.id} | {ev.locator}]\n{excerpt}"
             if tool_name == "search_files":
                 pattern = str(args.get("pattern", ""))
-                hits = self._ws.search_files(pattern)[:80]
+                hits = (await asyncio.to_thread(self._ws.search_files, pattern))[:80]
                 ev = EvidenceNode(
                     id=f"E_search_{uuid.uuid4().hex[:8]}",
                     source_type=EvidenceSourceType.FILE,
@@ -661,7 +663,8 @@ class SpecialistRunner:
                         "Tool error (stage_file_edit): missing required 'new_content' argument. "
                         'Pass {"tool": "stage_file_edit", "args": {"path": "...", "new_content": "..."}}.'
                     )
-                patch = self._ws.stage_file_edit(
+                patch = await asyncio.to_thread(
+                    self._ws.stage_file_edit,
                     agent_id,
                     edit_path,
                     str(raw_content),
@@ -687,7 +690,7 @@ class SpecialistRunner:
                         'Pass {"tool": "python_sandbox", "args": {"code": "print(...)"}}.'
                     )
                 ro_ws = (
-                    self._ws.overlay_dir(self._run_id)
+                    await asyncio.to_thread(self._ws.overlay_dir, self._run_id)
                     if isinstance(self._ws, WorkspaceTools) and self._ws.staged_patches
                     else getattr(self._ws, "jail_root", None)
                 )
@@ -834,7 +837,7 @@ class SpecialistRunner:
         if not compute_items and not fig_jobs:
             return payload, None
 
-        code_lines: list[str] = ["import json, math"]
+        code_lines: list[str] = ["import json as _coc_json, math as _coc_math"]
         var_names: list[str] = []
         for var, expr in compute_items:
             code_lines.append(f"{var} = ({expr})")
@@ -854,16 +857,20 @@ class SpecialistRunner:
         code_lines.append(
             "_coc_vals = {k: float(globals()[k]) for k in "
             + repr(var_names)
-            + " if isinstance(globals().get(k), (int, float)) and not isinstance(globals().get(k), bool) and math.isfinite(float(globals()[k]))}"
+            + " if isinstance(globals().get(k), (int, float)) and not isinstance(globals().get(k), bool) and _coc_math.isfinite(float(globals()[k]))}"
         )
-        code_lines.append(f"print({_COMPUTED_SENTINEL!r} + json.dumps(_coc_vals))")
+        code_lines.append(f"print({_COMPUTED_SENTINEL!r} + _coc_json.dumps(_coc_vals))")
 
-        jail_root = getattr(self._ws, "jail_root", None)
+        ro_ws = (
+            await asyncio.to_thread(self._ws.overlay_dir, self._run_id)
+            if isinstance(self._ws, WorkspaceTools) and self._ws.staged_patches
+            else getattr(self._ws, "jail_root", None)
+        )
         ev, res = await self._sandbox.execute(
             "\n".join(code_lines),
             self._scadg,
             task.assigned_agent,
-            ro_workspace=jail_root,
+            ro_workspace=ro_ws,
         )
         if not res.ok:
             if allow_retry:
@@ -897,7 +904,7 @@ class SpecialistRunner:
         h_figs: list[Any] = h_figs_val if isinstance(h_figs_val, list) else []
         env: dict[str, float] = {k: v for k, v in computed.items() if not k.startswith("_coc_f_")}
         mismatches: list[str] = []
-        wrong_to_right: list[tuple[str, str]] = []
+        wrong_to_right: list[tuple[str, str, bool]] = []
 
         for idx, vname, expr, is_explicit in fig_jobs:
             if vname not in computed or idx >= len(h_figs) or not isinstance(h_figs[idx], dict):
@@ -906,21 +913,27 @@ class SpecialistRunner:
             item = h_figs[idx]
             fid = str(item.get("id") or f"F_{task.task_id}_{idx + 1}").strip()
             env[fid] = exact_val
+            fig_mismatched = False
             if not is_explicit:
                 old_val = item.get("value")
                 if isinstance(old_val, int | float) and not isinstance(old_val, bool):
-                    if not math.isclose(float(old_val), exact_val, rel_tol=1e-3, abs_tol=1e-6):
+                    old_f = float(old_val)
+                    if not math.isclose(old_f, exact_val, rel_tol=1e-3, abs_tol=1e-6):
+                        fig_mismatched = True
                         mismatches.append(
                             f"{fid}: formula '{expr}' = {_format_computed_num(exact_val)} (you wrote {old_val})"
                         )
+                        raw_old = str(int(old_f)) if old_f.is_integer() else str(old_val)
+                        is_small = (old_f.is_integer() and -12.0 <= old_f <= 12.0) or len(
+                            raw_old.lstrip("-")
+                        ) <= 1
                         wrong_to_right.append(
-                            (_format_computed_num(float(old_val)), _format_computed_num(exact_val))
+                            (_format_computed_num(old_f), _format_computed_num(exact_val), is_small)
                         )
-                        raw_old = str(int(old_val)) if float(old_val).is_integer() else str(old_val)
-                        wrong_to_right.append((raw_old, _format_computed_num(exact_val)))
+                        wrong_to_right.append((raw_old, _format_computed_num(exact_val), is_small))
             unit = str(item.get("unit") or "").strip()
             item["value"] = exact_val
-            if is_explicit or not item.get("raw_text") or mismatches:
+            if is_explicit or not item.get("raw_text") or fig_mismatched:
                 item["raw_text"] = f"{_format_computed_num(exact_val)} {unit}".strip()
             item["origin"] = FigureOrigin.COMPUTED.value
             srcs = _coerce_ref_ids(
@@ -948,11 +961,26 @@ class SpecialistRunner:
                 ),
                 text,
             )
-            for bad, good in wrong_to_right:
+            for bad, good, small_guard in wrong_to_right:
                 if bad and bad != good:
+
+                    def _replace_match(
+                        m: re.Match[str],
+                        g: str = good,
+                        guard_small: bool = small_guard,
+                        cur_text: str = out,
+                    ) -> str:
+                        if guard_small and re.search(
+                            r"(?:\b(?:phase|step|stage|tier|rule|section|option|level|task|part|chapter|item|figure|table|version)\s+|#\s*)$",
+                            cur_text[: m.start()],
+                            re.IGNORECASE,
+                        ):
+                            return m.group(0)
+                        return g
+
                     out = re.sub(
                         rf"(?<![A-Za-z0-9_.])(?<!\d,){re.escape(bad)}(?![A-Za-z0-9_]|\.[A-Za-z0-9]|,\d)",
-                        lambda _m, g=good: g,
+                        _replace_match,
                         out,
                     )
             return out
@@ -969,6 +997,12 @@ class SpecialistRunner:
                     dec["action"] = _subst(dec["action"])
         return hydrated, None
 
+    def _record_llm_call(self, resp: LLMResponse) -> None:
+        self._budget.record_call(resp.input_tokens, resp.output_tokens)
+        repair_calls = max(0, int(getattr(self._llm, "last_repair_calls", 0)))
+        for _ in range(repair_calls):
+            self._budget.record_call(0, 0)
+
     async def execute_task(
         self,
         task: TaskNode,
@@ -977,8 +1011,13 @@ class SpecialistRunner:
     ) -> SpecialistResult:
         """Run the bounded ReAct + P2P loop for `task`, returning its coerced `GraphDelta`."""
         agent_id = task.assigned_agent
+        rem_fn = getattr(self._budget, "remaining_calls", None)
+        init_rem = rem_fn() if callable(rem_fn) else None
+        first_turn_final = (1 >= self._max_turns) or (isinstance(init_rem, int) and init_rem <= 2)
         initial_inbox = await self._drain_inbox(agent_id)
-        initial_user = f"{brief}\n\n{self._protocol_instructions(tools_allowed=True)}"
+        initial_user = (
+            f"{brief}\n\n{self._protocol_instructions(tools_allowed=not first_turn_final)}"
+        )
         if initial_inbox:
             initial_user += "\n\nINBOX_MESSAGES:\n" + "\n".join(initial_inbox)
         messages: list[dict[str, str]] = [
@@ -993,7 +1032,6 @@ class SpecialistRunner:
         turns_used = 0
 
         for turn in range(self._max_turns):
-            rem_fn = getattr(self._budget, "remaining_calls", None)
             rem_calls = rem_fn() if callable(rem_fn) else None
             low_calls = isinstance(rem_calls, int) and rem_calls <= 2
             final_turn = (turn + 1 >= self._max_turns) or low_calls
@@ -1014,7 +1052,7 @@ class SpecialistRunner:
                 max_tokens=self._profile.max_output_tokens_reasoning,
                 thinking_mode=t_mode,
             )
-            self._budget.record_call(resp.input_tokens, resp.output_tokens)
+            self._record_llm_call(resp)
             turns_used += 1
             last_thinking = resp.thinking or parsed.thinking or last_thinking
             last_logprobs = resp.logprobs or last_logprobs
@@ -1168,7 +1206,7 @@ class SpecialistRunner:
                     max_tokens=self._profile.max_output_tokens_reasoning,
                     thinking_mode="off",
                 )
-                self._budget.record_call(s_resp.input_tokens, s_resp.output_tokens)
+                self._record_llm_call(s_resp)
                 turns_used += 1
                 s_payload = s_parsed.payload if isinstance(s_parsed.payload, dict) else None
                 if s_payload is not None:
@@ -1177,9 +1215,7 @@ class SpecialistRunner:
                     )
             break
 
-        inbox_left = await self._drain_inbox(agent_id)
-        if inbox_left and not last_payload:
-            last_payload = {"draft_text": last_text}
+        await self._drain_inbox(agent_id)
 
         delta, draft_text = _coerce_delta(last_payload, task)
         return SpecialistResult(

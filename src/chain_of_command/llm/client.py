@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -25,7 +26,9 @@ _DEFAULT_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
 }
 _REASONING_MODEL_RE = re.compile(r"(?:^|/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)", re.IGNORECASE)
-_ANTHROPIC_NON_THINKING_RE = re.compile(r"claude-3-(?:haiku|opus|5-)", re.IGNORECASE)
+_ANTHROPIC_NON_THINKING_RE = re.compile(
+    r"claude-(?:2|3-(?:haiku|sonnet|opus|5-)|3\.5-)", re.IGNORECASE
+)
 _GEMINI_LEVEL_MODEL_RE = re.compile(
     r"gemini-(?:3|4)(?:[.\-]|$)|(?:flash|pro)-latest|gemini-omni",
     re.IGNORECASE,
@@ -83,15 +86,15 @@ def _gemini_thinking_config(
         if any(tag in lowered for tag in ("2.5", "thinking")):
             return {"thinkingBudget": 0}
         return None
-    if thinking_budget is not None:
+    if thinking_budget is not None and any(tag in lowered for tag in ("2.5", "thinking")):
         if "2.5-pro" in lowered:
             budget = max(128, int(thinking_budget))
         else:
             budget = thinking_budget
         return {"thinkingBudget": budget, "includeThoughts": True}
-    if thinking_mode == "low":
-        return {"thinkingBudget": 1024, "includeThoughts": True}
     if any(tag in lowered for tag in ("2.5", "thinking")):
+        if thinking_mode == "low":
+            return {"thinkingBudget": 1024, "includeThoughts": True}
         return {"includeThoughts": True}
     return None
 
@@ -136,6 +139,7 @@ class LLMClient:
         self._max_retries = max(1, max_retries)
         self._retry_delay = max(0.0, retry_delay)
         self._http = httpx.AsyncClient(timeout=timeout, transport=transport)
+        self.last_repair_calls: int = 0
 
     async def aclose(self) -> None:
         """Close the underlying `httpx.AsyncClient`."""
@@ -176,6 +180,7 @@ class LLMClient:
         thinking_mode: ThinkingMode = "default",
     ) -> tuple[LLMResponse, ParsedOutput]:
         """Run a reasoning turn, then trigger one cheap think-off JSON repair call only if needed."""
+        self.last_repair_calls = 0
         is_nim = "integrate.api.nvidia.com" in self._base_url().lower()
         if is_nim:
             resp = await self._complete_raw(
@@ -209,12 +214,18 @@ class LLMClient:
                 ),
             },
         ]
+        is_openai_reasoning = self.endpoint.provider in {"openai", "openrouter"} and bool(
+            _REASONING_MODEL_RE.search(self.endpoint.model)
+        )
         if (resp.finish_reason or "").lower() in {"length", "max_tokens"}:
             repair_max_tokens = min(max(max_tokens, 3072), 4096)
+        elif is_openai_reasoning:
+            repair_max_tokens = max(max_tokens, 1024)
         elif len(resp.text) > 400 or resp.output_tokens >= 400 or max_tokens >= 2048:
             repair_max_tokens = min(max(max_tokens, 2048), 4096)
         else:
             repair_max_tokens = min(512, max_tokens)
+        self.last_repair_calls = 1
         repair_resp = await self._complete_raw(
             repair_messages,
             temperature=0.0,
@@ -308,6 +319,8 @@ class LLMClient:
         last_exc: Exception | None = None
         is_prod_delay = self._retry_delay >= 0.1
         max_429_attempts = max(self._max_retries, 7) if is_prod_delay else max(self._max_retries, 5)
+        total_slept = 0.0
+        max_total_sleep = 60.0
         attempt = 0
         while attempt < max_429_attempts:
             try:
@@ -320,10 +333,15 @@ class LLMClient:
                         backoff = min(max(backoff, 5.0 * (attempt + 1)), 25.0)
                     elif resp.status_code == 503 and is_prod_delay:
                         backoff = min(max(backoff, 2.5 * (attempt + 1)), 15.0)
+                    if is_prod_delay:
+                        backoff *= random.uniform(0.75, 1.0)
                     retry_after = _parse_retry_after(resp.headers.get("retry-after"))
-                    await asyncio.sleep(max(backoff, retry_after or 0.0))
-                    attempt += 1
-                    continue
+                    wait_sec = max(backoff, retry_after or 0.0)
+                    if not is_prod_delay or total_slept + wait_sec <= max_total_sleep:
+                        await asyncio.sleep(wait_sec)
+                        total_slept += wait_sec
+                        attempt += 1
+                        continue
                 try:
                     resp.raise_for_status()
                 except httpx.HTTPStatusError as exc:

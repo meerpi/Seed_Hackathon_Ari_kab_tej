@@ -204,7 +204,6 @@ class DAGScheduler:
                 )
                 return []
 
-            stale_triggered_nodes: list[str] = []
             occ_retries = 0
             draft_ids_to_clean: set[str] = set()
             clean_prior_ids: set[str] = set()
@@ -271,7 +270,6 @@ class DAGScheduler:
                         1 for p in staged if getattr(p, "agent_id", None) == task.assigned_agent
                     ) > len(agent_staged_before)
 
-                stale_triggered_nodes.extend(commit_res.stale_node_ids)
                 if commit_res.collisions:
                     await self._notify_collisions(commit_res.collisions, task.assigned_agent)
 
@@ -291,33 +289,40 @@ class DAGScheduler:
                 )
                 existing_3a_targets = {t.target_node_id for t in stage3a_tickets}
                 for col in commit_res.collisions:
-                    if (
-                        col.losing_node_id
-                        and col.losing_node_id in submitted_set
-                        and col.losing_node_id not in existing_3a_targets
-                    ):
-                        other = col.winning_node_id or (
+                    target_col_id: str | None = None
+                    other_col_id: str | None = None
+                    if col.losing_node_id and col.losing_node_id in submitted_set:
+                        target_col_id = col.losing_node_id
+                        other_col_id = col.winning_node_id or (
                             col.node_a if col.losing_node_id == col.node_b else col.node_b
                         )
+                    elif col.losing_node_id is None:
+                        if col.node_b in submitted_set:
+                            target_col_id = col.node_b
+                            other_col_id = col.node_a
+                        elif col.node_a in submitted_set:
+                            target_col_id = col.node_a
+                            other_col_id = col.node_b
+                    if target_col_id and target_col_id not in existing_3a_targets:
                         stage3a_tickets.append(
                             RejectionTicket(
                                 ticket_id=(
-                                    f"col_{task.task_id}_{task.rework_count}_{col.losing_node_id}"
+                                    f"col_{task.task_id}_{task.rework_count}_{target_col_id}"
                                 ),
-                                target_node_id=col.losing_node_id,
+                                target_node_id=target_col_id,
                                 defect_class=DefectClass.CONTRADICTION,
                                 auditor_name="scadg",
                                 concrete_evidence=(
                                     col.reason
-                                    or f"Figure {col.losing_node_id} lost provenance collision against {other}."
+                                    or f"Figure {target_col_id} conflicted with {other_col_id}."
                                 ),
                                 required_fix=(
-                                    f"Reconcile {col.losing_node_id} with higher-provenance figure {other}."
+                                    f"Reconcile {target_col_id} with conflicting figure {other_col_id}."
                                 ),
                                 severity="hard",
                             )
                         )
-                        existing_3a_targets.add(col.losing_node_id)
+                        existing_3a_targets.add(target_col_id)
                 if (
                     not stage3a_tickets
                     and not submitted_ids
@@ -359,25 +364,30 @@ class DAGScheduler:
                     )
                     if snap_now_status.get(nid) not in _NON_PROMOTABLE_STATUSES
                 ]
-                if not stage3a_tickets and audit_ids and not self._budget.exhausted():
-                    task.status = TaskStatus.AUDITING
-                    await self._sync_state(all_tasks)
-                    await self._emit_task_progress(all_tasks, task, progress_cb)
-                    verdict = await self._auditors.audit_specialist(
-                        snap_now,
-                        task.task_id,
-                        audit_ids,
-                        merged=self._profile.merged_blind_audit or self._budget.is_degraded_mode(),
-                    )
-                    ticketed_3b = {t.target_node_id for t in verdict.tickets}
-                    audited_3b_ids.update(set(audit_ids) - ticketed_3b)
-                    promoted_param_ids.update(set(verdict.promoted_node_ids) - ticketed_3b)
-                    stage3b_tickets.extend(verdict.tickets)
-                    if promoted_param_ids:
-                        await self._scadg.set_node_statuses(
-                            {nid: NodeStatus.VERIFIED for nid in promoted_param_ids},
-                            parametric_verified_ids=promoted_param_ids,
+                stage3b_skipped_budget = False
+                if not stage3a_tickets and audit_ids:
+                    if not self._budget.exhausted():
+                        task.status = TaskStatus.AUDITING
+                        await self._sync_state(all_tasks)
+                        await self._emit_task_progress(all_tasks, task, progress_cb)
+                        verdict = await self._auditors.audit_specialist(
+                            snap_now,
+                            task.task_id,
+                            audit_ids,
+                            merged=self._profile.merged_blind_audit
+                            or self._budget.is_degraded_mode(),
                         )
+                        ticketed_3b = {t.target_node_id for t in verdict.tickets}
+                        audited_3b_ids.update(set(audit_ids) - ticketed_3b)
+                        promoted_param_ids.update(set(verdict.promoted_node_ids) - ticketed_3b)
+                        stage3b_tickets.extend(verdict.tickets)
+                        if promoted_param_ids:
+                            await self._scadg.set_node_statuses(
+                                {nid: NodeStatus.VERIFIED for nid in promoted_param_ids},
+                                parametric_verified_ids=promoted_param_ids,
+                            )
+                    else:
+                        stage3b_skipped_budget = True
 
                 all_tickets = [*stage3a_tickets, *stage3b_tickets]
                 valid_tickets = [
@@ -388,6 +398,13 @@ class DAGScheduler:
                     valid_tickets,
                     self._scadg.get_snapshot(),
                 )
+
+                if decision.action == LoopActionType.ACCEPT and stage3b_skipped_budget:
+                    task.status = TaskStatus.BACKED_OFF
+                    self._bus.mark_exited(task.assigned_agent)
+                    await self._sync_state(all_tasks)
+                    await self._emit_task_progress(all_tasks, task, progress_cb)
+                    return []
 
                 if decision.action == LoopActionType.ACCEPT:
                     current_set = set(submitted_ids)
@@ -405,18 +422,20 @@ class DAGScheduler:
                     status_updates: dict[str, NodeStatus] = {
                         nid: NodeStatus.VERIFIED for nid in promote_ids
                     }
-                    # Reject only active draft nodes left over from earlier attempts.
+                    # Reject/supersede leftover draft nodes from earlier attempts.
                     for stale_draft in draft_ids_to_clean - promote_ids:
-                        if status_by_id.get(stale_draft) not in _NON_PROMOTABLE_STATUSES:
+                        st_cur = status_by_id.get(stale_draft)
+                        if st_cur not in _NON_PROMOTABLE_STATUSES:
                             status_updates[stale_draft] = NodeStatus.REJECTED
+                        elif st_cur == NodeStatus.STALE:
+                            status_updates[stale_draft] = NodeStatus.SUPERSEDED
                     for stale_prior in prior_invalidated_ids - promote_ids - draft_ids_to_clean:
                         if status_by_id.get(stale_prior) in {NodeStatus.STALE, NodeStatus.DISPUTED}:
                             status_updates[stale_prior] = NodeStatus.SUPERSEDED
-                    stale_from_cleanup = await self._scadg.set_node_statuses(
+                    await self._scadg.set_node_statuses(
                         status_updates,
                         parametric_verified_ids=promoted_param_ids & promote_ids,
                     )
-                    stale_triggered_nodes.extend(stale_from_cleanup)
                     task.status = TaskStatus.VERIFIED
                     self._bus.mark_exited(task.assigned_agent)
                     await self._sync_state(all_tasks)
@@ -427,7 +446,7 @@ class DAGScheduler:
                         "node_committed",
                         {"task_id": task.task_id, "node_ids": sorted(promote_ids)},
                     )
-                    return stale_triggered_nodes
+                    return []
 
                 if decision.action == LoopActionType.REWORK and not self._budget.exhausted():
                     await self._restore_staged_patches(task.assigned_agent, agent_staged_before)
@@ -437,16 +456,32 @@ class DAGScheduler:
                         t.target_node_id for t in valid_tickets if t.target_node_id in candidate_set
                     }
                     if failed_targets:
-                        for claim in (*spec_res.delta.claims, *snap_now.claims):
-                            if getattr(claim, "owner_agent", None) == task.assigned_agent and any(
-                                sid in failed_targets for sid in claim.supported_by
-                            ):
-                                failed_targets.add(claim.id)
-                        for dec in (*spec_res.delta.decisions, *snap_now.decisions):
-                            if getattr(dec, "owner_agent", None) == task.assigned_agent and any(
-                                sid in failed_targets for sid in dec.rationale_ids
-                            ):
-                                failed_targets.add(dec.id)
+                        changed = True
+                        while changed:
+                            changed = False
+                            for claim in (*spec_res.delta.claims, *snap_now.claims):
+                                if (
+                                    claim.id not in failed_targets
+                                    and getattr(claim, "owner_agent", None) == task.assigned_agent
+                                    and any(sid in failed_targets for sid in claim.supported_by)
+                                ):
+                                    failed_targets.add(claim.id)
+                                    changed = True
+                            for dec in (*spec_res.delta.decisions, *snap_now.decisions):
+                                if (
+                                    dec.id not in failed_targets
+                                    and getattr(dec, "owner_agent", None) == task.assigned_agent
+                                    and any(
+                                        sid in failed_targets
+                                        for sid in (
+                                            *dec.rationale_ids,
+                                            *dec.depends_on,
+                                            *dec.conditional_on,
+                                        )
+                                    )
+                                ):
+                                    failed_targets.add(dec.id)
+                                    changed = True
                         newly_clean = candidate_set - failed_targets
                         rejected_ever_ids -= newly_clean
                         rejected_ever_ids.update(failed_targets)
@@ -509,7 +544,7 @@ class DAGScheduler:
                 self._bus.mark_exited(task.assigned_agent)
                 await self._sync_state(all_tasks)
                 await self._emit_task_progress(all_tasks, task, progress_cb)
-                return stale_triggered_nodes
+                return []
 
     @staticmethod
     async def _emit_task_progress(

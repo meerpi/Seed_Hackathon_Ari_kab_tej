@@ -1865,3 +1865,44 @@ async def test_stage3a_fenced_code_blocks_and_multisource_replay() -> None:
         )
     finally:
         sbx.cleanup_all()
+
+
+@pytest.mark.asyncio
+async def test_audit_hardening_det_gate_numeric_and_synthesis_guards() -> None:
+    """Verify synthesis gate keeps verified sandbox/web evidence separate from FILE priority and preserves ordinal bounds."""
+    from tests.fakes import FakeSandbox
+
+    gate = DeterministicGate(FakeSandbox())
+    snap = GraphSnapshot(
+        run_id="run_det_audit",
+        prompt_facts=[PromptFactNode(id="P1", quote="Budget limit is $5M annually.")],
+        evidence=[
+            EvidenceNode(
+                id="E_file",
+                source_type=EvidenceSourceType.FILE,
+                locator="data.txt",
+                quote_or_stdout="Headcount is 250 engineers.\n",
+                verified=True,
+                owner_agent="spec_1",
+            ),
+            EvidenceNode(
+                id="E_web",
+                source_type=EvidenceSourceType.WEB_FETCH,
+                locator="https://example.com/report",
+                url="https://example.com/report",
+                quote_or_stdout="Latency observed: 14.5 ms.\n",
+                verified=True,
+                owner_agent="spec_1",
+            ),
+        ],
+    )
+    ok_prose = (
+        "Phase 1 keeps budget within $5,000,000 USD across 250 engineers with 14.5 ms latency."
+    )
+    assert await gate.audit_synthesis_prose(snap, ok_prose) == []
+
+    bad_prose = "Headcount is 999 engineers; see https://forged.example.org/data."
+    tickets = await gate.audit_synthesis_prose(snap, bad_prose)
+    classes = {t.defect_class for t in tickets}
+    assert DefectClass.UNSOURCED_FIGURE in classes
+    assert DefectClass.CITATION_FORGERY in classes

@@ -48,7 +48,7 @@ class MessageBus:
         self._exited: set[str] = set()
         self._seq = itertools.count()
         self._pair_counts: dict[tuple[str, str], int] = defaultdict(int)
-        self._wait_for: dict[str, set[str]] = defaultdict(set)
+        self._wait_for: dict[str, dict[str, int]] = defaultdict(dict)
         self._pending: dict[str, tuple[str, asyncio.Future[PeerEnvelope | None]]] = {}
         self._pending_by_target: dict[str, set[str]] = defaultdict(set)
 
@@ -111,6 +111,10 @@ class MessageBus:
             },
         )
 
+    def _persist_pair_sync(self, first: PeerEnvelope, second: PeerEnvelope) -> None:
+        self._persist_envelope_sync(first)
+        self._persist_envelope_sync(second)
+
     async def send(self, envelope: PeerEnvelope) -> bool:
         """Enforce hop/pair caps, persist to `RunStore`, and enqueue onto target priority mailbox."""
         if envelope.run_id != self.run_id:
@@ -126,12 +130,14 @@ class MessageBus:
             pair = self._pair_key(envelope.from_agent, envelope.to_agent)
             if self._pair_counts[pair] >= self._max_pair_exchanges:
                 return False
-            self._pair_counts[pair] += 1
 
         await asyncio.to_thread(self._persist_envelope_sync, envelope)
         queue = self._queues.get(envelope.to_agent)
         if queue is None or envelope.to_agent in self._exited:
             return False
+        if envelope.intent == MessageIntent.QUERY_PEER:
+            pair = self._pair_key(envelope.from_agent, envelope.to_agent)
+            self._pair_counts[pair] += 1
         await queue.put((envelope.priority, next(self._seq), envelope))
         return True
 
@@ -194,8 +200,7 @@ class MessageBus:
                     payload=summary,
                     correlation_id=corr_id,
                 )
-                await asyncio.to_thread(self._persist_envelope_sync, req_env)
-                await asyncio.to_thread(self._persist_envelope_sync, ans_env)
+                await asyncio.to_thread(self._persist_pair_sync, req_env, ans_env)
                 return ans_env
 
         if not self._enable_query_peer:
@@ -225,7 +230,8 @@ class MessageBus:
         )
 
         fut: asyncio.Future[PeerEnvelope | None] = asyncio.get_running_loop().create_future()
-        self._wait_for[from_agent].add(to_agent)
+        wait_counts = self._wait_for[from_agent]
+        wait_counts[to_agent] = wait_counts.get(to_agent, 0) + 1
         self._pending[corr_id] = (to_agent, fut)
         self._pending_by_target[to_agent].add(corr_id)
         try:
@@ -239,7 +245,11 @@ class MessageBus:
         finally:
             targets = self._wait_for.get(from_agent)
             if targets is not None:
-                targets.discard(to_agent)
+                rem = targets.get(to_agent, 0) - 1
+                if rem <= 0:
+                    targets.pop(to_agent, None)
+                else:
+                    targets[to_agent] = rem
                 if not targets:
                     self._wait_for.pop(from_agent, None)
             self._pending.pop(corr_id, None)

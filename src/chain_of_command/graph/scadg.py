@@ -200,9 +200,28 @@ def _normalize_unit(unit: str, raw_text: str) -> tuple[str, float, float]:
         raw_u = raw_u[: rate_match.start()].strip()
 
     if raw_u == "M":
+        if "$" in raw_text:
+            return "USD", 1e6, rate_mult
+        if "€" in raw_text:
+            return "EUR", 1e6, rate_mult
+        if "£" in raw_text:
+            return "GBP", 1e6, rate_mult
         return "scalar", 1e6, rate_mult
     if raw_u == "B":
+        if "$" in raw_text:
+            return "USD", 1e9, rate_mult
+        if "€" in raw_text:
+            return "EUR", 1e9, rate_mult
+        if "£" in raw_text:
+            return "GBP", 1e9, rate_mult
         return "scalar", 1e9, rate_mult
+    if raw_u == "m":
+        if "$" in raw_text:
+            return "USD", 1e6, rate_mult
+        if "€" in raw_text:
+            return "EUR", 1e6, rate_mult
+        if "£" in raw_text:
+            return "GBP", 1e6, rate_mult
     if raw_u == "mm":
         # Treat 'mm' with '$' raw_text as million USD, otherwise millimeters.
         return ("USD", 1e6, rate_mult) if "$" in raw_text else ("m", 1e-3, rate_mult)
@@ -243,8 +262,10 @@ def normalize_figure(fig: FigureNode) -> tuple[tuple[str, str, str], str, str, f
         if rate_mult == 1.0:
             rate_mult = 12.0
         canon_metric = canon_metric[len("monthly_") :]
+        canon_scope = "annual"
     elif canon_metric.startswith("annual_"):
         canon_metric = canon_metric[len("annual_") :]
+        canon_scope = "annual"
 
     dec_match = _DECIMAL_RE.search(fig.raw_text)
     dec_places = len(dec_match.group(1)) if dec_match else 0
@@ -403,6 +424,22 @@ class SCADGEngine:
             incoming_ids = self._collect_delta_ids(delta)
 
             if expected_version is not None and expected_version < curr_version:
+                for nid in incoming_ids:
+                    existing_node = self._find_node(nid)
+                    if existing_node is None or isinstance(
+                        existing_node, PromptFactNode | EvidenceNode
+                    ):
+                        continue
+                    node_ver = self._node_versions.get(nid, 0)
+                    if node_ver > expected_version:
+                        return CommitResult(
+                            accepted=False,
+                            new_version=curr_version,
+                            conflict_reason=(
+                                f"Target node {nid} mutated (v{node_ver}) "
+                                f"since expected_version={expected_version}"
+                            ),
+                        )
                 for dep_id in self._collect_external_dependencies(delta, incoming_ids):
                     node = self._find_node(dep_id)
                     if isinstance(node, EvidenceNode):
@@ -479,6 +516,7 @@ class SCADGEngine:
             )
 
             collisions: list[CollisionRecord] = []
+            seen_collision_pairs: set[tuple[str, str]] = set()
             for fig in delta.figures:
                 fig_obj = self._find_figure(fig.id)
                 if fig_obj is None or fig_obj.status in {
@@ -495,8 +533,12 @@ class SCADGEngine:
                         NodeStatus.STALE,
                     }:
                         continue
+                    pair_key = (min(existing.id, fig_obj.id), max(existing.id, fig_obj.id))
+                    if pair_key in seen_collision_pairs:
+                        continue
                     record = self._check_figure_pair(existing, fig_obj, new_version, mutated_roots)
                     if record is not None:
+                        seen_collision_pairs.add(pair_key)
                         collisions.append(record)
                         if fig_obj.status == NodeStatus.REJECTED:
                             break
@@ -606,8 +648,12 @@ class SCADGEngine:
             deps.update(dec.depends_on)
             deps.update(dec.conditional_on)
         for edge in delta.edges:
-            if edge.edge_type in {EdgeType.DEPENDS_ON, EdgeType.CONDITIONAL_ON}:
+            if edge.edge_type == EdgeType.DEPENDS_ON:
                 deps.add(edge.target_id)
+            elif edge.edge_type == EdgeType.CONDITIONAL_ON:
+                deps.add(edge.target_id)
+                if edge.source_id not in incoming_ids:
+                    deps.add(edge.source_id)
             elif edge.edge_type == EdgeType.SUPPORTS:
                 deps.add(edge.source_id)
         return deps - incoming_ids

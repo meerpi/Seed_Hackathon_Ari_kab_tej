@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import json
 from typing import Any
 
@@ -28,16 +29,69 @@ _DEFAULT_META_SKILL = "quantitative_modeler"
 
 def _normalize_meta_skill(raw: Any) -> str:
     candidate = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if not candidate:
+        return _DEFAULT_META_SKILL
     if candidate in META_SKILLS:
         return candidate
     for skill in _VALID_META_SKILLS:
-        if skill in candidate or candidate in skill:
+        if skill in candidate or (len(candidate) >= 4 and candidate in skill):
             return skill
     return _DEFAULT_META_SKILL
 
 
-def _valid_python_expr(expr: str) -> bool:
-    return sanitize_python_constraint_expr(expr, unwrap_assert=False) is not None
+def _normalize_glob(glob: str) -> str:
+    g = glob.strip().replace("\\", "/")
+    while g.startswith("./"):
+        g = g[2:]
+    return g.strip("/")
+
+
+def _glob_variants(pattern: str) -> tuple[str, ...]:
+    variants = [pattern]
+    collapsed = pattern.replace("**/", "")
+    if collapsed != pattern:
+        variants.append(collapsed)
+    return tuple(variants)
+
+
+def _literal_dir_prefix(pattern: str) -> str:
+    prefix_parts: list[str] = []
+    for part in pattern.split("/"):
+        if any(ch in part for ch in "*?["):
+            break
+        if part:
+            prefix_parts.append(part)
+    return "/".join(prefix_parts)
+
+
+def _literal_suffix(pattern: str) -> str:
+    tail = pattern.rsplit("/", 1)[-1]
+    if "." in tail:
+        ext = tail.rsplit(".", 1)[-1]
+        if ext and not any(ch in ext for ch in "*?["):
+            return f".{ext}"
+    return ""
+
+
+def _globs_overlap(glob_a: str, glob_b: str) -> bool:
+    na, nb = _normalize_glob(glob_a), _normalize_glob(glob_b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    for va in _glob_variants(na):
+        for vb in _glob_variants(nb):
+            if fnmatch.fnmatchcase(va, vb) or fnmatch.fnmatchcase(vb, va):
+                return True
+    for pat_rec, pat_other in ((na, nb), (nb, na)):
+        if "**" not in pat_rec:
+            continue
+        pref = _literal_dir_prefix(pat_rec)
+        if not pref or pat_other == pref or pat_other.startswith(f"{pref}/"):
+            ext_rec, ext_other = _literal_suffix(pat_rec), _literal_suffix(pat_other)
+            if not ext_rec or not ext_other or ext_rec == ext_other:
+                return True
+    return False
 
 
 def _break_cycles(tasks: list[TaskNode]) -> list[TaskNode]:
@@ -68,17 +122,22 @@ def _break_cycles(tasks: list[TaskNode]) -> list[TaskNode]:
 
     rank = {tid: idx for idx, tid in enumerate(ordered)}
     cleaned: list[TaskNode] = []
-    seen_globs: dict[str, str] = {}
+    seen_globs: list[tuple[str, str]] = []
     task_map = {t.task_id: t for t in tasks}
     for tid in ordered:
         task = task_map[tid]
         deps = [d for d in deps_by_id[tid] if rank[d] < rank[tid]]
         # Serialize overlapping file-ownership globs across parallel siblings.
         for glob in task.owner_globs:
-            prior = seen_globs.get(glob)
-            if prior is not None and prior != tid and prior not in deps and rank[prior] < rank[tid]:
-                deps.append(prior)
-            seen_globs[glob] = tid
+            for prior_glob, prior in seen_globs:
+                if (
+                    prior != tid
+                    and prior not in deps
+                    and rank[prior] < rank[tid]
+                    and _globs_overlap(glob, prior_glob)
+                ):
+                    deps.append(prior)
+            seen_globs.append((glob, tid))
         cleaned.append(task.model_copy(update={"depends_on": deps}))
     return cleaned
 
@@ -331,6 +390,9 @@ class LeadArchitect:
             thinking_mode="off" if self._budget.is_degraded_mode() else "low",
         )
         self._budget.record_call(resp.input_tokens, resp.output_tokens)
+        repair_calls = max(0, int(getattr(self._llm, "last_repair_calls", 0)))
+        for _ in range(repair_calls):
+            self._budget.record_call(0, 0)
         return resp, parsed
 
     async def plan_run(
@@ -353,8 +415,13 @@ class LeadArchitect:
             )
             valid_plans: list[tuple[str, ExecutionPlan, dict[str, Any]]] = []
             sig_ballots: list[str] = []
+            first_exc: BaseException | None = None
             for item in results:
+                if isinstance(item, (asyncio.CancelledError, KeyboardInterrupt)):
+                    raise item
                 if isinstance(item, BaseException):
+                    if first_exc is None:
+                        first_exc = item
                     continue
                 resp, parsed = item
                 flagged, _ = is_red_flagged(
@@ -373,6 +440,13 @@ class LeadArchitect:
                 sig = _plan_vote_signature(candidate)
                 valid_plans.append((sig, candidate, parsed.payload))
                 sig_ballots.append(sig)
+
+            if (
+                not valid_plans
+                and all(isinstance(r, BaseException) for r in results)
+                and first_exc is not None
+            ):
+                raise first_exc
 
             if valid_plans:
                 winner_sig = first_to_ahead_by_k(sig_ballots, k=2)

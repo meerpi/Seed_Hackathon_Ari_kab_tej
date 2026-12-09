@@ -255,6 +255,8 @@ class WebTools:
                     )
                 if first_ip is None:
                     first_ip = resolved_str
+            if first_ip is None:
+                raise PermissionError(f"DNS resolution for '{host}' returned no addresses.")
             return first_ip
         return None
 
@@ -360,7 +362,12 @@ class WebTools:
             headers=headers,
         )
         data = json.loads(body)
-        raw_items = data.get("web", {}).get("results", [])
+        if not isinstance(data, dict):
+            return []
+        web_obj = data.get("web")
+        raw_items = web_obj.get("results") if isinstance(web_obj, dict) else []
+        if not isinstance(raw_items, list):
+            return []
         return [
             {
                 "title": str(item.get("title", "")),
@@ -368,7 +375,7 @@ class WebTools:
                 "snippet": str(item.get("description", "")),
             }
             for item in raw_items
-            if item.get("url")
+            if isinstance(item, dict) and item.get("url")
         ]
 
     async def _search_searxng(
@@ -379,16 +386,25 @@ class WebTools:
         if not self.searxng_url or not self.searxng_url.strip():
             raise ValueError("searxng_url must be configured when provider='searxng'.")
         base = self.searxng_url.strip().rstrip("/")
+        parsed = urlparse(base)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(f"Invalid searxng_url: {self.searxng_url!r}")
         body, _ = await self._read_bounded_response(
             client, "GET", f"{base}/search", params={"q": query, "format": "json"}
         )
         return self._normalize_json_results(json.loads(body))
 
     @staticmethod
-    def _normalize_json_results(data: dict[str, Any]) -> list[dict[str, str]]:
-        raw_items = data.get("results", [])
+    def _normalize_json_results(data: Any) -> list[dict[str, str]]:
+        if not isinstance(data, dict):
+            return []
+        raw_items = data.get("results")
+        if not isinstance(raw_items, list):
+            return []
         items: list[dict[str, str]] = []
         for item in raw_items:
+            if not isinstance(item, dict):
+                continue
             url = str(item.get("url") or item.get("href") or "").strip()
             if not url:
                 continue
@@ -410,7 +426,7 @@ class WebTools:
     ) -> tuple[EvidenceNode, str]:
         """Search configured provider and log verbatim URLs + excerpts to SCADG BEFORE returning."""
         self._require_enabled()
-        async with self._make_client(follow_redirects=False) as client:
+        async with self._make_client(follow_redirects=(self.provider != "searxng")) as client:
             if self.provider == "tavily":
                 results = await self._search_tavily(client, query)
             elif self.provider == "brave":
@@ -462,8 +478,9 @@ class WebTools:
             for _hop in range(_MAX_REDIRECTS + 1):
                 pinned_ip = await self._validate_public_url(current_url)
                 req_url, pin_headers, pin_ext = self._pin_url_to_ip(current_url, pinned_ip)
+                req_headers = {**pin_headers, "Connection": "close"} if pinned_ip else pin_headers
                 async with client.stream(
-                    "GET", req_url, headers=pin_headers or None, extensions=pin_ext or None
+                    "GET", req_url, headers=req_headers or None, extensions=pin_ext or None
                 ) as resp:
                     if resp.status_code in {301, 302, 303, 307, 308}:
                         location = resp.headers.get("location")
@@ -480,7 +497,7 @@ class WebTools:
                 raise ValueError(f"Too many redirects (> {_MAX_REDIRECTS}) fetching {url!r}")
 
         clean_excerpt = (
-            _html_to_clean_text(raw_text)
+            await asyncio.to_thread(_html_to_clean_text, raw_text)
             if ("html" in content_type or "<html" in raw_text[:500].lower())
             else raw_text[:_MAX_EXCERPT_CHARS].strip()
         )

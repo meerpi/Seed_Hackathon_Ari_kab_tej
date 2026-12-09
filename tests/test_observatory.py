@@ -872,3 +872,50 @@ def test_observatory_no_account_gate_and_host_origin_validation() -> None:
         assert "fetchRuns({ autoSelect: true, skipUrlSync: true })" in app_js
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_audit_hardening_observatory_auth_delete_fence_and_math_ids(
+    tmp_path: Path,
+) -> None:
+    """Verify bearer auth, allow_delete guard, fenced final_answer unwrap skip, and ML symbol preservation."""
+    from chain_of_command.observatory._shared import (
+        _unwrap_legacy_final_answer,
+        scrub_blind_output,
+    )
+    from chain_of_command.observatory.app import create_observatory_app
+
+    store = RunStore(tmp_path / "obs_auth.db")
+    try:
+        app = create_observatory_app(
+            store,
+            bearer_token="secret-token",
+            allow_delete=False,
+        )
+        client = TestClient(app)
+        # Unauthenticated /api/* blocked.
+        r_unauth = client.get("/api/capabilities")
+        assert r_unauth.status_code == 401
+
+        # Authenticated /api/capabilities works; DELETE blocked by allow_delete=False.
+        headers = {"Authorization": "Bearer secret-token"}
+        r_ok = client.get("/api/capabilities", headers=headers)
+        assert r_ok.status_code == 200
+        r_del = client.delete("/api/runs/missing", headers=headers)
+        assert r_del.status_code == 403
+    finally:
+        store.close()
+
+    # Code blocks containing JSON {"final_answer": ...} are not unwrapped from outer prose.
+    prose_with_fence = 'Example JSON:\n```json\n{"final_answer": "inner"}\n```\nDone.'
+    assert _unwrap_legacy_final_answer(prose_with_fence) == prose_with_fence
+
+    # ML notation F_1 and D_KL stay intact while internal SCADG IDs D_1 / K_budget / F_cost are scrubbed.
+    cleaned = scrub_blind_output(
+        "Model F_1 score and D_KL divergence with D_1 and K_budget and F_cost."
+    )
+    assert "F_1" in cleaned
+    assert "D_KL" in cleaned
+    assert "D_1" not in cleaned
+    assert "K_budget" not in cleaned
+    assert "F_cost" not in cleaned

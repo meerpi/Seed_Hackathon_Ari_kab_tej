@@ -8,30 +8,29 @@ node counts into headline comparison metrics).
 
 from __future__ import annotations
 
-import random
 import re
 from typing import Any, Literal
 
 from chain_of_command.agents.det_gate import NumericMatcher
 from chain_of_command.contracts import LLMClientProtocol, RunStoreProtocol
-from chain_of_command.graph.models import ComparisonReport, ProseAuditMetrics
+from chain_of_command.graph.models import ComparisonReport, GraphSnapshot, ProseAuditMetrics
 from chain_of_command.observatory._shared import (
     ASSUMPTION_MARKER_RE,
     GAP_MARKER_RE,
+    build_anonymized_pair,
     compute_prose_stats,
     extract_verified_evidence_texts,
     read_final_answer,
     read_store_events,
     read_store_prompt,
-    scrub_blind_output,
 )
 
 
-def extract_run_artifacts(
+def _extract_run_artifacts_with_snapshot(
     run_id: str,
     store: RunStoreProtocol,
-) -> tuple[str, str, list[str], ProseAuditMetrics]:
-    """Extract prompt, final answer, verified evidence texts, and telemetry for `run_id`."""
+) -> tuple[str, str, list[str], ProseAuditMetrics, GraphSnapshot | None]:
+    """Extract prompt, final answer, verified evidence texts, telemetry, and snapshot."""
     status = store.get_run_status(run_id)
     if status is None:
         raise ValueError(f"Run '{run_id}' not found in RunStore.")
@@ -43,9 +42,12 @@ def extract_run_artifacts(
     final_answer = read_final_answer(events)
     applied_patches_count = 0
     event_latency_sec: float | None = None
+    patches_rolled_back = False
 
     for evt in events:
         etype = str(evt.get("type", ""))
+        if etype in {"patches_rolled_back", "run_failed"}:
+            patches_rolled_back = True
         payload = evt.get("payload")
         if not isinstance(payload, dict):
             continue
@@ -60,7 +62,7 @@ def extract_run_artifacts(
     if snapshot is not None and applied_patches_count == 0 and snapshot.patches:
         applied_patches_count = sum(1 for p in snapshot.patches if p.applied)
 
-    if applied_patches_count == 0:
+    if applied_patches_count == 0 and not patches_rolled_back:
         backups = store.load_patch_backups(run_id)
         if backups:
             applied_patches_count = len({b.relative_path for b in backups})
@@ -80,6 +82,17 @@ def extract_run_artifacts(
         output_tokens=status.output_tokens,
         latency_sec=round(latency_sec, 4),
         applied_patches_count=applied_patches_count,
+    )
+    return prompt, final_answer, evidence_texts, base_metrics, snapshot
+
+
+def extract_run_artifacts(
+    run_id: str,
+    store: RunStoreProtocol,
+) -> tuple[str, str, list[str], ProseAuditMetrics]:
+    """Extract prompt, final answer, verified evidence texts, and telemetry for `run_id`."""
+    prompt, final_answer, evidence_texts, base_metrics, _snap = (
+        _extract_run_artifacts_with_snapshot(run_id, store)
     )
     return prompt, final_answer, evidence_texts, base_metrics
 
@@ -161,16 +174,14 @@ class SymmetricComparator:
         baseline_run_id: str,
         store: RunStoreProtocol,
     ) -> tuple[ComparisonReport, str, str, str]:
-        team_prompt, team_text, team_evidence, team_meta = extract_run_artifacts(team_run_id, store)
-        base_prompt, base_text, base_evidence, base_meta = extract_run_artifacts(
-            baseline_run_id, store
+        team_prompt, team_text, team_evidence, team_meta, team_snap = (
+            _extract_run_artifacts_with_snapshot(team_run_id, store)
         )
-        team_urls = extract_verified_evidence_texts(
-            store.load_graph_snapshot(team_run_id), include_sandbox=False
+        base_prompt, base_text, base_evidence, base_meta, base_snap = (
+            _extract_run_artifacts_with_snapshot(baseline_run_id, store)
         )
-        base_urls = extract_verified_evidence_texts(
-            store.load_graph_snapshot(baseline_run_id), include_sandbox=False
-        )
+        team_urls = extract_verified_evidence_texts(team_snap, include_sandbox=False)
+        base_urls = extract_verified_evidence_texts(base_snap, include_sandbox=False)
         shared_prompt = team_prompt or base_prompt
         team_metrics = self.analyze_prose(
             shared_prompt,
@@ -221,12 +232,7 @@ class SymmetricComparator:
         seed: int = 42,
     ) -> tuple[dict[str, str], str, str]:
         """Randomly assign `(team_text, baseline_text)` to anonymized `(Response A, Response B)`."""
-        rng = random.Random(seed)
-        team_clean = scrub_blind_output(team_text)
-        base_clean = scrub_blind_output(baseline_text)
-        if rng.random() < 0.5:
-            return {"A": "team", "B": "baseline"}, team_clean, base_clean
-        return {"A": "baseline", "B": "team"}, base_clean, team_clean
+        return build_anonymized_pair(team_text, baseline_text, seed=seed)
 
     async def _single_judge_pass(
         self,

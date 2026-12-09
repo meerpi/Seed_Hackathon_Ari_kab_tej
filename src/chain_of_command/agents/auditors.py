@@ -62,12 +62,28 @@ def _scrub_identities(text: str, snapshot: GraphSnapshot | None = None) -> str:
         return scrubbed
     owners = {
         n.owner_agent.strip()
-        for coll in (snapshot.figures, snapshot.assumptions, snapshot.claims, snapshot.decisions)
+        for coll in (
+            snapshot.figures,
+            snapshot.assumptions,
+            snapshot.claims,
+            snapshot.decisions,
+            snapshot.evidence,
+            snapshot.constraints,
+        )
         for n in coll
         if n.owner_agent and n.owner_agent.strip().lower() not in {"system", "lead"}
+    } | {
+        t.assigned_agent.strip()
+        for t in snapshot.tasks
+        if t.assigned_agent and t.assigned_agent.strip().lower() not in {"system", "lead"}
     }
     for owner in sorted(owners, key=len, reverse=True):
-        scrubbed = re.sub(rf"\b{re.escape(owner)}\b", "[REDACTED_OWNER]", scrubbed)
+        scrubbed = re.sub(
+            rf"\b{re.escape(owner)}\b",
+            "[REDACTED_OWNER]",
+            scrubbed,
+            flags=re.IGNORECASE,
+        )
     return scrubbed
 
 
@@ -175,13 +191,20 @@ class BlindAuditors:
             thinking_mode="off",
         )
         self._budget.record_call(resp.input_tokens, resp.output_tokens)
+        for _ in range(int(getattr(self._llm, "last_repair_calls", 0) or 0)):
+            self._budget.record_call(0, 0)
 
         payload = parsed.payload if isinstance(parsed.payload, dict) else None
         immutable_ids = {p.id for p in snapshot.prompt_facts} | {e.id for e in snapshot.evidence}
+        valid_mutable_ids = (
+            set(fallback_node_ids)
+            if fallback_node_ids is not None
+            else (snapshot.all_node_ids() - immutable_ids)
+        )
         tickets = [
             tk
             for tk in _parse_tickets_from_payload(payload, auditor_name, default_defect)
-            if tk.target_node_id not in immutable_ids
+            if tk.target_node_id not in immutable_ids and tk.target_node_id in valid_mutable_ids
         ]
 
         if allow_script and payload:
@@ -199,8 +222,13 @@ class BlindAuditors:
                     and (res.error or "").startswith("AssertionError:")
                 )
                 if (res.ok and is_unsat) or is_explicit_assertion:
-                    target_id = str(payload.get("target_node_id") or "").strip() or (
-                        _first_active_node_id(snapshot, fallback_node_ids)
+                    raw_target = str(payload.get("target_node_id") or "").strip()
+                    target_id = (
+                        raw_target
+                        if raw_target
+                        and raw_target not in immutable_ids
+                        and raw_target in valid_mutable_ids
+                        else _first_active_node_id(snapshot, fallback_node_ids)
                     )
                     proof = (res.stdout.strip() or res.error or res.stderr.strip())[:300]
                     ticket = RejectionTicket(

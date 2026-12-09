@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from chain_of_command.agents.det_gate import NumericMatcher, strip_unbacked_tokens
+from chain_of_command.agents.det_gate import NumericMatcher
 from chain_of_command.config import ProfileSettings
 from chain_of_command.contracts import (
     BudgetGovernorProtocol,
@@ -16,10 +16,38 @@ from chain_of_command.graph.projector import PromptProjector
 from chain_of_command.numeric import _FENCED_CODE_BLOCK_RE
 
 _AGENT_SCRUB_RE = re.compile(
-    r"\b(?:spec|specialist|worker|agent)[_\-\s]?\d+\b"
-    r"|(?<![A-Za-z0-9_])(?:\[\s*)?(?:@T[0-9][A-Za-z0-9_\-]*|T\d+_gap|T_\d+)(?:\s*\])?(?![A-Za-z0-9_])"
-    r"|\[REDACTED_OWNER\]",
-    re.IGNORECASE,
+    r"\b(?:spec|specialist|worker|agent)[_\-]\d+\b"
+    r"|\b(?:Specialist|Worker|Agent)\s+\d+\b"
+    r"|(?<![A-Za-z0-9_])(?:\[\s*)?(?:@T[0-9][A-Za-z0-9_\-]*|T\d+_gap)(?:\s*\])?(?![A-Za-z0-9_])"
+    r"|\[REDACTED_OWNER\]"
+)
+_DEDUPE_STOPWORDS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "but",
+        "of",
+        "to",
+        "in",
+        "on",
+        "for",
+        "with",
+        "by",
+        "as",
+        "at",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "this",
+        "that",
+        "it",
+        "from",
+    }
 )
 
 
@@ -36,12 +64,24 @@ def _dedupe_repeated_pass(text: str) -> str:
             second_body = re.sub(
                 r"\s+", " ", normalized[repeat_idx + len(heading) : repeat_idx + len(heading) + 80]
             ).strip()
+            first_tokens = {
+                tok
+                for tok in re.findall(r"[a-z0-9_]+", first_body.lower())
+                if tok not in _DEDUPE_STOPWORDS
+            }
+            second_tokens = {
+                tok
+                for tok in re.findall(r"[a-z0-9_]+", second_body.lower())
+                if tok not in _DEDUPE_STOPWORDS
+            }
+            union_count = len(first_tokens | second_tokens)
+            overlap_count = len(first_tokens & second_tokens)
+            jaccard = (overlap_count / union_count) if union_count else 0.0
             if (
                 first_body
                 and second_body
                 and (
-                    first_body[:24] == second_body[:24]
-                    or len(set(first_body.split()) & set(second_body.split())) >= 3
+                    first_body[:24] == second_body[:24] or (overlap_count >= 2 and jaccard >= 0.45)
                 )
             ):
                 cut_idx = repeat_idx
@@ -183,7 +223,7 @@ class Synthesizer:
             cur_reason = finish_reason
             for _ in range(3):
                 truncated = (cur_reason or "").strip().lower() in {"length", "max_tokens"}
-                unclosed_fence = cur.count("```") % 2 == 1
+                unclosed_fence = len(re.findall(r"(?m)^[ \t]*```", cur)) % 2 == 1
                 if not (truncated or unclosed_fence) or not cur.strip() or self._budget.exhausted():
                     break
                 cont_resp = await self._llm.complete(
@@ -261,21 +301,45 @@ class Synthesizer:
                 tickets = await self._det_gate.audit_synthesis_prose(snapshot, answer)
 
         if tickets:
-            # Deterministic safety fallback guarantees zero leaked figures/URLs if patch missed one.
+            # Deterministic safety fallback strips leaked figures/URLs in prose while preserving fenced code blocks.
             bad_tokens = {
                 m.group(1)
                 for t in tickets
                 if (m := re.search(r"'([^']+)'", t.concrete_evidence)) is not None
             }
-            if bad_tokens:
-                for tok in sorted(bad_tokens, key=len, reverse=True):
-                    answer = re.sub(
-                        rf"(?<![A-Za-z0-9_.])(?<!\d,){re.escape(tok)}(?![A-Za-z0-9_%]|\.[A-Za-z0-9]|,\d)",
-                        "[removed]",
-                        answer,
-                    )
-            else:
-                answer = strip_unbacked_tokens(answer, self._matcher)
+
+            def _tidy_prose(seg: str) -> str:
+                cleaned = re.sub(r"[ \t]+([,.;:)])", r"\1", seg)
+                cleaned = re.sub(r"\(\s*\)", "", cleaned)
+                cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+                return "\n".join(line.rstrip() for line in cleaned.splitlines())
+
+            def _clean_segment(seg: str) -> str:
+                out = seg
+                if bad_tokens:
+                    for tok in sorted(bad_tokens, key=len, reverse=True):
+                        out = re.sub(
+                            rf"(?<![A-Za-z0-9_.])(?<!\d,){re.escape(tok)}(?![A-Za-z0-9_%]|\.[A-Za-z0-9]|,\d)",
+                            "",
+                            out,
+                        )
+                else:
+                    for url in sorted(self._matcher.extract_urls(out), key=len, reverse=True):
+                        out = out.replace(url, "")
+                    for qty in reversed(
+                        self._matcher.extract_quantities(out, mask_code_blocks=False)
+                    ):
+                        out = out[: qty.span_start] + out[qty.span_end :]
+                return _tidy_prose(out)
+
+            parts: list[str] = []
+            pos = 0
+            for m in _FENCED_CODE_BLOCK_RE.finditer(answer):
+                parts.append(_clean_segment(answer[pos : m.start()]))
+                parts.append(m.group(0))
+                pos = m.end()
+            parts.append(_clean_segment(answer[pos:]))
+            answer = "".join(parts).strip()
             tickets = await self._det_gate.audit_synthesis_prose(snapshot, answer)
 
         if blind_output:

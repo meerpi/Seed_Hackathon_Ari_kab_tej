@@ -1003,3 +1003,70 @@ async def test_specialist_unwraps_double_brace_expr_in_compute_hydration() -> No
         assert any(s.startswith("E_sbx_") for s in fig["source_ids"])
     finally:
         sbx.cleanup_all()
+
+
+@pytest.mark.asyncio
+async def test_audit_hardening_baseline_unknown_tool_continuation_and_rolled_back_metrics(
+    tmp_path: Path,
+) -> None:
+    """Verify rolled-back patches report 0 applied, unknown tool JSON retries cleanly, and split continuation re-parses."""
+    from datetime import UTC, datetime
+
+    from chain_of_command.graph.models import RunState, RunStatus
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    store = RunStore(tmp_path / "base_audit.db")
+    try:
+        # 1. Unknown tool JSON on non-final turn triggers corrective retry instead of leaking raw JSON.
+        llm_unknown = FakeLLMClient(
+            [
+                json.dumps({"tool": "made_up_tool", "args": {}}),
+                json.dumps({"final_answer": "Clean final synthesis."}),
+            ]
+        )
+        base_unknown = SingleAgentBaseline(cfg, store, llm_client=llm_unknown, max_turns=3)
+        res_u = await base_unknown.run("Summarize safely.", run_id="base_unk_1")
+        assert res_u.final_answer == "Clean final synthesis."
+        assert len(llm_unknown.calls) == 2
+
+        # 2. Final-turn raw tool JSON never leaks raw JSON and obeys max_turns=1.
+        llm_final = FakeLLMClient(
+            [json.dumps({"tool": "python_sandbox", "args": {"code": "print(1)"}})]
+        )
+        base_final = SingleAgentBaseline(cfg, store, llm_client=llm_final, max_turns=1)
+        res_f = await base_final.run("Compute.", run_id="base_fin_1")
+        assert '"tool"' not in res_f.final_answer
+        assert len(llm_final.calls) == 1
+
+        # 3. Rolled-back patches report applied_patches_count == 0 even if patch_backups rows remain.
+        rid = "run_rolled_back_metrics"
+        st = RunStatus(
+            run_id=rid,
+            run_type="team",
+            state=RunState.COMPLETED,
+            profile=cfg.profile.name,
+            model=cfg.endpoint.model,
+            progress=1.0,
+            finished_at=datetime.now(UTC),
+        )
+        store.create_run(st, "Test prompt")
+        from chain_of_command.eval.metrics import extract_run_artifacts
+        from chain_of_command.graph.models import PatchBackup
+
+        store.save_patch_backups(
+            [
+                PatchBackup(
+                    run_id=rid, relative_path="a.py", existed_before=True, previous_content="orig"
+                )
+            ]
+        )
+        store.append_event(
+            rid,
+            "run_completed",
+            {"run_type": "team", "final_answer": "Done.", "applied_patches": []},
+        )
+        store.append_event(rid, "patches_rolled_back", {"paths": ["a.py"]})
+        _p, _a, _e, meta = extract_run_artifacts(rid, store)
+        assert meta.applied_patches_count == 0
+    finally:
+        store.close()

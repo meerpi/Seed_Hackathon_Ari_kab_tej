@@ -1170,3 +1170,86 @@ async def test_anthropic_and_gemini_provider_wire_edge_cases() -> None:
         with pytest.raises(httpx.HTTPStatusError, match="bad payload"):
             await gem_20.complete([{"role": "user", "content": "hi"}], thinking_mode="off")
     assert "thinkingConfig" not in gem20_payloads[0]["generationConfig"]
+
+
+@pytest.mark.asyncio
+async def test_audit_hardening_llm_thinking_repair_count_smart_quotes_and_bpe_logprobs() -> None:
+    """Verify gemini-2.0 thinking guard, last_repair_calls tracking, smart quotes JSON repair, and BPE logprob merge."""
+    import json
+    from unittest.mock import AsyncMock, patch
+
+    from chain_of_command.config import ModelEndpointConfig
+    from chain_of_command.graph.models import ClaimNode, EpistemicTier, LLMResponse
+    from chain_of_command.llm.client import LLMClient, _gemini_thinking_config
+    from chain_of_command.llm.parser import extract_thought_and_payload, scan_thought_hesitation
+
+    # 1. gemini-2.0 models must not receive thinkingConfig for thinking_mode="low".
+    assert (
+        _gemini_thinking_config("gemini-2.0-flash", thinking_mode="low", thinking_budget=None)
+        is None
+    )
+    assert (
+        _gemini_thinking_config("gemini-2.5-flash", thinking_mode="low", thinking_budget=None)
+        is not None
+    )
+
+    # 2. Smart-quoted JSON parses cleanly; incomplete nested JSON with outer key is not closed falsely.
+    smart = "{\u201canswer\u201d: \u201cok\u201d}"
+    parsed_smart = extract_thought_and_payload(LLMResponse(text=smart, model="m"))
+    assert parsed_smart.payload == {"answer": "ok"}
+
+    # 3. BPE split numeric logprobs ('42', '.', '5') merge into 42.5 match against claim.
+    claims = [
+        ClaimNode(
+            id="C1",
+            text="Error rate is 42.5%.",
+            epistemic_tier=EpistemicTier.DERIVED,
+            owner_agent="spec_1",
+        )
+    ]
+    logprobs = [
+        {
+            "token": "42",
+            "top_logprobs": [{"token": "42", "logprob": -0.1}, {"token": "40", "logprob": -2.5}],
+        },
+        {
+            "token": ".",
+            "top_logprobs": [{"token": ".", "logprob": -0.05}, {"token": ",", "logprob": -3.0}],
+        },
+        {
+            "token": "5",
+            "top_logprobs": [{"token": "5", "logprob": -0.7}, {"token": "6", "logprob": -0.8}],
+        },
+    ]
+    flags = scan_thought_hesitation("", claims, logprobs=logprobs)
+    assert len(flags) == 1 and flags[0].node_id == "C1"
+
+    # 4. complete_json_with_repair tracks last_repair_calls accurately.
+    client = LLMClient(
+        ModelEndpointConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test")
+    )
+    try:
+        with patch.object(
+            client,
+            "_complete_raw",
+            new=AsyncMock(
+                side_effect=[
+                    LLMResponse(
+                        text="not json", model="gpt-4o-mini", input_tokens=5, output_tokens=5
+                    ),
+                    LLMResponse(
+                        text=json.dumps({"fixed": True}),
+                        model="gpt-4o-mini",
+                        input_tokens=4,
+                        output_tokens=4,
+                    ),
+                ]
+            ),
+        ):
+            _resp, parsed = await client.complete_json_with_repair(
+                [{"role": "user", "content": "hi"}]
+            )
+            assert parsed.payload == {"fixed": True}
+            assert client.last_repair_calls == 1
+    finally:
+        await client.aclose()

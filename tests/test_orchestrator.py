@@ -1261,7 +1261,7 @@ async def test_lane1_lead_expr_specialist_float_synth_redaction_and_dag_guards(
     from chain_of_command.agents.auditors import BlindAuditors
     from chain_of_command.agents.constitution import EPISTEMIC_CONSTITUTION, META_SKILLS
     from chain_of_command.agents.det_gate import DeterministicGate
-    from chain_of_command.agents.lead import _coerce_plan, _valid_python_expr
+    from chain_of_command.agents.lead import _coerce_plan
     from chain_of_command.agents.specialist import SpecialistResult, _coerce_float
     from chain_of_command.agents.synthesizer import Synthesizer
     from chain_of_command.graph.models import (
@@ -1279,15 +1279,16 @@ async def test_lane1_lead_expr_specialist_float_synth_redaction_and_dag_guards(
     from chain_of_command.graph.projector import PromptProjector
     from chain_of_command.graph.scadg import SCADGEngine
     from chain_of_command.messaging.bus import MessageBus
+    from chain_of_command.numeric import sanitize_python_constraint_expr
     from chain_of_command.scheduler.budget import BudgetGovernor
     from chain_of_command.scheduler.dag import DAGScheduler
     from chain_of_command.scheduler.loop_control import LoopController
     from chain_of_command.tools.sandbox import PythonSandbox
 
-    # 1. Lead _valid_python_expr rejects statements; _coerce_plan strips bare leading `assert `.
-    assert _valid_python_expr("cost <= 100") is True
-    assert _valid_python_expr("cost = 100") is False
-    assert _valid_python_expr("import os") is False
+    # 1. Lead sanitize_python_constraint_expr rejects statements; _coerce_plan strips bare leading `assert `.
+    assert sanitize_python_constraint_expr("cost <= 100", unwrap_assert=False) == "cost <= 100"
+    assert sanitize_python_constraint_expr("cost = 100", unwrap_assert=False) is None
+    assert sanitize_python_constraint_expr("import os", unwrap_assert=False) is None
     plan_coerced = _coerce_plan(
         {
             "constraints": [
@@ -1341,7 +1342,8 @@ async def test_lane1_lead_expr_specialist_float_synth_redaction_and_dag_guards(
     assert leftover == []
     assert "10%" in final_txt
     assert "https://fake.example.com/report" not in final_txt
-    assert "Extra count is [removed]." in final_txt
+    assert "42" not in final_txt
+    assert "[removed]" not in final_txt
 
     # 4. DAG: ACCEPT never promotes DISPUTED/REJECTED; REWORK/BACKED_OFF restore staged patches & clean prior drafts;
     #    wave exception cancels unfinished sibling tasks in finally:.
@@ -2912,3 +2914,226 @@ async def test_specialist_drops_non_python_constraints_and_prompts_stage_file_ed
         assert any("OK_OVERLAY" in p for p in seen_spec_prompts)
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_audit_hardening_lead_specialist_synthesizer_and_orchestrator_apply_patches(
+    tmp_path: Path,
+) -> None:
+    """Verify lead voting/glob overlap, specialist shadow hydration/ordinal guard, synthesizer code preservation, and apply_patches=False."""
+    from chain_of_command.agents.det_gate import DeterministicGate
+    from chain_of_command.agents.lead import LeadArchitect, _break_cycles, _normalize_meta_skill
+    from chain_of_command.agents.specialist import SpecialistRunner
+    from chain_of_command.agents.synthesizer import Synthesizer
+    from chain_of_command.graph.models import (
+        FigureNode,
+        FigureOrigin,
+        GraphDelta,
+        GraphSnapshot,
+        PromptFactNode,
+        TaskNode,
+    )
+    from chain_of_command.graph.projector import PromptProjector
+    from chain_of_command.graph.scadg import SCADGEngine
+    from chain_of_command.messaging.bus import MessageBus
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from chain_of_command.scheduler.orchestrator import RunOrchestrator
+    from chain_of_command.tools.sandbox import PythonSandbox
+    from chain_of_command.tools.web_search import WebTools
+    from chain_of_command.tools.workspace import WorkspaceTools
+    from tests.fakes import FakeLLMClient, FakeSandbox
+
+    # 1. Lead meta-skill normalization ignores empty/short substrings and glob overlap serializes ./ & **.
+    assert _normalize_meta_skill("") == "quantitative_modeler"
+    assert _normalize_meta_skill("no") == "quantitative_modeler"
+    t1 = TaskNode(
+        task_id="T1",
+        title="Wildcard",
+        objective="Obj1",
+        meta_skill="code_auditor",
+        assigned_agent="spec_1",
+        owner_globs=["./src/**/*.py"],
+    )
+    t2 = TaskNode(
+        task_id="T2",
+        title="Leaf",
+        objective="Obj2",
+        meta_skill="code_auditor",
+        assigned_agent="spec_2",
+        owner_globs=["src/app.py"],
+    )
+    cleaned = _break_cycles([t1, t2])
+    assert "T1" in cleaned[1].depends_on
+
+    # 2. Lead voting raises when all parallel samples fail instead of swallowing errors.
+    cfg_slm = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "openai",
+            "OPENAI_API_KEY": "sk-test",
+            "COC_PROFILE": "slm",
+        }
+    )
+
+    class _BoomLLM:
+        last_repair_calls = 0
+
+        async def complete_json_with_repair(self, *_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("backend down")
+
+    lead = LeadArchitect(
+        _BoomLLM(),  # type: ignore[arg-type] # reason: minimal error stub for voting failure check
+        PromptProjector("CONST", {"quantitative_modeler": "desc"}),
+        BudgetGovernor(cfg_slm.profile),
+        cfg_slm.profile,
+    )
+    with pytest.raises(RuntimeError, match="backend down"):
+        await lead.plan_run("Test.", run_id="run_vote_err")
+
+    # 3. Specialist shadow-safe _coc_json/_coc_math hydration and structural label protection ('Phase 4').
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    store = RunStore(tmp_path / "spec_syn.db")
+    try:
+        scadg = SCADGEngine("run_spec_guard")
+        await scadg.commit_delta(
+            GraphDelta(
+                agent_id="lead",
+                task_id="intake",
+                prompt_facts=[PromptFactNode(id="P1", quote="Keep Phase 4 under 10 items.")],
+            )
+        )
+        t_hyd = TaskNode(
+            task_id="T1",
+            title="Hydrate",
+            objective="Compute.",
+            meta_skill="quantitative_modeler",
+            assigned_agent="spec_1",
+        )
+        hyd_llm = FakeLLMClient(
+            [
+                json.dumps(
+                    {
+                        "draft_text": "Phase 4 shards is 4.",
+                        "compute": {"json": "9", "math": "3"},
+                        "delta": {
+                            "figures": [
+                                {
+                                    "id": "F_s",
+                                    "entity": "db",
+                                    "metric": "shards",
+                                    "value": 4,
+                                    "raw_text": "2 + 3 = 4",
+                                    "unit": "",
+                                    "origin": "COMPUTED",
+                                    "source_ids": ["P1"],
+                                }
+                            ]
+                        },
+                    }
+                )
+            ]
+        )
+        spec = SpecialistRunner(
+            llm=hyd_llm,
+            scadg=scadg,
+            bus=MessageBus("run_spec_guard", store, scadg=scadg),
+            workspace=WorkspaceTools(jail_root=None, scadg=scadg, run_id="run_spec_guard"),
+            sandbox=sbx,
+            web=WebTools(enabled=False),
+            budget=BudgetGovernor(cfg_slm.profile),
+            profile=cfg_slm.profile,
+            run_id="run_spec_guard",
+            max_turns=1,
+        )
+        spec_res = await spec.execute_task(t_hyd, "[STATIC]", "Compute.")
+        assert spec_res.draft_text == "Phase 4 shards is 5."
+
+        # 4. Synthesizer fallback preserves fenced code blocks (including '999') while stripping leaked prose tokens cleanly.
+        snap_syn = GraphSnapshot(
+            run_id="run_syn_fb",
+            figures=[
+                FigureNode(
+                    id="F1",
+                    entity="sys",
+                    metric="rate",
+                    value=10.0,
+                    raw_text="10%",
+                    unit="%",
+                    origin=FigureOrigin.PROMPT,
+                    source_ids=["P1"],
+                )
+            ],
+        )
+        code_and_leak = "Rate is 10%. Leaked 42 here.\n\n```python\nx = 999\n```"
+        syn = Synthesizer(
+            FakeLLMClient([code_and_leak, code_and_leak]),
+            PromptProjector("CONST", {"quantitative_modeler": "desc"}),
+            DeterministicGate(FakeSandbox()),
+            BudgetGovernor(cfg_slm.profile),
+            cfg_slm.profile,
+        )
+        final_syn, leftover_syn = await syn.compile_final_answer("[STATIC]", snap_syn)
+        assert leftover_syn == []
+        assert "x = 999" in final_syn
+        assert "42" not in final_syn
+        assert "[removed]" not in final_syn
+
+        # 5. Orchestrator apply_patches=False leaves STAGED_FILE_EDITS absent in synthesis prompt.
+        ws_dir = tmp_path / "ws_no_apply"
+        ws_dir.mkdir()
+        (ws_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
+        seen_synth_prompts: list[str] = []
+
+        class _OrchNoApplyLLM(FakeLLMClient):
+            async def complete(self, messages: list[dict[str, str]], **kwargs: Any) -> LLMResponse:
+                prompt_text = "\n".join(m.get("content", "") for m in messages)
+                if "VERIFIED_FIGURES:" in prompt_text:
+                    seen_synth_prompts.append(prompt_text)
+                return await super().complete(messages, **kwargs)
+
+        cfg_no_apply = cfg_slm.model_copy(
+            update={"profile": resolve_config(env={"COC_PROFILE": "low_mem"}).profile}
+        )
+        orch_llm = _OrchNoApplyLLM(
+            [
+                json.dumps(
+                    {
+                        "decomposable": True,
+                        "prompt_facts": [],
+                        "global_invariants": [],
+                        "constraints": [],
+                        "tasks": [
+                            {
+                                "task_id": "T1",
+                                "title": "Edit",
+                                "objective": "Stage edit.",
+                                "meta_skill": "code_auditor",
+                                "assigned_agent": "spec_1",
+                                "owner_globs": ["app.py"],
+                            }
+                        ],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "tool": "stage_file_edit",
+                        "args": {"path": "app.py", "new_content": "x = 2\n"},
+                    }
+                ),
+                json.dumps({"draft_text": "Proposed x = 2.", "delta": {"claims": []}}),
+                json.dumps({"verdict": "ACCEPT", "tickets": []}),
+                "Complete code delivered directly.",
+            ]
+        )
+        orch = RunOrchestrator(cfg_no_apply, store, llm_client=orch_llm)
+        orch_res = await orch.run(
+            "Update app.py.",
+            run_id="run_no_apply",
+            workspace_path=ws_dir,
+            apply_patches=False,
+        )
+        assert orch_res.applied_patches == []
+        assert (ws_dir / "app.py").read_text(encoding="utf-8") == "x = 1\n"
+        assert seen_synth_prompts and "STAGED_FILE_EDITS:" not in seen_synth_prompts[0]
+    finally:
+        store.close()
+        sbx.cleanup_all()

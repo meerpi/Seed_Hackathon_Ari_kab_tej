@@ -278,7 +278,8 @@ async def _run_case_1_unbacked_stat(
     return FaultCaseResult(
         case_id="fault_1_unbacked_stat",
         title="Planted unbacked statistic (47.3%)",
-        caught=any(t.defect_class == DefectClass.UNSOURCED_FIGURE for t in tickets),
+        caught=any(t.defect_class == DefectClass.UNSOURCED_FIGURE for t in tickets)
+        and bool(kept_texts),
         unsupported_leaked=leaked,
         contradictions_leaked=0,
         infinite_loops=0 if terminating else 1,

@@ -11,6 +11,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import random
 import re
 from typing import Any
 
@@ -48,7 +49,9 @@ _SCADG_REF_SCRUB_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:\[\s*)?@[PEFACDKT](?:_[A-Za-z0-9_]+|[0-9][A-Za-z0-9_\-]*)(?:\s*\])?",
 )
 _SCADG_BARE_ID_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:\[\s*)?(?:E_(?:sbx|file|web|fetch)_[A-Za-z0-9_]+|[FCADK]_[A-Za-z0-9_]+|T\d+_gap|T_\d+)(?:\s*\])?(?![A-Za-z0-9_])",
+    r"(?<![A-Za-z0-9_])(?:\[\s*)?(?:E_(?:sbx|file|web|fetch)_[A-Za-z0-9_]+|"
+    r"[FCADK]_(?:T\d+_[A-Za-z0-9_]+|backoff_[A-Za-z0-9_]+|[a-z][a-z0-9_]{2,})|"
+    r"[CADK]_\d+|F_(?:\d{2,})|T\d+_gap|T_\d+)(?:\s*\])?(?![A-Za-z0-9_])",
 )
 _INTERNAL_STAGE_TAG_RE = re.compile(
     r"(?:#\s*)?\[(?:COMPUTED|PROMPT_FACT|EVIDENCE|DERIVED|SCADG|"
@@ -160,7 +163,16 @@ _LEGACY_CONTENT_FIELD_RE = re.compile(
 def _unwrap_legacy_final_answer(text: str) -> str:
     """Unwrap complete or truncated pseudo-tool `final_answer` JSON wrappers in baseline runs."""
     stripped = text.strip()
-    m = _LEGACY_TOOL_WRAPPER_RE.search(stripped)
+    fenced_spans = [
+        (fm.start(), fm.end()) for fm in _FENCED_CODE_BLOCK_RE.finditer(stripped) if fm.start() > 0
+    ]
+    m: re.Match[str] | None = None
+    for cand in _LEGACY_TOOL_WRAPPER_RE.finditer(stripped):
+        pos = cand.start()
+        if any(s <= pos < e for s, e in fenced_spans):
+            continue
+        m = cand
+        break
     if m is None:
         return text
     tail = stripped[m.start() :]
@@ -547,6 +559,21 @@ class LightweightProseMatcher(NumericMatcher):
         )
 
 
+def build_anonymized_pair(
+    team_text: str,
+    baseline_text: str,
+    *,
+    seed: int = 42,
+) -> tuple[dict[str, str], str, str]:
+    """Randomly assign `(team_text, baseline_text)` to anonymized `(Response A, Response B)`."""
+    rng = random.Random(seed)
+    team_clean = scrub_blind_output(team_text)
+    base_clean = scrub_blind_output(baseline_text)
+    if rng.random() < 0.5:
+        return {"A": "team", "B": "baseline"}, team_clean, base_clean
+    return {"A": "baseline", "B": "team"}, base_clean, team_clean
+
+
 __all__ = [
     "AGENT_LEAK_SCRUB_RE",
     "ASSUMPTION_MARKER_RE",
@@ -554,6 +581,7 @@ __all__ = [
     "LightweightProseMatcher",
     "LightweightQuantity",
     "_normalize_value_and_unit",
+    "build_anonymized_pair",
     "build_patch_diffs",
     "compute_prose_stats",
     "compute_prompt_hash",

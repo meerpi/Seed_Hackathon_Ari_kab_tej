@@ -4,6 +4,8 @@ import asyncio
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from chain_of_command.contracts import RunStoreProtocol, SCADGProtocol
 from chain_of_command.graph.models import (
     AssumptionNode,
@@ -1063,5 +1065,109 @@ def test_store_rollback_monotonic_cache_delete_guard_and_bulk_prompts(tmp_path: 
         assert store.list_events("run_a") == []
         assert store.list_messages("run_a") == []
         assert store.load_patch_backups("run_a") == []
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_audit_hardening_scadg_occ_currency_conditional_and_store_guard(
+    tmp_path: Path,
+) -> None:
+    """Verify OCC incoming ID checks, $5m currency normalization, bidirectional CONDITIONAL_ON, and terminal store guard."""
+    from datetime import UTC, datetime
+
+    from chain_of_command.graph.models import RunState, RunStatus
+    from chain_of_command.graph.scadg import SCADGEngine
+    from chain_of_command.graph.store import RunStore
+
+    scadg = SCADGEngine("run_scadg_hard")
+    # 1. Currency $5m annual_budget normalizes to annual canon_scope + 5_000_000 USD.
+    d1 = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        figures=[
+            FigureNode(
+                id="F_m",
+                entity="acme",
+                metric="annual_budget",
+                value=5.0,
+                raw_text="$5m",
+                unit="USD",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+                owner_agent="spec_1",
+            )
+        ],
+        claims=[
+            ClaimNode(
+                id="C_cond",
+                text="Conditional branch.",
+                epistemic_tier=EpistemicTier.DERIVED,
+                owner_agent="spec_1",
+            ),
+            ClaimNode(
+                id="C_dep",
+                text="Dependent claim.",
+                epistemic_tier=EpistemicTier.DERIVED,
+                owner_agent="spec_1",
+            ),
+        ],
+        edges=[
+            GraphEdge(
+                source_id="C_dep",
+                target_id="C_cond",
+                edge_type=EdgeType.CONDITIONAL_ON,
+            )
+        ],
+    )
+    res1 = await scadg.commit_delta(d1)
+    assert res1.accepted
+
+    # 2. Stale expected_version updating an active mutable figure ID detects OCC conflict.
+    stale_delta = GraphDelta(
+        agent_id="spec_2",
+        task_id="T2",
+        figures=[
+            FigureNode(
+                id="F_m",
+                entity="acme",
+                metric="annual_budget",
+                value=5.0,
+                raw_text="$5m",
+                unit="USD",
+                origin=FigureOrigin.PROMPT,
+                source_ids=["P1"],
+                owner_agent="spec_2",
+            )
+        ],
+    )
+    res_occ = await scadg.commit_delta(stale_delta, expected_version=0)
+    assert not res_occ.accepted
+    assert res_occ.conflict_reason is not None
+
+    # 3. CONDITIONAL_ON bidirectional invalidation marks dependent claim STALE when root backs off.
+    await scadg.invalidate_dependents(["C_cond"], reason="backoff")
+    snap = scadg.get_snapshot()
+    by_id = {c.id: c for c in snap.claims}
+    assert by_id["C_dep"].status == NodeStatus.STALE
+
+    # 4. RunStore update_run_status refuses to regress COMPLETED back to RUNNING.
+    store = RunStore(tmp_path / "guard.db")
+    try:
+        done_status = RunStatus(
+            run_id="r_done",
+            run_type="team",
+            state=RunState.COMPLETED,
+            profile="low_mem",
+            model="m",
+            progress=1.0,
+            finished_at=datetime.now(UTC),
+        )
+        store.create_run(done_status, "test")
+        store.update_run_status(
+            done_status.model_copy(update={"state": RunState.RUNNING, "progress": 0.2})
+        )
+        loaded = store.get_run_status("r_done")
+        assert loaded is not None and loaded.state == RunState.COMPLETED
     finally:
         store.close()

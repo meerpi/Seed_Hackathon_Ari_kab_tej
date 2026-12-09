@@ -33,13 +33,16 @@ def is_red_flagged(
     if max_expected_tokens > 0 and token_count > 2.5 * max_expected_tokens:
         return True, f"excess_length:{token_count}>{2.5 * max_expected_tokens:.0f}"
 
-    if _REFUSAL_RE.search(response.text):
-        return True, "refusal"
-
     if require_valid_payload:
         parsed = extract_thought_and_payload(response)
-        if parsed.payload is None:
-            return True, f"invalid_payload:{parsed.parse_error}"
+        if parsed.payload is not None:
+            return False, None
+        if _REFUSAL_RE.search(response.text):
+            return True, "refusal"
+        return True, f"invalid_payload:{parsed.parse_error}"
+
+    if _REFUSAL_RE.search(response.text):
+        return True, "refusal"
 
     return False, None
 
