@@ -3262,3 +3262,98 @@ async def test_orchestrator_build_mode_snake_passthrough_and_env_role_tiering(
         }
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_lead_owner_globs_none_vs_empty_ws_and_hydrate_compute_guards(tmp_path: Path) -> None:
+    """Lead clears owner_globs only when workspace_listing is None; Specialist compute skips prose expr & preserves builtins."""
+    from chain_of_command.agents.lead import _coerce_plan
+    from chain_of_command.agents.specialist import SpecialistRunner
+    from chain_of_command.graph.models import EvidenceNode, EvidenceSourceType, GraphDelta, TaskNode
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from chain_of_command.tools.sandbox import PythonSandbox
+    from chain_of_command.tools.web_search import WebTools
+    from chain_of_command.tools.workspace import WorkspaceTools
+    from tests.fakes import FakeLLMClient, FakeMessageBus, FakeSCADG
+
+    raw_plan = {
+        "decomposable": False,
+        "tasks": [
+            {
+                "task_id": "T1",
+                "title": "Build",
+                "objective": "Create snake.html",
+                "meta_skill": "tradeoff_architect",
+                "owner_globs": ["snake.html"],
+            }
+        ],
+    }
+    plan_no_ws = _coerce_plan(
+        raw_plan, prompt="Create snake.html", run_id="r1", workspace_listing=None
+    )
+    assert plan_no_ws.tasks[0].owner_globs == []
+    plan_empty_ws = _coerce_plan(
+        raw_plan, prompt="Create snake.html", run_id="r2", workspace_listing=[]
+    )
+    assert plan_empty_ws.tasks[0].owner_globs == ["snake.html"]
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    scadg = FakeSCADG("run_hyd_guard")
+    await scadg.commit_delta(
+        GraphDelta(
+            agent_id="spec_1",
+            task_id="T1",
+            evidence=[
+                EvidenceNode(
+                    id="E_sbx_verified1",
+                    source_type=EvidenceSourceType.PYTHON_SANDBOX,
+                    locator="sandbox://ok",
+                    quote_or_stdout="roots: [40, 60]\nsum: 100\n",
+                    verified=True,
+                )
+            ],
+        )
+    )
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    try:
+        spec = SpecialistRunner(
+            FakeLLMClient([]),
+            scadg,
+            FakeMessageBus(),
+            WorkspaceTools(None, scadg),
+            sbx,
+            WebTools(),
+            BudgetGovernor(cfg.profile),
+            cfg.profile,
+            run_id="run_hyd_guard",
+        )
+        task = TaskNode(
+            task_id="T1",
+            title="Solve",
+            objective="Solve quadratic",
+            meta_skill="quantitative_modeler",
+            assigned_agent="spec_1",
+        )
+        hydrated, err = await spec._hydrate_computed_payload(
+            {
+                "compute": {"total": "sum([60, 40])", "roots": "[60, 40]"},
+                "delta": {
+                    "figures": [
+                        {
+                            "id": "F_T1_1",
+                            "entity": "x",
+                            "metric": "sum",
+                            "value": 100.0,
+                            "expr": "larger root of t^2 - 100*t + 2400",
+                            "source_ids": ["E_sbx_verified1"],
+                        }
+                    ]
+                },
+            },
+            task,
+            allow_retry=True,
+        )
+        assert err is None
+        assert hydrated["delta"]["figures"][0]["value"] == 100.0
+    finally:
+        sbx.cleanup_all()

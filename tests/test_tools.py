@@ -928,3 +928,62 @@ async def test_audit_hardening_sandbox_workspace_and_web_guards(tmp_path: Path) 
         assert ev.verified
         assert summary
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_workspace_concurrent_to_thread_read_file_and_sandbox_relative_ro_paths(
+    tmp_path: Path,
+) -> None:
+    """Concurrent to_thread read_file commits on owner loop without deadlock; sandbox reads relative ro_ws files read-only."""
+    from chain_of_command.graph.scadg import SCADGEngine
+    from chain_of_command.graph.store import RunStore
+
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    (ws_dir / "alpha.py").write_text("ALPHA = 900\n", encoding="utf-8")
+    (ws_dir / "beta.py").write_text("BETA = 5\n", encoding="utf-8")
+
+    store = RunStore(tmp_path / "concurrent_ws.db")
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    try:
+        scadg = SCADGEngine("run_concurrent_ws", store=store)
+        ws = WorkspaceTools(ws_dir, scadg)
+
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                asyncio.to_thread(ws.read_file, "alpha.py"),
+                asyncio.to_thread(ws.read_file, "beta.py"),
+                asyncio.to_thread(ws.read_file, "alpha.py"),
+                asyncio.to_thread(ws.read_file, "beta.py"),
+            ),
+            timeout=5.0,
+        )
+        await ws.flush_pending_commits()
+        ids = [ev.id for ev, _ in results]
+        assert len(set(ids)) == 4
+        snap_ids = {ev.id for ev in scadg.get_snapshot().evidence}
+        assert set(ids).issubset(snap_ids)
+
+        # Sandbox can read relative `./alpha.py` and `WORKSPACE_DIR/beta.py` while writes stay blocked.
+        _ev_r, res_r = await sbx.execute(
+            "import os\n"
+            "assert os.path.exists('./alpha.py')\n"
+            "print(open('./alpha.py').read().strip(), open('WORKSPACE_DIR/beta.py').read().strip())\n",
+            scadg,
+            "spec_1",
+            ro_workspace=ws_dir,
+        )
+        assert res_r.ok, res_r.error
+        assert "ALPHA = 900 BETA = 5" in res_r.stdout
+
+        _ev_w, res_w = await sbx.execute(
+            "open('./alpha.py', 'w').write('HACKED')\n",
+            scadg,
+            "spec_1",
+            ro_workspace=ws_dir,
+        )
+        assert not res_w.ok
+        assert (ws_dir / "alpha.py").read_text(encoding="utf-8") == "ALPHA = 900\n"
+    finally:
+        sbx.cleanup_all()
+        store.close()

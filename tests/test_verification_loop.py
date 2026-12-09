@@ -1037,3 +1037,106 @@ async def test_auditors_build_mode_injects_design_default_guidance() -> None:
     assert "BUILD MODE:" in llm.calls[0]["messages"][0]["content"]
     await aud.audit_specialist(snap, "T1", ["C1"], merged=True, verification_mode="epistemic")
     assert "BUILD MODE:" not in llm.calls[1]["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_stage3a_3b_confirmation_filter_slice_isolation_and_dimension_matching() -> None:
+    """Auditors drop 'No fix'/NONE confirmations; audit slices isolate sibling patches; DetGate matches 20x20 & verbatim FILE/patch constants."""
+    from chain_of_command.agents.auditors import BlindAuditors
+    from chain_of_command.config import resolve_config
+    from chain_of_command.graph.models import GraphDelta, StagedPatch
+    from chain_of_command.graph.projector import PromptProjector
+    from chain_of_command.numeric import NumericMatcher
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from tests.fakes import FakeSandbox
+
+    # 1. NumericMatcher extracts NxM dimensions (20x20) without misparsing 0x100 hex literals.
+    matcher = NumericMatcher()
+    dim_vals = [q.value for q in matcher.extract_quantities("Grid: 20x20 cells, mask 0x100")]
+    assert dim_vals.count(20.0) == 2
+    assert 100.0 not in dim_vals
+
+    # 2. compile_audit_slice scopes STAGED_PATCH to audited agent (never leaking sibling parallel patches).
+    patch_auth = StagedPatch(
+        patch_id="patch_auth_1",
+        run_id="run_iso",
+        agent_id="spec_1",
+        relative_path="auth.py",
+        original_sha256="a",
+        new_content="TOKEN_TTL = 900\n",
+    )
+    patch_billing = StagedPatch(
+        patch_id="patch_bill_1",
+        run_id="run_iso",
+        agent_id="spec_2",
+        relative_path="billing.py",
+        original_sha256="b",
+        new_content="LATE_FEE_PCT = 5\n",
+    )
+    snap = GraphSnapshot(
+        run_id="run_iso",
+        claims=[
+            ClaimNode(
+                id="C_T1_1",
+                text="Patched auth.py TOKEN_TTL=900.",
+                epistemic_tier=EpistemicTier.SOURCE_VERIFIED,
+                supported_by=["patch_auth_1"],
+                owner_agent="spec_1",
+            )
+        ],
+        patches=[patch_auth, patch_billing],
+    )
+    proj = PromptProjector("CONST")
+    slice_t1 = proj.compile_audit_slice(snap, ["C_T1_1"])
+    assert "patch_auth_1" in slice_t1
+    assert "patch_bill_1" not in slice_t1
+
+    # 3. BlindAuditors ignores non-defect confirmation entries ("No fix; valid" / defect_class="NONE").
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    confirm_llm = FakeLLMClient(
+        [
+            json.dumps(
+                {
+                    "tickets": [
+                        {
+                            "target_node_id": "C_T1_1",
+                            "defect_class": "UNSUPPORTED_CLAIM",
+                            "concrete_evidence": "STAGED_PATCH confirms TOKEN_TTL=900",
+                            "required_fix": "No fix; claim valid",
+                        },
+                        {
+                            "target_node_id": "C_T1_1",
+                            "defect_class": "NONE",
+                            "concrete_evidence": "Valid",
+                            "required_fix": "Re-verify nothing",
+                        },
+                    ],
+                    "z3_script": "",
+                }
+            )
+        ]
+    )
+    aud = BlindAuditors(confirm_llm, proj, FakeSandbox(), BudgetGovernor(cfg.profile))
+    verdict = await aud.audit_specialist(snap, "T1", ["C_T1_1"], merged=True)
+    assert verdict.passed and verdict.tickets == []
+
+    # 4. DetGate accepts a COMPUTED-labeled figure verbatim present in a cited StagedPatch without false rework.
+    gate = DeterministicGate(FakeSandbox())
+    delta = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        figures=[
+            FigureNode(
+                id="F_T1_1",
+                entity="auth",
+                metric="token_ttl",
+                value=900.0,
+                raw_text="TOKEN_TTL = 900",
+                origin=FigureOrigin.COMPUTED,
+                source_ids=["patch_auth_1"],
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    tickets = await gate.audit_submission(snap, delta, "Patched auth.py TOKEN_TTL=900.", "spec_1")
+    assert tickets == []
