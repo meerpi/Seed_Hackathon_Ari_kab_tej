@@ -1070,3 +1070,42 @@ async def test_audit_hardening_baseline_unknown_tool_continuation_and_rolled_bac
         assert meta.applied_patches_count == 0
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_synthesizer_build_mode_passthrough_skips_llm_redecode() -> None:
+    """Single-task verified build code passes Stage 3A directly with zero redundant LLM synthesis calls."""
+    from chain_of_command.agents.det_gate import DeterministicGate
+    from chain_of_command.agents.synthesizer import Synthesizer
+    from chain_of_command.graph.projector import PromptProjector
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from chain_of_command.tools.sandbox import PythonSandbox
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    sbx = PythonSandbox(timeout_sec=10, rss_limit_mb=512, vmem_limit_mb=1536)
+    try:
+        llm = FakeLLMClient(["Should never be called."])
+        synth = Synthesizer(
+            llm,
+            PromptProjector("CONST"),
+            DeterministicGate(sbx),
+            BudgetGovernor(cfg.profile),
+            cfg.profile,
+        )
+        verified_snake = (
+            "Loop speed is 150ms [DESIGN_DEFAULT].\n\n"
+            "```html\n<canvas id='g' width='400' height='400'></canvas>"
+            "<script>const tickMs = 150;</script>\n```"
+        )
+        ans, tickets = await synth.compile_final_answer(
+            "[STATIC PREFIX A]\nCONST\n\n[STATIC PREFIX B]\nUSER_PROMPT: Snake",
+            GraphSnapshot(run_id="run_snake_pt"),
+            user_prompt="Create a Snake game.",
+            verification_mode="build",
+            verified_draft=verified_snake,
+        )
+        assert tickets == []
+        assert llm.calls == []
+        assert "<canvas id='g'" in ans
+    finally:
+        sbx.cleanup_all()

@@ -160,6 +160,27 @@ def _fit_within_chars(header: str, sections: list[tuple[str, list[str]]], max_ch
     return "".join(chunks)
 
 
+def split_static_prefix_messages(
+    static_prefix: str,
+    user_content: str,
+) -> list[dict[str, str]]:
+    """Keep immutable Constitution in `system` and move `[STATIC PREFIX B]` into leading `user`."""
+    marker = "[STATIC PREFIX B]"
+    idx = static_prefix.find(marker)
+    if idx != -1:
+        prefix_a = static_prefix[:idx].strip() or "[STATIC PREFIX A]"
+        prefix_b = static_prefix[idx:].strip()
+        combined_user = f"{prefix_b}\n---\n{user_content.lstrip()}"
+        return [
+            {"role": "system", "content": prefix_a},
+            {"role": "user", "content": combined_user},
+        ]
+    return [
+        {"role": "system", "content": static_prefix},
+        {"role": "user", "content": user_content},
+    ]
+
+
 class PromptProjector:
     """KV-cache prefix-ordered prompt builder implementing `PromptProjectorProtocol`."""
 
@@ -210,6 +231,8 @@ class PromptProjector:
         snapshot: GraphSnapshot,
         task: TaskNode,
         suffix_budget_tokens: int,
+        *,
+        verification_mode: str = "epistemic",
     ) -> str:
         """Build strictly `[DYNAMIC SUFFIX]` within `suffix_budget_tokens` without touching Prefix A+B."""
         if suffix_budget_tokens <= 0:
@@ -243,6 +266,11 @@ class PromptProjector:
             role_parts.append(f"Editable Globs: {', '.join(task.owner_globs)}")
         if task.verification_checklist:
             role_parts.append(f"Checklist: {'; '.join(task.verification_checklist)}")
+        if verification_mode == "build":
+            role_parts.append(
+                "Mode: BUILD — place runnable code in fenced blocks (```lang) or stage_file_edit; "
+                "label unprompted engineering defaults [DESIGN_DEFAULT] in prose; NEVER fabricate E_* IDs."
+            )
         role_header = "\n".join(role_parts)
 
         parent_agents = {
@@ -603,4 +631,4 @@ class PromptProjector:
         return "\n".join(sections)
 
 
-__all__ = ["PromptProjector"]
+__all__ = ["PromptProjector", "split_static_prefix_messages"]

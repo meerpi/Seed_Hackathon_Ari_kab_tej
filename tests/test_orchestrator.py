@@ -214,8 +214,10 @@ async def test_parallel_dag_rework_with_real_sandbox_barrier_and_post_synthesis_
         nonlocal t1_attempts, saw_t3_after_t1_verified
         sys_txt = "\n".join(m["content"] for m in msgs if m["role"] == "system")
         user_txt = "\n".join(m["content"] for m in msgs if m["role"] == "user")
-        if "[STATIC PREFIX A]" in sys_txt and "[STATIC PREFIX B]" in sys_txt:
-            static_prefixes_seen.append(sys_txt)
+        if "[STATIC PREFIX A]" in sys_txt and "[STATIC PREFIX B]" in user_txt:
+            assert "[STATIC PREFIX B]" not in sys_txt
+            prefix_b = user_txt.split("\n---\n", 1)[0]
+            static_prefixes_seen.append(f"{sys_txt}\n\n{prefix_b}")
 
         if "Lead Architect" in user_txt:
             return json.dumps(
@@ -3137,3 +3139,130 @@ async def test_audit_hardening_lead_specialist_synthesizer_and_orchestrator_appl
     finally:
         store.close()
         sbx.cleanup_all()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_build_mode_snake_passthrough_and_env_role_tiering(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """End-to-end build mode: Lead sets build, 150ms [DESIGN_DEFAULT] passes, Synthesizer does 0 calls, env role routing works."""
+    cfg = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "openai",
+            "COC_LLM_MODEL": "heavy-model",
+            "OPENAI_API_KEY": "sk-test",
+            "COC_PROFILE": "low_mem",
+            "COC_DATA_DIR": str(tmp_path / "data"),
+        }
+    )
+    store = RunStore(tmp_path / "build_e2e.db")
+    calls_seen: list[str] = []
+
+    def _script(msgs: list[dict[str, str]], _t: ThinkingMode, _idx: int) -> str:
+        sys_txt = "\n".join(m["content"] for m in msgs if m["role"] == "system")
+        user_txt = "\n".join(m["content"] for m in msgs if m["role"] == "user")
+        if "Lead Architect" in user_txt:
+            calls_seen.append("lead")
+            return json.dumps(
+                {
+                    "decomposable": False,
+                    "verification_mode": "build",
+                    "rationale": "Single self-contained HTML deliverable.",
+                    "prompt_facts": [{"id": "P1", "quote": "Create a Snake game in HTML5 Canvas."}],
+                    "global_invariants": [],
+                    "constraints": [],
+                    "tasks": [
+                        {
+                            "task_id": "T1",
+                            "title": "Build Snake",
+                            "objective": "Write playable Snake HTML.",
+                            "meta_skill": "tradeoff_architect",
+                            "depends_on": [],
+                        }
+                    ],
+                }
+            )
+        if "combined verification auditor" in sys_txt:
+            calls_seen.append("auditor")
+            assert "BUILD MODE:" in sys_txt
+            return json.dumps({"tickets": []})
+        if "Single-Voice Evidence-Locked Synthesizer" in user_txt:
+            calls_seen.append("synthesizer")
+            return "Should not synthesize again!"
+        calls_seen.append("specialist")
+        assert "[STATIC PREFIX B]" not in sys_txt
+        assert user_txt.startswith("[STATIC PREFIX B]")
+        return json.dumps(
+            {
+                "draft_text": (
+                    "Playable Snake with 150ms tick [DESIGN_DEFAULT].\n\n"
+                    "```html\n<canvas id='snake'></canvas><script>const speed = 150;</script>\n```"
+                ),
+                "delta": {
+                    "claims": [
+                        {
+                            "id": "C_snake",
+                            "text": "Tick speed is 150ms [DESIGN_DEFAULT].",
+                            "epistemic_tier": "PARAMETRIC_PROPOSED",
+                        }
+                    ]
+                },
+            }
+        )
+
+    try:
+        orch = RunOrchestrator(cfg, store, llm_client=_RoutingScriptLLM(_script))
+        res = await orch.run("Create a Snake game in HTML5 Canvas.", run_id="run_snake_fast")
+        assert res.status.state == RunState.COMPLETED
+        assert res.snapshot.tasks[0].status == TaskStatus.VERIFIED
+        assert "synthesizer" not in calls_seen
+        assert "<canvas id='snake'>" in res.final_answer
+        events = {e["type"]: e["payload"] for e in store.list_events("run_snake_fast")}
+        assert events["plan_compiled"]["verification_mode"] == "build"
+
+        # Verify opt-in role model routing constructs separate LLMClients & closes them cleanly.
+        created_models: list[str] = []
+        closed_models: list[str] = []
+
+        class _FakeRoleClient:
+            def __init__(self, endpoint: Any) -> None:
+                self.model = endpoint.model
+                created_models.append(endpoint.model)
+
+            async def complete_json_with_repair(
+                self, msgs: list[dict[str, str]], **_kw: Any
+            ) -> Any:
+                raw = _script(msgs, "off", len(created_models))
+                return LLMResponse(text=raw, model=self.model), ParsedOutput(
+                    payload=json.loads(raw)
+                )
+
+            async def complete(self, msgs: list[dict[str, str]], **_kw: Any) -> LLMResponse:
+                return LLMResponse(text=_script(msgs, "off", len(created_models)), model=self.model)
+
+            async def aclose(self) -> None:
+                closed_models.append(self.model)
+
+        monkeypatch.setenv("COC_MODEL_BUILD", "fast-builder-20b")
+        monkeypatch.setenv("COC_MODEL_AUDITOR", "fast-auditor-20b")
+        monkeypatch.setenv("COC_MODEL_SYNTH", "fast-synth-20b")
+        from unittest.mock import patch
+
+        with patch("chain_of_command.scheduler.orchestrator.LLMClient", _FakeRoleClient):
+            orch_tiered = RunOrchestrator(cfg, store)
+            res_tiered = await orch_tiered.run(
+                "Create a Snake game in HTML5 Canvas.", run_id="run_tiered_1"
+            )
+            assert res_tiered.status.state == RunState.COMPLETED
+        assert "heavy-model" in created_models
+        assert "fast-builder-20b" in created_models
+        assert "fast-auditor-20b" in created_models
+        assert set(closed_models) == {
+            "heavy-model",
+            "fast-builder-20b",
+            "fast-auditor-20b",
+            "fast-synth-20b",
+        }
+    finally:
+        store.close()

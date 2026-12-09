@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Iterable
+from typing import Any
 
 from chain_of_command.agents.specialist import SpecialistResult, SpecialistRunner
 from chain_of_command.config import ProfileSettings
@@ -93,6 +94,12 @@ def _owner_map(snapshot: GraphSnapshot) -> dict[str, str]:
     return owners
 
 
+def _mode_kwargs(fn: Any, verification_mode: str) -> dict[str, Any]:
+    if verification_mode != "epistemic" and "verification_mode" in inspect.signature(fn).parameters:
+        return {"verification_mode": verification_mode}
+    return {}
+
+
 class DAGScheduler:
     """Executes `ExecutionPlan` waves concurrently with Stage 3A/3B barriers and ATMS recovery."""
 
@@ -113,6 +120,7 @@ class DAGScheduler:
         workspace: WorkspaceToolsProtocol,
         profile: ProfileSettings,
         run_id: str,
+        verification_mode: str = "epistemic",
     ) -> None:
         self._scadg = scadg
         self._store = store
@@ -128,8 +136,10 @@ class DAGScheduler:
         self._ws = workspace
         self._profile = profile
         self._run_id = run_id
+        self._verification_mode = verification_mode
         self._sem = asyncio.Semaphore(max(1, profile.concurrency))
         self._seen_collisions: set[tuple[str, str]] = set()
+        self.verified_drafts: dict[str, str] = {}
 
     async def _sync_state(self, tasks: Iterable[TaskNode]) -> None:
         await self._scadg.sync_tasks(list(tasks))
@@ -225,10 +235,12 @@ class DAGScheduler:
 
                 snapshot_before = self._scadg.get_snapshot()
                 start_version = snapshot_before.version
-                brief = self._projector.compile_worker_brief(
+                brief_fn: Any = self._projector.compile_worker_brief
+                brief = brief_fn(
                     snapshot_before,
                     task,
                     self._profile.suffix_budget_tokens,
+                    **_mode_kwargs(brief_fn, self._verification_mode),
                 )
 
                 staged_raw = getattr(self._ws, "staged_patches", None)
@@ -279,13 +291,15 @@ class DAGScheduler:
 
                 # Stage 3A Deterministic Gate (0 LLM calls, always runs)
                 snap_now = self._scadg.get_snapshot()
-                stage3a_tickets = await self._det_gate.audit_submission(
+                gate_fn: Any = self._det_gate.audit_submission
+                stage3a_tickets = await gate_fn(
                     snap_now,
                     spec_res.delta,
                     spec_res.draft_text,
                     task.assigned_agent,
                     thinking=spec_res.thinking,
                     logprobs=spec_res.logprobs,
+                    **_mode_kwargs(gate_fn, self._verification_mode),
                 )
                 existing_3a_targets = {t.target_node_id for t in stage3a_tickets}
                 for col in commit_res.collisions:
@@ -370,12 +384,16 @@ class DAGScheduler:
                         task.status = TaskStatus.AUDITING
                         await self._sync_state(all_tasks)
                         await self._emit_task_progress(all_tasks, task, progress_cb)
-                        verdict = await self._auditors.audit_specialist(
+                        merged_flag = (
+                            self._profile.merged_blind_audit or self._budget.is_degraded_mode()
+                        )
+                        auditor_fn: Any = self._auditors.audit_specialist
+                        verdict = await auditor_fn(
                             snap_now,
                             task.task_id,
                             audit_ids,
-                            merged=self._profile.merged_blind_audit
-                            or self._budget.is_degraded_mode(),
+                            merged=merged_flag,
+                            **_mode_kwargs(auditor_fn, self._verification_mode),
                         )
                         ticketed_3b = {t.target_node_id for t in verdict.tickets}
                         audited_3b_ids.update(set(audit_ids) - ticketed_3b)
@@ -437,6 +455,7 @@ class DAGScheduler:
                         parametric_verified_ids=promoted_param_ids & promote_ids,
                     )
                     task.status = TaskStatus.VERIFIED
+                    self.verified_drafts[task.task_id] = spec_res.draft_text
                     self._bus.mark_exited(task.assigned_agent)
                     await self._sync_state(all_tasks)
                     await self._emit_task_progress(all_tasks, task, progress_cb)
@@ -683,6 +702,7 @@ class DAGScheduler:
                         if retire_cross_ids:
                             await self._scadg.set_node_statuses(retire_cross_ids)
                         for t in affected_tasks:
+                            self.verified_drafts.pop(t.task_id, None)
                             await self._restore_staged_patches(t.assigned_agent, [], sync=True)
                             self._loop.reset_task(t.task_id)
                             t.status = TaskStatus.STALE
@@ -704,6 +724,7 @@ class DAGScheduler:
                                 cross_tickets,
                             )
                         for t in affected_tasks:
+                            self.verified_drafts.pop(t.task_id, None)
                             t.status = TaskStatus.BACKED_OFF
                             self._bus.mark_exited(t.assigned_agent)
                         await self._sync_state(tasks)

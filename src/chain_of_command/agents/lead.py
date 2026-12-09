@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import json
-from typing import Any
+from typing import Any, Literal
 
 from chain_of_command.agents.constitution import EPISTEMIC_CONSTITUTION, META_SKILLS
 from chain_of_command.config import ProfileSettings
@@ -319,6 +319,11 @@ def _plan_vote_signature(plan: ExecutionPlan) -> str:
     return json.dumps(shape, sort_keys=True, separators=(",", ":"))
 
 
+def _normalize_verification_mode(raw: Any) -> Literal["epistemic", "build"]:
+    mode = str(raw or "").strip().lower()
+    return "build" if mode == "build" else "epistemic"
+
+
 class LeadArchitect:
     """Adaptive Lead planner implementing decomposability gating & 3-layer compilation."""
 
@@ -333,6 +338,7 @@ class LeadArchitect:
         self._projector = projector
         self._budget = budget
         self._profile = profile
+        self.last_verification_mode: Literal["epistemic", "build"] = "epistemic"
 
     def _build_plan_messages(
         self,
@@ -365,8 +371,11 @@ class LeadArchitect:
             f"4. Each task chooses `meta_skill` from: {skill_list}. Keep `owner_globs` disjoint "
             "(use `owner_globs: []` for non-file tasks). Whenever a task modifies or creates workspace files, "
             "list the target filenames in `owner_globs` and require `stage_file_edit` in `verification_checklist`.\n"
+            '5. Set `verification_mode` to `"epistemic"` (default: audits, compliance, math, research, multi-file analysis '
+            'where every figure must cite @P#/@E#) OR `"build"` (greenfield coding, UI, games, or prototypes where design '
+            "timings, sizes, colors, and dimensions are chosen by the engineer).\n"
             "Return ONLY a valid JSON object matching:\n"
-            '{"decomposable": bool, "rationale": str, '
+            '{"decomposable": bool, "verification_mode": "epistemic"|"build", "rationale": str, '
             '"prompt_facts": [{"id": "P1", "quote": str, "key": str, "value": str}], '
             '"global_invariants": [str], '
             '"constraints": [{"id": "K1", "description": str, "expression_py": str, "bound_keys": [str]}], '
@@ -460,6 +469,9 @@ class LeadArchitect:
             if isinstance(parsed.payload, dict):
                 chosen_payload = parsed.payload
 
+        self.last_verification_mode = _normalize_verification_mode(
+            chosen_payload.get("verification_mode") if isinstance(chosen_payload, dict) else None
+        )
         plan = _coerce_plan(
             chosen_payload,
             prompt=prompt,

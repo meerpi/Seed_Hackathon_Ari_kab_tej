@@ -256,10 +256,20 @@ class BlindAuditors:
         task_id: str,
         node_ids: list[str],
         merged: bool,
+        *,
+        verification_mode: str = "epistemic",
     ) -> AuditVerdict:
         """Run Stage 3B blind audit on a stripped slice (1 call if merged/LOW_MEM, else 3 concurrent)."""
         raw_slice = self._projector.compile_audit_slice(snapshot, node_ids)
         blind_slice = _scrub_identities(raw_slice, snapshot)
+        build_clause = (
+            " BUILD MODE: Do NOT flag standard unprompted engineering defaults "
+            "([DESIGN_DEFAULT], CSS/UI sizing, canvas/grid dimensions, colors, animation/loop timings) "
+            "as ungrounded claims unless they contradict an explicit PROMPT_FACT/CONSTRAINT or cause "
+            "a functional bug."
+            if verification_mode.strip().lower() == "build"
+            else ""
+        )
 
         all_tickets: list[RejectionTicket] = []
         calls_used = 0
@@ -280,7 +290,8 @@ class BlindAuditors:
                 "When STAGED_PATCH records exist, PRE_EDIT_FILE_SNAPSHOT E_file_* records show disk state BEFORE "
                 "patching—never reject fixed STAGED_PATCH edits, constraints, decisions, or matching claims for "
                 "differing from pre-edit snapshots or missing pre-edit new files, and ignore earlier failed CLI/subprocess "
-                "sandbox probes once STAGED_PATCH plus direct Python E_sbx_* checks verify behavior. "
+                "sandbox probes once STAGED_PATCH plus direct Python E_sbx_* checks verify behavior."
+                f"{build_clause} "
                 'Emit ONLY JSON: {"tickets": [{"target_node_id", "defect_class", '
                 '"concrete_evidence", "required_fix"}], "z3_script": ""}.'
             )
@@ -309,7 +320,7 @@ class BlindAuditors:
                 "snapshots show disk state BEFORE patching—never reject fixed STAGED_PATCH edits, constraints, or matching "
                 "claims for differing from pre-edit files or earlier blocked CLI/subprocess probes once STAGED_PATCH + "
                 "direct Python checks verify them. Reject ONLY falsifiable factual defects; never emit style "
-                'nitpicks. Return JSON: {"tickets": [{"target_node_id", "defect_class", '
+                f'nitpicks.{build_clause} Return JSON: {{"tickets": [{{"target_node_id", "defect_class", '
                 '"concrete_evidence", "required_fix"}]}.'
             )
             contradiction_prompt = (
@@ -329,7 +340,7 @@ class BlindAuditors:
                 "ASSUMPTION is PROPOSED/unverified. Never reject a calculation solely for relying on "
                 "an explicit PROMPT_FACT premise given in P* or a declared ASSUMPTION in the same slice, "
                 "and never reject a specialist task for awaiting downstream synthesis. Reject ONLY "
-                'undisclosed epistemic leaps. Return JSON: {"tickets": '
+                f'undisclosed epistemic leaps.{build_clause} Return JSON: {{"tickets": '
                 '[{"target_node_id", "defect_class", "concrete_evidence", "required_fix"}]}.'
             )
 
@@ -368,11 +379,13 @@ class BlindAuditors:
 
         # Top-K prompt-free EVSE probe on PARAMETRIC_PROPOSED claims in this submission
         node_id_set = set(node_ids)
+        is_build_mode = verification_mode.strip().lower() == "build"
         parametric_claims = [
             c
             for c in snapshot.claims
             if c.id in node_id_set
             and c.epistemic_tier == EpistemicTier.PARAMETRIC_PROPOSED
+            and not (is_build_mode and "[design_default]" in c.text.lower())
             and c.status
             not in {
                 NodeStatus.REJECTED,

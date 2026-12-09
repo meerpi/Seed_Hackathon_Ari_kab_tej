@@ -1906,3 +1906,65 @@ async def test_audit_hardening_det_gate_numeric_and_synthesis_guards() -> None:
     classes = {t.defect_class for t in tickets}
     assert DefectClass.UNSOURCED_FIGURE in classes
     assert DefectClass.CITATION_FORGERY in classes
+
+
+@pytest.mark.asyncio
+async def test_det_gate_build_mode_allows_design_defaults_checks_syntax_and_catches_fake_ids() -> (
+    None
+):
+    """In build mode, [DESIGN_DEFAULT] & inline code pass, syntax errors fail, and fabricated E_* IDs still fail."""
+    from tests.fakes import FakeSandbox
+
+    gate = DeterministicGate(FakeSandbox())
+    snap = GraphSnapshot(
+        run_id="run_build_gate",
+        prompt_facts=[PromptFactNode(id="P1", quote="Build an HTML5 Canvas Snake game.")],
+    )
+    ok_draft = (
+        "Snake tick interval is `150ms` with 20px grid spacing [DESIGN_DEFAULT].\n\n"
+        "```html\n<canvas id='c' width='400'></canvas>\n<script>const tick = 150;</script>\n```\n"
+    )
+    delta_ok = GraphDelta(
+        agent_id="spec_1",
+        task_id="T1",
+        claims=[
+            ClaimNode(
+                id="C1",
+                text="Snake tick is 150ms [DESIGN_DEFAULT] in single HTML file.",
+                epistemic_tier=EpistemicTier.PARAMETRIC_PROPOSED,
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    # Build mode passes clean design defaults and inline backtick code.
+    assert (
+        await gate.audit_submission(snap, delta_ok, ok_draft, "spec_1", verification_mode="build")
+        == []
+    )
+    # Epistemic mode STILL rejects ungrounded 150ms / 20px even with [DESIGN_DEFAULT].
+    ep_tickets = await gate.audit_submission(
+        snap, delta_ok, ok_draft, "spec_1", verification_mode="epistemic"
+    )
+    assert any(t.defect_class == DefectClass.UNSOURCED_FIGURE for t in ep_tickets)
+
+    # Fabricated E_sbx_1 / E_file_1 are ALWAYS caught in build mode too.
+    fake_draft = "Built Snake with speed 150ms [DESIGN_DEFAULT] verified via E_sbx_1 and E_file_1."
+    forged_tickets = await gate.audit_submission(
+        snap, delta_ok, fake_draft, "spec_1", verification_mode="build"
+    )
+    assert any("E_sbx_1" in t.concrete_evidence for t in forged_tickets)
+    assert any("E_file_1" in t.concrete_evidence for t in forged_tickets)
+
+    # 0-LLM syntax check catches broken Python / unclosed HTML <script> in build mode.
+    bad_syntax_draft = (
+        "```python\ndef broken(:\n    pass\n```\n```html\n<script>const x = 1;\n```\n"
+    )
+    syn_tickets = await gate.audit_submission(
+        snap,
+        GraphDelta(agent_id="spec_1", task_id="T1"),
+        bad_syntax_draft,
+        "spec_1",
+        verification_mode="build",
+    )
+    assert len(syn_tickets) == 2
+    assert all(t.defect_class == DefectClass.CONSTRAINT_VIOLATION for t in syn_tickets)

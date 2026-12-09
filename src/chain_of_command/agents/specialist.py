@@ -40,6 +40,7 @@ from chain_of_command.graph.models import (
     StrictModel,
     TaskNode,
 )
+from chain_of_command.graph.projector import split_static_prefix_messages
 from chain_of_command.llm.parser import extract_thought_and_payload
 from chain_of_command.numeric import sanitize_python_constraint_expr
 from chain_of_command.tools.workspace import WorkspaceTools
@@ -1020,10 +1021,7 @@ class SpecialistRunner:
         )
         if initial_inbox:
             initial_user += "\n\nINBOX_MESSAGES:\n" + "\n".join(initial_inbox)
-        messages: list[dict[str, str]] = [
-            {"role": "system", "content": static_prefix},
-            {"role": "user", "content": initial_user},
-        ]
+        messages = split_static_prefix_messages(static_prefix, initial_user)
 
         last_thinking: str | None = None
         last_logprobs: list[dict[str, Any]] | None = None

@@ -57,7 +57,14 @@ META_SKILLS: dict[str, str] = {
     ),
 }
 
+BUILD_MODE_GUIDANCE: str = (
+    "BUILD MODE: For unprompted engineering parameters (e.g., loop intervals, canvas sizes, "
+    "styling values, grid dimensions), label them [DESIGN_DEFAULT] in prose and avoid contradictions "
+    "with explicit prompt facts. NEVER fabricate E_* evidence IDs for design choices."
+)
+
 __all__ = [
+    "BUILD_MODE_GUIDANCE",
     "EPISTEMIC_CONSTITUTION",
     "META_SKILLS",
     "STANDARD_CONSTANTS",

@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 import math
 import re
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -33,13 +35,14 @@ from chain_of_command.graph.models import (
 )
 from chain_of_command.llm.parser import scan_thought_hesitation as _scan_claims_hesitation
 from chain_of_command.numeric import (
-    CURRENCY_CODES as _CURRENCY_CODES,
-)
-from chain_of_command.numeric import (
+    _FENCED_CODE_BLOCK_RE,
     ExtractedQuantity,
     NumericMatcher,
     is_universal_unit_constant,
     normalize_value_and_unit,
+)
+from chain_of_command.numeric import (
+    CURRENCY_CODES as _CURRENCY_CODES,
 )
 from chain_of_command.numeric import (
     units_compatible as _units_compatible,
@@ -56,6 +59,61 @@ _INACTIVE_STATUSES: frozenset[NodeStatus] = frozenset(
 _SMALL_LITERAL_WORDS: tuple[str, ...] = tuple(
     "zero one two three four five six seven eight nine ten eleven twelve".split()
 )
+_BUILD_FENCE_RE = re.compile(r"(?m)^[ \t]*```([A-Za-z0-9_+-]*)[ \t]*\n(.*?)^[ \t]*```", re.DOTALL)
+_CONCRETE_EV_REF_RE = re.compile(r"\bE_(?:sbx|file|web|fetch|search|batch|prompt)_[A-Za-z0-9_]+\b")
+
+
+def _strip_fenced_blocks(text: str) -> str:
+    return _FENCED_CODE_BLOCK_RE.sub(" ", text)
+
+
+def _is_design_default_line(text: str, start: int, end: int) -> bool:
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    return "[design_default]" in text[line_start:line_end].lower()
+
+
+def _check_code_artifact_syntax(lang: str, code: str, label: str) -> str | None:
+    lower_lang = lang.strip().lower()
+    if not code.strip():
+        return None
+    if lower_lang in {"py", "python"}:
+        try:
+            ast.parse(code)
+        except SyntaxError as exc:
+            return f"Python syntax error in {label} (line {exc.lineno or '?'}): {exc.msg}"
+    elif lower_lang == "json":
+        try:
+            json.loads(code)
+        except ValueError as exc:
+            return f"JSON syntax error in {label}: {exc}"
+    elif lower_lang in {"html", "htm"}:
+        for tag in ("script", "style"):
+            opens = len(re.findall(rf"(?i)<{tag}\b[^>]*>", code))
+            closes = len(re.findall(rf"(?i)</{tag}\s*>", code))
+            if opens != closes:
+                return f"HTML tag mismatch in {label}: {opens} <{tag}> vs {closes} </{tag}>"
+    return None
+
+
+def _check_build_syntax_errors(text: str, staged_patches: Sequence[Any]) -> list[str]:
+    errors: list[str] = []
+    for idx, m in enumerate(_BUILD_FENCE_RE.finditer(text), start=1):
+        err = _check_code_artifact_syntax(m.group(1), m.group(2), f"code block #{idx}")
+        if err:
+            errors.append(err)
+    for patch in staged_patches:
+        rel_path = str(getattr(patch, "relative_path", "") or "")
+        ext = Path(rel_path).suffix.lstrip(".").lower()
+        content = str(getattr(patch, "new_content", "") or "")
+        err = _check_code_artifact_syntax(ext, content, f"staged patch '{rel_path}'")
+        if err:
+            errors.append(err)
+    return errors
+
+
 _PRIMARY_EVIDENCE_TYPES: frozenset[EvidenceSourceType] = frozenset({EvidenceSourceType.FILE})
 _SMALL_WORD_DISALLOWED_UNITS: frozenset[str] = (
     frozenset({"%", "bytes", "sec", "date", "ratio"}) | _CURRENCY_CODES
@@ -997,8 +1055,11 @@ class DeterministicGate:
         agent_id: str,
         thinking: str | None = None,
         logprobs: list[dict[str, Any]] | None = None,
+        *,
+        verification_mode: str = "epistemic",
     ) -> list[RejectionTicket]:
         """Run all Stage 3A deterministic checks against a specialist submission."""
+        is_build_mode = verification_mode.strip().lower() == "build"
         tickets: list[RejectionTicket] = []
         all_ids = snapshot.all_node_ids()
         for coll in (
@@ -1011,9 +1072,14 @@ class DeterministicGate:
             delta.constraints,
         ):
             all_ids.update(item.id for item in coll)
+        staged_patches: Sequence[Any] = (
+            getattr(self._workspace, "staged_patches", ())
+            if self._workspace is not None
+            else snapshot.patches
+        )
         all_ids.update(p.patch_id for p in snapshot.patches)
         if self._workspace is not None:
-            all_ids.update(p.patch_id for p in getattr(self._workspace, "staged_patches", ()))
+            all_ids.update(p.patch_id for p in staged_patches)
 
         superseded_ids = {e.target_id for e in delta.edges if e.edge_type == EdgeType.SUPERSEDES}
         updated_fig_ids = {f.id for f in delta.figures}
@@ -1065,6 +1131,24 @@ class DeterministicGate:
                         )
                     )
 
+        # 1b. Always reject fabricated concrete E_* ID citations in prose/claims (every mode).
+        seen_forged_ev: set[tuple[str, str]] = set()
+        ev_texts: list[tuple[str, str]] = [(delta.task_id, _strip_fenced_blocks(draft_text))]
+        ev_texts.extend((c.id, c.text) for c in delta.claims)
+        for target_id, text_blob in ev_texts:
+            for m in _CONCRETE_EV_REF_RE.finditer(text_blob):
+                ev_ref = m.group(0)
+                if ev_ref not in all_ids and (target_id, ev_ref) not in seen_forged_ev:
+                    seen_forged_ev.add((target_id, ev_ref))
+                    tickets.append(
+                        self._make_ticket(
+                            target_node_id=target_id,
+                            defect_class=DefectClass.UNSUPPORTED_CLAIM,
+                            concrete_evidence=f"Fabricated or missing evidence reference '{ev_ref}' is not in SCADG.",
+                            required_fix="Cite only real E_* IDs returned by tools in this run.",
+                        )
+                    )
+
         # 2. Figure provenance, unit/denominator mismatch, and collision checks
         tickets.extend(
             self._audit_figure_provenance_and_collisions(snapshot, delta, all_ids, superseded_ids)
@@ -1072,7 +1156,11 @@ class DeterministicGate:
 
         # 3. Draft prose quantity verification (deduplicated per unique normalized quantity)
         seen_draft_unsourced: set[tuple[float, str]] = set()
-        for qty in self._matcher.extract_quantities(draft_text, mask_code_blocks=True):
+        for qty in self._matcher.extract_quantities(
+            draft_text, mask_code_blocks=True, mask_inline_code=is_build_mode
+        ):
+            if is_build_mode and _is_design_default_line(draft_text, qty.span_start, qty.span_end):
+                continue
             if not self._match_quantity_against_figures(
                 qty,
                 active_figures,
@@ -1130,7 +1218,15 @@ class DeterministicGate:
                 EpistemicTier.EXPLICIT_ASSUMPTION,
                 EpistemicTier.KNOWLEDGE_GAP,
             }:
-                for qty in self._matcher.extract_quantities(claim.text):
+                for qty in self._matcher.extract_quantities(
+                    claim.text,
+                    mask_code_blocks=is_build_mode,
+                    mask_inline_code=is_build_mode,
+                ):
+                    if is_build_mode and _is_design_default_line(
+                        claim.text, qty.span_start, qty.span_end
+                    ):
+                        continue
                     if not self._match_quantity_against_figures(
                         qty, active_figures, assumption_qtys, backing_qtys, inactive_figures
                     ):
@@ -1183,7 +1279,15 @@ class DeterministicGate:
                     )
 
         for dec in delta.decisions:
-            for qty in self._matcher.extract_quantities(dec.action):
+            for qty in self._matcher.extract_quantities(
+                dec.action,
+                mask_code_blocks=is_build_mode,
+                mask_inline_code=is_build_mode,
+            ):
+                if is_build_mode and _is_design_default_line(
+                    dec.action, qty.span_start, qty.span_end
+                ):
+                    continue
                 if not self._match_quantity_against_figures(
                     qty, active_figures, assumption_qtys, backing_qtys, inactive_figures
                 ):
@@ -1201,6 +1305,18 @@ class DeterministicGate:
                             ),
                         )
                     )
+
+        if is_build_mode:
+            agent_patches = [p for p in staged_patches if getattr(p, "agent_id", None) == agent_id]
+            for syn_err in _check_build_syntax_errors(draft_text, agent_patches):
+                tickets.append(
+                    self._make_ticket(
+                        target_node_id=delta.task_id,
+                        defect_class=DefectClass.CONSTRAINT_VIOLATION,
+                        concrete_evidence=syn_err,
+                        required_fix="Fix the syntax or tag-balance error in the generated code.",
+                    )
+                )
 
         # 5. Single-subprocess batched COMPUTED replay & active CONSTRAINT check
         tickets.extend(
@@ -1230,8 +1346,11 @@ class DeterministicGate:
         self,
         snapshot: GraphSnapshot,
         final_text: str,
+        *,
+        verification_mode: str = "epistemic",
     ) -> list[RejectionTicket]:
         """Post-Synthesis Deterministic Delta Gate checking final prose against Approved SCADG."""
+        is_build_mode = verification_mode.strip().lower() == "build"
         tickets: list[RejectionTicket] = []
         allowed_urls = self._collect_allowed_urls(snapshot)
         active_figures = [f for f in snapshot.figures if f.status not in _INACTIVE_STATUSES]
@@ -1281,7 +1400,11 @@ class DeterministicGate:
                     )
                 )
 
-        for qty in self._matcher.extract_quantities(final_text, mask_code_blocks=True):
+        for qty in self._matcher.extract_quantities(
+            final_text, mask_code_blocks=True, mask_inline_code=is_build_mode
+        ):
+            if is_build_mode and _is_design_default_line(final_text, qty.span_start, qty.span_end):
+                continue
             if not self._match_quantity_against_figures(
                 qty,
                 active_figures,

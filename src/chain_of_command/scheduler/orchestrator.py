@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -122,6 +123,24 @@ class RunOrchestrator:
             if self._injected_llm is not None
             else LLMClient(self._config.endpoint)
         )
+        role_clients: dict[str, LLMClient] = {}
+
+        def _pick_role_llm(role: str) -> LLMClientProtocol:
+            if not owns_llm:
+                return llm
+            model_override = (
+                os.environ.get(f"COC_MODEL_{role.upper()}")
+                or os.environ.get("COC_MODEL_FAST")
+                or ""
+            ).strip()
+            if not model_override or model_override == self._config.endpoint.model:
+                return llm
+            if model_override not in role_clients:
+                role_clients[model_override] = LLMClient(
+                    self._config.endpoint.model_copy(update={"model": model_override})
+                )
+            return role_clients[model_override]
+
         web: WebToolsProtocol = (
             self._injected_web
             if self._injected_web is not None
@@ -160,6 +179,7 @@ class RunOrchestrator:
                 run_id=rid,
                 workspace_listing=workspace_listing,
             )
+            verification_mode = lead.last_verification_mode
             intake_prompt_facts = list(plan.prompt_facts)
             if prompt.strip() and not any(pf.id == "P0" for pf in intake_prompt_facts):
                 intake_prompt_facts.insert(
@@ -186,6 +206,7 @@ class RunOrchestrator:
                 "plan_compiled",
                 {
                     "decomposable": plan.decomposable,
+                    "verification_mode": verification_mode,
                     "task_count": len(plan.tasks),
                     "invariants": len(plan.global_invariants),
                     "rationale": plan.decomposability_rationale,
@@ -221,15 +242,19 @@ class RunOrchestrator:
                     self._config.profile.enable_query_peer and self._config.profile.concurrency > 1
                 ),
             )
+            spec_llm = _pick_role_llm("build") if verification_mode == "build" else llm
+            auditor_llm = _pick_role_llm("auditor")
+            synth_llm = _pick_role_llm("synth")
+
             det_gate = DeterministicGate(sandbox, workspace=active_ws)
-            auditors = BlindAuditors(llm, projector, sandbox, budget, scadg=scadg)
+            auditors = BlindAuditors(auditor_llm, projector, sandbox, budget, scadg=scadg)
             loop_controller = LoopController(
                 r_max=self._config.r_max,
                 c_max=self._config.c_max,
                 budget=budget,
             )
             specialist = SpecialistRunner(
-                llm=llm,
+                llm=spec_llm,
                 scadg=scadg,
                 bus=bus,
                 workspace=active_ws,
@@ -271,6 +296,7 @@ class RunOrchestrator:
                 workspace=active_ws,
                 profile=self._config.profile,
                 run_id=rid,
+                verification_mode=verification_mode,
             )
 
             async def _on_dag_progress(prog: float, phase: str) -> None:
@@ -325,16 +351,24 @@ class RunOrchestrator:
                 await asyncio.to_thread(self._store.update_run_status, status)
             await _emit_progress(progress_cb, 0.85, "synthesizing")
 
-            synthesizer = Synthesizer(llm, projector, det_gate, budget, self._config.profile)
+            synthesizer = Synthesizer(synth_llm, projector, det_gate, budget, self._config.profile)
             final_snap = scadg.get_snapshot()
             synth_snap = (
                 final_snap if apply_patches else final_snap.model_copy(update={"patches": []})
+            )
+            verified_tasks = [t for t in final_tasks if t.status == TaskStatus.VERIFIED]
+            verified_single_draft = (
+                scheduler.verified_drafts.get(verified_tasks[0].task_id)
+                if len(final_tasks) == 1 and len(verified_tasks) == 1
+                else None
             )
             final_answer, _post_tickets = await synthesizer.compile_final_answer(
                 static_prefix,
                 synth_snap,
                 blind_output=blind_output,
                 user_prompt=prompt,
+                verification_mode=verification_mode,
+                verified_draft=verified_single_draft,
             )
             await asyncio.to_thread(
                 self._store.append_event,
@@ -469,6 +503,12 @@ class RunOrchestrator:
             if owns_llm and isinstance(llm, LLMClient):
                 try:
                     await asyncio.shield(llm.aclose())
+                except BaseException as exc:
+                    if cleanup_exc is None:
+                        cleanup_exc = exc
+            for extra_client in role_clients.values():
+                try:
+                    await asyncio.shield(extra_client.aclose())
                 except BaseException as exc:
                     if cleanup_exc is None:
                         cleanup_exc = exc

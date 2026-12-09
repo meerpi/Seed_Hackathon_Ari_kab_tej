@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import re
+from typing import Any
 
 from chain_of_command.agents.det_gate import NumericMatcher
 from chain_of_command.config import ProfileSettings
@@ -12,7 +14,7 @@ from chain_of_command.contracts import (
     LLMClientProtocol,
 )
 from chain_of_command.graph.models import GraphSnapshot, RejectionTicket
-from chain_of_command.graph.projector import PromptProjector
+from chain_of_command.graph.projector import PromptProjector, split_static_prefix_messages
 from chain_of_command.numeric import _FENCED_CODE_BLOCK_RE
 
 _AGENT_SCRUB_RE = re.compile(
@@ -162,10 +164,40 @@ class Synthesizer:
         *,
         blind_output: bool = True,
         user_prompt: str = "",
+        verification_mode: str = "epistemic",
+        verified_draft: str | None = None,
     ) -> tuple[str, list[RejectionTicket]]:
         """Generate single-voice final prose, verify via Delta Gate, and apply max-1 patch."""
+        is_build_mode = verification_mode.strip().lower() == "build"
+
+        async def _audit_final(text: str) -> list[RejectionTicket]:
+            audit_fn: Any = self._det_gate.audit_synthesis_prose
+            if is_build_mode and "verification_mode" in inspect.signature(audit_fn).parameters:
+                return await audit_fn(snapshot, text, verification_mode="build")
+            return await self._det_gate.audit_synthesis_prose(snapshot, text)
+
+        if (
+            is_build_mode
+            and verified_draft
+            and not snapshot.patches
+            and _FENCED_CODE_BLOCK_RE.search(verified_draft)
+        ):
+            passthrough = (
+                _scrub_agent_identities(verified_draft, snapshot)
+                if blind_output
+                else verified_draft.strip()
+            )
+            if passthrough and not await _audit_final(passthrough):
+                return passthrough, []
+
         outline = self._projector.compile_synthesis_outline(snapshot)
         req_section = f"USER_REQUEST:\n{user_prompt.strip()}\n\n" if user_prompt.strip() else ""
+        patch_note = (
+            "8. STAGED_FILE_EDITS already hold verified file patches to write to disk — write ONLY a "
+            "concise summary (paths edited, key verified behavior, checks) and NEVER reprint full file code.\n"
+            if snapshot.patches
+            else ""
+        )
         draft_prompt = (
             "You are the Single-Voice Evidence-Locked Synthesizer.\n"
             "Rules:\n"
@@ -184,19 +216,17 @@ class Synthesizer:
             "7. When USER_REQUEST asks to create, build, implement, or write software, a UI, a script, or code "
             "(and STAGED_FILE_EDITS is absent or empty), deliver the complete, self-contained runnable source code in "
             "fenced code blocks with language tags (e.g., ```html, ```python) matching verified parameters rather than stopping "
-            "at a design specification; otherwise do NOT embed raw Python/subprocess verification scripts.\n\n"
+            "at a design specification; otherwise do NOT embed raw Python/subprocess verification scripts.\n"
+            f"{patch_note}\n"
             f"{req_section}{outline}"
         )
         t_mode = "off" if self._budget.is_degraded_mode() else "low"
         synth_max_tokens = (
             max(self._profile.max_output_tokens_reasoning, 4096)
-            if (user_prompt.strip() and self._profile.name != "low_mem")
+            if (user_prompt.strip() and self._profile.name != "low_mem" and not snapshot.patches)
             else self._profile.max_output_tokens_reasoning
         )
-        synth_messages = [
-            {"role": "system", "content": static_prefix},
-            {"role": "user", "content": draft_prompt},
-        ]
+        synth_messages = split_static_prefix_messages(static_prefix, draft_prompt)
         resp = await self._llm.complete(
             synth_messages,
             temperature=0.2,
@@ -266,7 +296,7 @@ class Synthesizer:
             or outline
         )
 
-        tickets = await self._det_gate.audit_synthesis_prose(snapshot, answer)
+        tickets = await _audit_final(answer)
         if tickets and not self._budget.exhausted():
             ticket_notes = "\n".join(
                 f"- [{t.defect_class.value}] {t.concrete_evidence} -> {t.required_fix}"
@@ -281,10 +311,7 @@ class Synthesizer:
                 f"APPROVED OUTLINE:\n{outline}\n\n"
                 f"DRAFT PROSE:\n{answer}"
             )
-            patch_msgs = [
-                {"role": "system", "content": static_prefix},
-                {"role": "user", "content": patch_prompt},
-            ]
+            patch_msgs = split_static_prefix_messages(static_prefix, patch_prompt)
             patch_resp = await self._llm.complete(
                 patch_msgs,
                 temperature=0.2,
@@ -298,7 +325,7 @@ class Synthesizer:
                     _dedupe_repeated_pass(patch_resp.text.strip()),
                     patch_resp.finish_reason,
                 )
-                tickets = await self._det_gate.audit_synthesis_prose(snapshot, answer)
+                tickets = await _audit_final(answer)
 
         if tickets:
             # Deterministic safety fallback strips leaked figures/URLs in prose while preserving fenced code blocks.
@@ -340,7 +367,7 @@ class Synthesizer:
                 pos = m.end()
             parts.append(_clean_segment(answer[pos:]))
             answer = "".join(parts).strip()
-            tickets = await self._det_gate.audit_synthesis_prose(snapshot, answer)
+            tickets = await _audit_final(answer)
 
         if blind_output:
             answer = _scrub_agent_identities(answer, snapshot)

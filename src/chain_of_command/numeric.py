@@ -14,6 +14,7 @@ from typing import Any
 from chain_of_command.graph.models import StrictModel
 
 URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]\},;]+", re.IGNORECASE)
+_INLINE_CODE_RE = re.compile(r"(?<!`)`[^`\n]+`(?!`)")
 _NODE_REF_RE = re.compile(
     r"\[?@[PEFACDK][A-Za-z0-9_\-]*\]?"
     r"|\b(?:E_(?:sbx|file|web|fetch|prompt)|[FCADK]_T\d+|A_backoff)_[A-Za-z0-9_]+\b"
@@ -543,13 +544,18 @@ class NumericMatcher:
         return [c for m in URL_RE.finditer(text) if (c := m.group(0).rstrip(".,;:!?)]}\"'`"))]
 
     @staticmethod
-    def _mask_excluded_spans(text: str, *, mask_code_blocks: bool = False) -> str:
+    def _mask_excluded_spans(
+        text: str,
+        *,
+        mask_code_blocks: bool = False,
+        mask_inline_code: bool = False,
+    ) -> str:
         chars = list(text)
-        patterns = (
-            (URL_RE, _NODE_REF_RE, *_STRUCTURAL_ID_RES, _FENCED_CODE_BLOCK_RE)
-            if mask_code_blocks
-            else (URL_RE, _NODE_REF_RE, *_STRUCTURAL_ID_RES)
-        )
+        patterns: list[re.Pattern[str]] = [URL_RE, _NODE_REF_RE, *_STRUCTURAL_ID_RES]
+        if mask_code_blocks:
+            patterns.append(_FENCED_CODE_BLOCK_RE)
+        if mask_inline_code:
+            patterns.append(_INLINE_CODE_RE)
         for pattern in patterns:
             for m in pattern.finditer(text):
                 for idx in range(m.start(), m.end()):
@@ -558,10 +564,16 @@ class NumericMatcher:
         return "".join(chars)
 
     def extract_quantities(
-        self, text: str, *, mask_code_blocks: bool = False
+        self,
+        text: str,
+        *,
+        mask_code_blocks: bool = False,
+        mask_inline_code: bool = False,
     ) -> list[ExtractedQuantity]:
         """Extract empirical quantities while excluding structural IDs, URLs, and small structural counts."""
-        masked = self._mask_excluded_spans(text, mask_code_blocks=mask_code_blocks)
+        masked = self._mask_excluded_spans(
+            text, mask_code_blocks=mask_code_blocks, mask_inline_code=mask_inline_code
+        )
         occupied_mask = bytearray(len(text))
         results: list[ExtractedQuantity] = []
 

@@ -1003,3 +1003,37 @@ async def test_loop_control_stale_exclusion_and_backoff_guards() -> None:
     assert not any(
         e.edge_type == EdgeType.SUPERSEDES and e.target_id == "K1" for e in snap_post.edges
     )
+
+
+@pytest.mark.asyncio
+async def test_auditors_build_mode_injects_design_default_guidance() -> None:
+    """BlindAuditors includes BUILD MODE tolerance clause only when verification_mode='build'."""
+    from chain_of_command.agents.auditors import BlindAuditors
+    from chain_of_command.config import resolve_config
+    from chain_of_command.graph.projector import PromptProjector
+    from chain_of_command.scheduler.budget import BudgetGovernor
+    from tests.fakes import FakeSandbox
+
+    cfg = resolve_config(env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-test"})
+    snap = GraphSnapshot(
+        run_id="run_aud_build",
+        claims=[
+            ClaimNode(
+                id="C1",
+                text="Uses 150ms tick interval [DESIGN_DEFAULT].",
+                epistemic_tier=EpistemicTier.PARAMETRIC_PROPOSED,
+                owner_agent="spec_1",
+            )
+        ],
+    )
+    llm = FakeLLMClient([json.dumps({"tickets": []}), json.dumps({"tickets": []})])
+    aud = BlindAuditors(
+        llm,
+        PromptProjector("CONST"),
+        FakeSandbox(),
+        BudgetGovernor(cfg.profile),
+    )
+    await aud.audit_specialist(snap, "T1", ["C1"], merged=True, verification_mode="build")
+    assert "BUILD MODE:" in llm.calls[0]["messages"][0]["content"]
+    await aud.audit_specialist(snap, "T1", ["C1"], merged=True, verification_mode="epistemic")
+    assert "BUILD MODE:" not in llm.calls[1]["messages"][0]["content"]
