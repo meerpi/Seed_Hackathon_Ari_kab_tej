@@ -943,6 +943,8 @@ def test_cli_rejects_missing_cloud_api_key_json_cleanly(
 ) -> None:
     """Missing cloud API keys fail fast without creating FAILED DB rows and respect --json."""
     for k in (
+        "NVIDIA_API_KEY",
+        "NIM_API_KEY",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "GEMINI_API_KEY",
@@ -982,6 +984,8 @@ async def test_controller_launch_rejects_missing_cloud_api_key_cleanly(
 ) -> None:
     """Observatory launch rejects missing cloud keys before queuing any SQLite run."""
     for k in (
+        "NVIDIA_API_KEY",
+        "NIM_API_KEY",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "GEMINI_API_KEY",
@@ -1350,4 +1354,83 @@ async def test_audit_hardening_http_configure_workspace_judge_and_result_status(
         assert seen_judge_models == ["openai:gpt-4o:sk-test"]
     finally:
         await state.shutdown()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_cli_and_controller_first_class_nvidia_env_and_ui_byok_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NVIDIA_API_KEY in env auto-selects nvidia/Nemotron, and UI BYOK header overrides cleanly."""
+    for k in (
+        "NVIDIA_API_KEY",
+        "NIM_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "COC_LLM_PROVIDER",
+        "COC_LLM_MODEL",
+        "COC_LLM_API_KEY",
+        "COC_LLM_BASE_URL",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-dotenv-secret")
+    parser = cli.build_parser()
+    args = parser.parse_args(["ui", "--data-dir", str(tmp_path / "nv_ui")])
+    cfg = cli._resolve_cli_config(args)
+    assert cfg.endpoint.provider == "nvidia"
+    assert cfg.endpoint.model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    assert cfg.endpoint.api_key == "nvapi-dotenv-secret"
+    assert cfg.profile.name == "standard"
+
+    store = RunStore(cfg.data_dir / "coc.db")
+    try:
+        ctrl = cli._ObservatoryRunController(cfg, store)
+        defaults = ctrl.runtime_defaults()
+        assert defaults["provider"] == "nvidia"
+        assert defaults["model"] == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        assert defaults["has_credentials"] is True
+        assert "nvidia" in defaults["configured_providers"]
+
+        # Without NVIDIA_API_KEY in env, launching with provider=nvidia fails fast unless BYOK key is supplied.
+        monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+        no_key_cfg = resolve_config(
+            env={}, tool_args={"provider": "openai", "data_dir": str(cfg.data_dir)}
+        )
+        no_key_ctrl = cli._ObservatoryRunController(no_key_cfg, store)
+        with pytest.raises(ValueError, match="NVIDIA_API_KEY"):
+            await no_key_ctrl.launch({"prompt": "Check math", "mode": "team", "provider": "nvidia"})
+        assert store.list_runs() == []
+
+        # With byok_api_key (forwarded from Observatory X-LLM-API-Key header), launch resolves cleanly without storing key.
+        captured_cfgs: list[RuntimeConfig] = []
+        monkeypatch.setattr(
+            no_key_ctrl,
+            "_spawn_team",
+            lambda rid, prompt, c, ws, apply_patches: captured_cfgs.append(c),
+        )
+        launched = await no_key_ctrl.launch(
+            {
+                "prompt": "Check math with BYOK Nemotron",
+                "mode": "team",
+                "provider": "nvidia",
+                "byok_api_key": "nvapi-browser-byok",
+            }
+        )
+        assert len(captured_cfgs) == 1
+        assert captured_cfgs[0].endpoint.provider == "nvidia"
+        assert captured_cfgs[0].endpoint.model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        assert captured_cfgs[0].endpoint.api_key == "nvapi-browser-byok"
+        assert captured_cfgs[0].endpoint.base_url is None
+        # Verify the BYOK secret is never stored in SQLite run status or events.
+        run_id = str(launched["primary_run_id"])
+        status_row = store.get_run_status(run_id)
+        assert status_row is not None
+        assert "nvapi-browser-byok" not in status_row.model_dump_json()
+        events_json = json.dumps(store.list_events(run_id))
+        assert "nvapi-browser-byok" not in events_json
+    finally:
         store.close()

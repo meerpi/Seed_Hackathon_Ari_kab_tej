@@ -919,3 +919,68 @@ async def test_audit_hardening_observatory_auth_delete_fence_and_math_ids(
     assert "D_1" not in cleaned
     assert "K_budget" not in cleaned
     assert "F_cost" not in cleaned
+
+
+def test_observatory_ui_nvidia_provider_and_header_byok_api_key(tmp_path: Path) -> None:
+    """Observatory UI exposes nvidia provider & BYOK API key field and passes X-LLM-API-Key safely."""
+    from chain_of_command.observatory.app import create_observatory_app
+
+    store = RunStore(tmp_path / "obs_nvidia.db")
+    captured: list[dict[str, object]] = []
+
+    async def _capture_launcher(payload: dict[str, object]) -> dict[str, object]:
+        captured.append(payload)
+        return {"mode": payload["mode"], "run_ids": ["run_nv_1"], "primary_run_id": "run_nv_1"}
+
+    try:
+        app = create_observatory_app(
+            store,
+            run_launcher=_capture_launcher,
+            runtime_defaults={
+                "provider": "nvidia",
+                "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "configured_providers": ["nvidia"],
+                "has_credentials": True,
+            },
+        )
+        with TestClient(app) as client:
+            html = client.get("/").text
+            assert '<option value="nvidia">' in html
+            assert 'id="user-api-key"' in html
+            assert 'id="launch-api-key"' in html
+
+            # Header X-LLM-API-Key becomes byok_api_key; raw body api_key/base_url/byok_api_key are stripped.
+            res = client.post(
+                "/api/runs/launch",
+                headers={"X-LLM-API-Key": "nvapi-from-ui-header"},
+                json={
+                    "prompt": "Verify budget with Nemotron",
+                    "mode": "team",
+                    "provider": "nvidia",
+                    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                    "api_key": "injected-body-key",
+                    "base_url": "https://evil.example/v1",
+                    "byok_api_key": "injected-internal-key",
+                },
+            )
+            assert res.status_code == 202
+            assert len(captured) == 1
+            assert captured[0]["provider"] == "nvidia"
+            assert captured[0]["byok_api_key"] == "nvapi-from-ui-header"
+            assert "api_key" not in captured[0]
+            assert "base_url" not in captured[0]
+
+            # Without header, body-injected byok_api_key is still stripped.
+            res2 = client.post(
+                "/api/runs/launch",
+                json={
+                    "prompt": "Verify without header",
+                    "mode": "team",
+                    "provider": "nvidia",
+                    "byok_api_key": "smuggled-key",
+                },
+            )
+            assert res2.status_code == 202
+            assert "byok_api_key" not in captured[1]
+    finally:
+        store.close()

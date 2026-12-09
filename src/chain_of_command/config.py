@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 ProfileName = Literal["low_mem", "slm", "standard"]
 ProviderName = Literal[
+    "nvidia",
     "openai",
     "anthropic",
     "gemini",
@@ -28,6 +29,7 @@ ThinkingMode = Literal["default", "low", "off"]
 
 _LOCAL_HOST_HINTS = ("127.0.0.1", "localhost", "0.0.0.0", "[::1]", ":11434")
 _DEFAULT_MODELS: dict[str, str] = {
+    "nvidia": "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "openai": "gpt-4.1-mini",
     "anthropic": "claude-sonnet-4-5",
     "gemini": "gemini-3.5-flash-lite",
@@ -41,7 +43,7 @@ _SMALL_OPEN_MODEL_RE = re.compile(
     re.IGNORECASE,
 )
 _FRONTIER_CLOUD_RE = re.compile(
-    r"(gpt-4|gpt-5|o1|o3|o4|claude-|gemini-)",
+    r"(gpt-4|gpt-5|o1|o3|o4|claude-|gemini-|nemotron)",
     re.IGNORECASE,
 )
 
@@ -194,17 +196,27 @@ def _parse_bool(value: Any) -> bool | None:
     return bool(value)
 
 
+def _clean_env_val(raw: Any) -> str:
+    """Return stripped env string, treating blank or unexpanded `${...}` templates as unset."""
+    text = str(raw or "").strip()
+    if text.startswith("${") and text.endswith("}"):
+        return ""
+    return text
+
+
 def _infer_provider_from_env(env_map: Mapping[str, Any]) -> ProviderName:
-    explicit = env_map.get("COC_LLM_PROVIDER")
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip().lower()  # type: ignore[return-value] # reason: validated by ModelEndpointConfig
-    if env_map.get("ANTHROPIC_API_KEY"):
+    explicit = _clean_env_val(env_map.get("COC_LLM_PROVIDER"))
+    if explicit:
+        return explicit.lower()  # type: ignore[return-value] # reason: validated by ModelEndpointConfig
+    if _clean_env_val(env_map.get("NVIDIA_API_KEY")) or _clean_env_val(env_map.get("NIM_API_KEY")):
+        return "nvidia"
+    if _clean_env_val(env_map.get("ANTHROPIC_API_KEY")):
         return "anthropic"
-    if env_map.get("GEMINI_API_KEY"):
+    if _clean_env_val(env_map.get("GEMINI_API_KEY")):
         return "gemini"
-    if env_map.get("OPENROUTER_API_KEY"):
+    if _clean_env_val(env_map.get("OPENROUTER_API_KEY")):
         return "openrouter"
-    if env_map.get("OLLAMA_HOST"):
+    if _clean_env_val(env_map.get("OLLAMA_HOST")):
         return "ollama"
     return "openai"
 
@@ -215,17 +227,21 @@ def _pick_env_api_key(
     *,
     allow_global_coc_key: bool = True,
 ) -> str | None:
-    if allow_global_coc_key and env_map.get("COC_LLM_API_KEY"):
-        return str(env_map["COC_LLM_API_KEY"])
-    provider_key_map = {
-        "openai": "OPENAI_API_KEY",
-        "anthropic": "ANTHROPIC_API_KEY",
-        "gemini": "GEMINI_API_KEY",
-        "openrouter": "OPENROUTER_API_KEY",
+    if allow_global_coc_key:
+        global_key = _clean_env_val(env_map.get("COC_LLM_API_KEY"))
+        if global_key:
+            return global_key
+    provider_key_map: dict[str, tuple[str, ...]] = {
+        "nvidia": ("NVIDIA_API_KEY", "NIM_API_KEY"),
+        "openai": ("OPENAI_API_KEY",),
+        "anthropic": ("ANTHROPIC_API_KEY",),
+        "gemini": ("GEMINI_API_KEY",),
+        "openrouter": ("OPENROUTER_API_KEY",),
     }
-    key_name = provider_key_map.get(provider)
-    if key_name and env_map.get(key_name):
-        return str(env_map[key_name])
+    for key_name in provider_key_map.get(provider, ()):
+        cleaned = _clean_env_val(env_map.get(key_name))
+        if cleaned:
+            return cleaned
     return None
 
 
@@ -267,14 +283,14 @@ def resolve_config(
     env_map: Mapping[str, Any] = os.environ if env is None else env
     inferred_provider = _infer_provider_from_env(env_map)
 
-    env_base_url = str(env_map.get("COC_LLM_BASE_URL") or "").strip() or (
-        str(env_map.get("OLLAMA_HOST") or "").strip() if inferred_provider == "ollama" else ""
+    env_base_url = _clean_env_val(env_map.get("COC_LLM_BASE_URL")) or (
+        _clean_env_val(env_map.get("OLLAMA_HOST")) if inferred_provider == "ollama" else ""
     )
-    env_model = str(env_map.get("COC_LLM_MODEL") or "").strip()
-    env_profile = str(env_map.get("COC_PROFILE") or "").strip() or None
-    env_ws_root = str(env_map.get("COC_WORKSPACE_ROOT") or "").strip() or None
-    env_data_dir = str(env_map.get("COC_DATA_DIR") or "").strip() or None
-    env_web_provider = str(env_map.get("COC_WEB_SEARCH_PROVIDER") or "").strip() or "duckduckgo"
+    env_model = _clean_env_val(env_map.get("COC_LLM_MODEL"))
+    env_profile = _clean_env_val(env_map.get("COC_PROFILE")) or None
+    env_ws_root = _clean_env_val(env_map.get("COC_WORKSPACE_ROOT")) or None
+    env_data_dir = _clean_env_val(env_map.get("COC_DATA_DIR")) or None
+    env_web_provider = _clean_env_val(env_map.get("COC_WEB_SEARCH_PROVIDER")) or "duckduckgo"
 
     merged: dict[str, Any] = {
         "provider": inferred_provider,

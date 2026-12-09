@@ -1137,7 +1137,12 @@ a {
 }
 .wb-settings-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.wb-settings-grid-secondary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
 .wb-settings-footer {
@@ -3461,6 +3466,30 @@ a {
 .search-wrap .field-input {
   padding-inline-start: 34px;
 }
+.api-key-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.api-key-wrap .field-input {
+  padding-inline-end: 60px;
+}
+.api-key-toggle {
+  position: absolute;
+  right: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.api-key-toggle:hover {
+  color: var(--ink);
+  border-color: var(--border-strong);
+}
 .checkbox-row {
   display: flex;
   align-items: center;
@@ -3679,6 +3708,11 @@ a {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
+.form-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
 
 .settings-section {
   display: flex;
@@ -3840,10 +3874,12 @@ h1, h2, h3, section, article, .surface-card, .run-detail-header, .underline-tabs
     display: none;
   }
   .wb-settings-grid,
+  .wb-settings-grid-secondary,
   .compare-columns,
   .compare-picker-grid,
   .mode-radio-grid,
   .form-grid-3,
+  .form-grid-2,
   .mcp-items-grid {
     grid-template-columns: 1fr;
   }

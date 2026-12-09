@@ -196,6 +196,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _clean_cli_env_val(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if text.startswith("${") and text.endswith("}"):
+        return ""
+    return text
+
+
 def _load_local_dotenv() -> None:
     """Load missing variables from local `.env` for non-test CLI runs."""
     if os.environ.get("PYTEST_CURRENT_TEST"):
@@ -224,8 +231,8 @@ def _load_local_dotenv() -> None:
             value = value.strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
                 value = value[1:-1]
-            if key:
-                os.environ.setdefault(key, value)
+            if key and not _clean_cli_env_val(os.environ.get(key)):
+                os.environ[key] = value
         return
 
 
@@ -247,16 +254,20 @@ def _parse_flag_bool(value: Any, *, default: bool = False) -> bool:
 
 
 def _infer_cli_env_provider(env_map: Mapping[str, str]) -> str:
-    explicit = str(env_map.get("COC_LLM_PROVIDER") or "").strip().lower()
+    explicit = _clean_cli_env_val(env_map.get("COC_LLM_PROVIDER")).lower()
     if explicit:
         return explicit
-    if env_map.get("ANTHROPIC_API_KEY"):
+    if _clean_cli_env_val(env_map.get("NVIDIA_API_KEY")) or _clean_cli_env_val(
+        env_map.get("NIM_API_KEY")
+    ):
+        return "nvidia"
+    if _clean_cli_env_val(env_map.get("ANTHROPIC_API_KEY")):
         return "anthropic"
-    if env_map.get("GEMINI_API_KEY"):
+    if _clean_cli_env_val(env_map.get("GEMINI_API_KEY")):
         return "gemini"
-    if env_map.get("OPENROUTER_API_KEY"):
+    if _clean_cli_env_val(env_map.get("OPENROUTER_API_KEY")):
         return "openrouter"
-    if env_map.get("OLLAMA_HOST"):
+    if _clean_cli_env_val(env_map.get("OLLAMA_HOST")):
         return "ollama"
     return "openai"
 
@@ -308,16 +319,17 @@ class _ObservatoryRunController:
         self._run_semaphore = run_semaphore or asyncio.Semaphore(self._max_concurrent_runs)
 
     def runtime_defaults(self) -> dict[str, Any]:
-        env_key_map = {
-            "openai": "OPENAI_API_KEY",
-            "anthropic": "ANTHROPIC_API_KEY",
-            "gemini": "GEMINI_API_KEY",
-            "openrouter": "OPENROUTER_API_KEY",
+        env_key_map: dict[str, tuple[str, ...]] = {
+            "nvidia": ("NVIDIA_API_KEY", "NIM_API_KEY"),
+            "openai": ("OPENAI_API_KEY",),
+            "anthropic": ("ANTHROPIC_API_KEY",),
+            "gemini": ("GEMINI_API_KEY",),
+            "openrouter": ("OPENROUTER_API_KEY",),
         }
         configured = [
             prov
-            for prov, env_name in env_key_map.items()
-            if (os.environ.get(env_name) or "").strip()
+            for prov, env_names in env_key_map.items()
+            if any(_clean_cli_env_val(os.environ.get(env_name)) for env_name in env_names)
             or (
                 prov == self._base_config.endpoint.provider
                 and bool(
@@ -398,7 +410,10 @@ class _ObservatoryRunController:
             ),
             "data_dir": str(self._base_config.data_dir),
         }
-        if same_provider and self._base_config.endpoint.api_key:
+        byok_api_key = str(payload.get("byok_api_key") or "").strip()
+        if byok_api_key:
+            tool_args["api_key"] = byok_api_key
+        elif same_provider and self._base_config.endpoint.api_key:
             tool_args["api_key"] = self._base_config.endpoint.api_key
         return resolve_config(tool_args=tool_args)
 

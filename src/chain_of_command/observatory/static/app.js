@@ -729,6 +729,8 @@ function applyLauncherDefaults() {
   if ($("user-web-search")) $("user-web-search").checked = Boolean(d.enable_web_search);
 
   updateModelPillLabel();
+  syncApiKeyPlaceholder($("user-provider"), $("user-api-key"));
+  syncApiKeyPlaceholder($("launch-provider"), $("launch-api-key"));
   syncTopbarStatus();
   renderSettingsDefaults();
   renderDemoProviderBadge();
@@ -748,16 +750,44 @@ function applyLauncherDefaults() {
   }
 }
 
+const PROVIDER_KEY_HINTS = {
+  nvidia: { env: "NVIDIA_API_KEY", prefix: "nvapi-…" },
+  openai: { env: "OPENAI_API_KEY", prefix: "sk-…" },
+  anthropic: { env: "ANTHROPIC_API_KEY", prefix: "sk-ant-…" },
+  gemini: { env: "GEMINI_API_KEY", prefix: "AIza…" },
+  openrouter: { env: "OPENROUTER_API_KEY", prefix: "sk-or-…" },
+};
+
+function syncApiKeyPlaceholder(providerEl, apiKeyEl) {
+  if (!providerEl || !apiKeyEl) return;
+  const prov = String(providerEl.value || "").trim().toLowerCase();
+  const configured = Array.isArray(state.capabilities.defaults?.configured_providers)
+    ? state.capabilities.defaults.configured_providers
+    : [];
+  const hint = PROVIDER_KEY_HINTS[prov];
+  if (!hint) {
+    apiKeyEl.placeholder = "Optional (not required for local server)";
+  } else if (configured.includes(prov)) {
+    apiKeyEl.placeholder = `Using server ${hint.env} (optional override)`;
+  } else {
+    apiKeyEl.placeholder = `Paste ${hint.prefix} or set ${hint.env} in .env`;
+  }
+}
+
 function renderDemoProviderBadge() {
   const badge = $("demo-provider-badge");
   if (!badge) return;
   const d = state.capabilities.defaults || {};
-  const prov = String(d.provider || "").trim();
+  const prov = String($("user-provider")?.value || d.provider || "").trim();
   if (!prov) {
     badge.textContent = "Offline Preview";
     return;
   }
-  if (d.has_credentials === false) {
+  const configured = Array.isArray(d.configured_providers) ? d.configured_providers : [];
+  const hasUiKey = Boolean(String($("user-api-key")?.value || "").trim());
+  const isLocal = ["ollama", "vllm", "sglang"].includes(prov.toLowerCase());
+  const hasCreds = isLocal || hasUiKey || configured.includes(prov.toLowerCase()) || (prov.toLowerCase() === String(d.provider || "").toLowerCase() && d.has_credentials !== false);
+  if (!hasCreds) {
     badge.textContent = `${prov.toUpperCase()} · Key Needed`;
     return;
   }
@@ -790,10 +820,15 @@ function renderSettingsDefaults() {
   const dl = $("settings-defaults-dl");
   if (!dl) return;
   const d = state.capabilities.defaults || {};
+  const configured = Array.isArray(d.configured_providers) ? d.configured_providers : [];
   const rows = [
     ["Provider", d.provider || "openai"],
     ["Model", d.model || "Server default"],
     ["Profile", d.profile || "standard"],
+    [
+      "Configured Keys (.env)",
+      configured.length ? configured.join(", ") : "None (paste BYOK key in Workbench)",
+    ],
     ["Web Search", d.enable_web_search ? "Enabled" : "Disabled (Offline-First)"],
     ["Workspace Root", d.workspace_root || "Not restricted"],
   ];
@@ -3768,9 +3803,12 @@ async function handleLaunchSubmit(event) {
 
   submitBtn.disabled = true;
   try {
+    const apiKey = String($("launch-api-key")?.value || "").trim();
+    const headers = { "Content-Type": "application/json" };
+    if (apiKey) headers["X-LLM-API-Key"] = apiKey;
     const res = await apiJson("/api/runs/launch", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(payload),
     });
     $("launch-dialog")?.close();
@@ -3833,9 +3871,12 @@ async function handleWorkbenchSubmit(event) {
   if (askBtn) askBtn.disabled = true;
   if (askLbl) askLbl.textContent = "Starting…";
   try {
+    const apiKey = String($("user-api-key")?.value || "").trim();
+    const headers = { "Content-Type": "application/json" };
+    if (apiKey) headers["X-LLM-API-Key"] = apiKey;
     const res = await apiJson("/api/runs/launch", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify(payload),
     });
     showToast(
@@ -3861,6 +3902,15 @@ async function handleWorkbenchSubmit(event) {
     if (errBox) {
       errBox.textContent = err.message;
       errBox.removeAttribute("hidden");
+    }
+    if (/missing api key/i.test(String(err?.message || ""))) {
+      const tray = $("user-settings-tray");
+      if (tray?.hasAttribute("hidden")) {
+        tray.removeAttribute("hidden");
+        $("btn-user-settings-toggle")?.setAttribute("aria-expanded", "true");
+        $("btn-wb-model-pill")?.setAttribute("aria-expanded", "true");
+      }
+      $("user-api-key")?.focus();
     }
   } finally {
     if (askBtn) askBtn.disabled = false;
@@ -4019,13 +4069,14 @@ function wireEvents() {
   $("user-model")?.addEventListener("input", updateModelPillLabel);
   $("user-web-search")?.addEventListener("change", syncTopbarStatus);
 
-  const syncProfileForProvider = (providerEl, profileEl, modelEl) => {
+  const syncProfileForProvider = (providerEl, profileEl, modelEl, apiKeyEl) => {
     if (!providerEl || !profileEl) return;
     const prov = String(providerEl.value || "").trim().toLowerCase();
     if (prov === "ollama") profileEl.value = "low_mem";
     else if (prov === "vllm" || prov === "sglang") profileEl.value = "slm";
     else profileEl.value = "standard";
     const defaults = {
+      nvidia: "nvidia/nemotron-3.5-super-vl-120b-a12b",
       openai: "gpt-4.1-mini",
       anthropic: "claude-sonnet-4-5",
       gemini: "gemini-3.5-flash-lite",
@@ -4038,13 +4089,50 @@ function wireEvents() {
       modelEl.value = defaults[prov] || "";
       updateModelPillLabel();
     }
+    syncApiKeyPlaceholder(providerEl, apiKeyEl);
+    renderDemoProviderBadge();
   };
   $("user-provider")?.addEventListener("change", () =>
-    syncProfileForProvider($("user-provider"), $("user-profile"), $("user-model")),
+    syncProfileForProvider(
+      $("user-provider"),
+      $("user-profile"),
+      $("user-model"),
+      $("user-api-key"),
+    ),
   );
   $("launch-provider")?.addEventListener("change", () =>
-    syncProfileForProvider($("launch-provider"), $("launch-profile"), $("launch-model")),
+    syncProfileForProvider(
+      $("launch-provider"),
+      $("launch-profile"),
+      $("launch-model"),
+      $("launch-api-key"),
+    ),
   );
+
+  // Sync in-memory BYOK API key between Workbench and Launch modal (never persisted)
+  const wireApiKeyPair = (inputA, inputB) => {
+    inputA?.addEventListener("input", () => {
+      if (inputB && inputB.value !== inputA.value) inputB.value = inputA.value;
+      renderDemoProviderBadge();
+    });
+  };
+  wireApiKeyPair($("user-api-key"), $("launch-api-key"));
+  wireApiKeyPair($("launch-api-key"), $("user-api-key"));
+
+  const wireApiKeyToggle = (btnId, inputId) => {
+    const btn = $(btnId);
+    const input = $(inputId);
+    btn?.addEventListener("click", () => {
+      if (!input) return;
+      const reveal = input.type === "password";
+      input.type = reveal ? "text" : "password";
+      btn.textContent = reveal ? "Hide" : "Show";
+      btn.setAttribute("aria-pressed", reveal ? "true" : "false");
+      btn.setAttribute("aria-label", reveal ? "Hide API key" : "Show API key");
+    });
+  };
+  wireApiKeyToggle("btn-user-api-key-toggle", "user-api-key");
+  wireApiKeyToggle("btn-launch-api-key-toggle", "launch-api-key");
   $("btn-wb-view-all")?.addEventListener("click", () => {
     if (state.activeRunId) navigatePage("runs", { subTab: "overview" });
     else $("runs-archive-dialog")?.showModal();

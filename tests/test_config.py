@@ -234,3 +234,58 @@ def test_base_url_override_prevents_key_leak_and_blank_env_vars_normalize() -> N
     assert blank_cfg.workspace_root is None
     assert blank_cfg.profile.name == "low_mem"
     assert blank_cfg.data_dir == Path(".coc")
+
+
+def test_nvidia_nim_provider_env_auto_detection_and_isolation() -> None:
+    # NVIDIA_API_KEY in .env auto-detects first-class nvidia provider with Nemotron default.
+    nv_cfg = resolve_config(env={"NVIDIA_API_KEY": "nvapi-env-123"})
+    assert nv_cfg.endpoint.provider == "nvidia"
+    assert nv_cfg.endpoint.model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    assert nv_cfg.endpoint.api_key == "nvapi-env-123"
+    assert nv_cfg.endpoint.base_url is None
+    assert nv_cfg.profile.name == "standard"
+
+    # NIM_API_KEY alias also auto-detects nvidia cleanly.
+    nim_cfg = resolve_config(env={"NIM_API_KEY": "nvapi-alias-456"})
+    assert nim_cfg.endpoint.provider == "nvidia"
+    assert nim_cfg.endpoint.api_key == "nvapi-alias-456"
+
+    # Switching from openai -> nvidia uses NVIDIA_API_KEY without leaking OPENAI_API_KEY.
+    switched = resolve_config(
+        env={"COC_LLM_PROVIDER": "openai", "OPENAI_API_KEY": "sk-oa", "NVIDIA_API_KEY": "nvapi-k"},
+        tool_args={"provider": "nvidia"},
+    )
+    assert switched.endpoint.provider == "nvidia"
+    assert switched.endpoint.api_key == "nvapi-k"
+    assert switched.endpoint.model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+
+    # Switching from nvidia -> openai never leaks NVIDIA_API_KEY.
+    switched_back = resolve_config(
+        env={"NVIDIA_API_KEY": "nvapi-only"},
+        tool_args={"provider": "openai"},
+    )
+    assert switched_back.endpoint.provider == "openai"
+    assert switched_back.endpoint.api_key is None
+
+    # Nemotron cloud models stay standard even with llama in model ID, while local ollama stays low_mem.
+    assert (
+        detect_profile(None, "nvidia/llama-3.3-nemotron-super-49b-v1", provider="nvidia")
+        == "standard"
+    )
+    assert detect_profile("http://127.0.0.1:11434/v1", "nemotron-mini:4b", provider="ollama") == (
+        "low_mem"
+    )
+
+    # Unexpanded ${VAR:-} templates from .mcp.json are treated as unset, never as real keys/providers.
+    mcp_template_cfg = resolve_config(
+        env={
+            "COC_LLM_PROVIDER": "${COC_LLM_PROVIDER:-}",
+            "COC_LLM_MODEL": "${COC_LLM_MODEL:-}",
+            "NVIDIA_API_KEY": "${NVIDIA_API_KEY:-}",
+            "OPENAI_API_KEY": "sk-real-key",
+            "GEMINI_API_KEY": "${GEMINI_API_KEY:-}",
+        }
+    )
+    assert mcp_template_cfg.endpoint.provider == "openai"
+    assert mcp_template_cfg.endpoint.model == "gpt-4.1-mini"
+    assert mcp_template_cfg.endpoint.api_key == "sk-real-key"

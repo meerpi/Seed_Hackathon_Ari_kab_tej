@@ -3,8 +3,8 @@
     "chain-of-command": {
       "url": "http://127.0.0.1:8000/mcp",
       "headers": {
-        "X-LLM-Provider": "openai",
-        "X-LLM-Model": "gpt-4.1-mini",
+        "X-LLM-Provider": "nvidia",
+        "X-LLM-Model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
         "X-LLM-API-Key": "YOUR_API_KEY"
       }
     }

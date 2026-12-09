@@ -17,6 +17,7 @@ from chain_of_command.graph.models import LLMResponse, ParsedOutput
 from chain_of_command.llm.parser import extract_thought_and_payload, split_thinking
 
 _DEFAULT_URLS: dict[str, str] = {
+    "nvidia": "https://integrate.api.nvidia.com/v1",
     "openai": "https://api.openai.com/v1",
     "openrouter": "https://openrouter.ai/api/v1",
     "vllm": "http://127.0.0.1:8000/v1",
@@ -35,6 +36,7 @@ _GEMINI_LEVEL_MODEL_RE = re.compile(
 )
 _RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _CLOUD_API_KEY_ENV: dict[str, str] = {
+    "nvidia": "NVIDIA_API_KEY",
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
     "gemini": "GEMINI_API_KEY",
@@ -51,7 +53,8 @@ def validate_endpoint_credentials(endpoint: ModelEndpointConfig) -> None:
         return
     raise ValueError(
         f"Missing API key for provider '{endpoint.provider}'. "
-        f"Set {env_var} (or COC_LLM_API_KEY) or switch to a configured provider/local model."
+        f"Set {env_var} (or COC_LLM_API_KEY) in .env, enter an API key in the Observatory UI, "
+        f"or switch to a configured provider/local model."
     )
 
 
@@ -181,7 +184,10 @@ class LLMClient:
     ) -> tuple[LLMResponse, ParsedOutput]:
         """Run a reasoning turn, then trigger one cheap think-off JSON repair call only if needed."""
         self.last_repair_calls = 0
-        is_nim = "integrate.api.nvidia.com" in self._base_url().lower()
+        is_nim = (
+            self.endpoint.provider == "nvidia"
+            or "integrate.api.nvidia.com" in self._base_url().lower()
+        )
         if is_nim:
             resp = await self._complete_raw(
                 messages,
@@ -404,7 +410,7 @@ class LLMClient:
             payload["logprobs"] = True
             payload["top_logprobs"] = 5
 
-        is_nim = "integrate.api.nvidia.com" in base.lower()
+        is_nim = self.endpoint.provider == "nvidia" or "integrate.api.nvidia.com" in base.lower()
         if thinking_mode == "off" and (self.endpoint.provider in {"vllm", "sglang"} or is_nim):
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         elif is_nim:

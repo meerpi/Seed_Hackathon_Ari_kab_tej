@@ -259,8 +259,8 @@ Open **`http://127.0.0.1:8765`** in your browser to explore the Landing Overview
 
 ### 4. Run Your First Live Multi-Agent Task
 ```bash
-# Frontier cloud example (Gemini / OpenAI / Anthropic / OpenRouter / NVIDIA NIM)
-export GEMINI_API_KEY="your-key-here"
+# Frontier cloud example (NVIDIA NIM / Gemini / OpenAI / Anthropic / OpenRouter)
+export NVIDIA_API_KEY="nvapi-your-key-here"
 uv run coc run "Plan a phased migration of a 3-service app under a $50,000 budget cap..."
 
 # Local 100% offline Ollama example (auto-detects low_mem profile)
@@ -385,7 +385,7 @@ Ready-to-paste client configs are also included in [`docs/mcp/mcp-config.http-by
 
 | Parameter | `low_mem` (4–6 GB Localhost) | `slm` (`DAVID_SLM` — Colab / Open Weights) | `standard` (Frontier Cloud APIs) |
 |---|---|---|---|
-| **Auto-Detect Trigger** | Localhost (`127.0.0.1`, `localhost`, `:11434`, `ollama`) | `trycloudflare.com`, `vllm`/`sglang`, or open-weight models (`qwen`, `llama`, `phi`, `gemma`, `mistral`, `deepseek`, `gpt-oss`) | Frontier cloud APIs (`gpt-4/5`, `claude-*`, `gemini-*`, `o1/o3/o4`) |
+| **Auto-Detect Trigger** | Localhost (`127.0.0.1`, `localhost`, `:11434`, `ollama`) | `trycloudflare.com`, `vllm`/`sglang`, or open-weight models (`qwen`, `llama`, `phi`, `gemma`, `mistral`, `deepseek`, `gpt-oss`) | Frontier cloud APIs (`nvidia/nemotron-*`, `gpt-4/5`, `claude-*`, `gemini-*`, `o1/o3/o4`) |
 | **LLM Concurrency** | `1` (zero VRAM KV multiplication) | `6` (continuous batching + APC) | `6` |
 | **Dynamic Suffix Budget** | `700` tokens | `900` tokens | `1,200` tokens |
 | **Stage 3A Deterministic Gate** | 100% Full | 100% Full | 100% Full |

@@ -469,6 +469,12 @@ def create_observatory_app(
 
         payload = dict(body)
         payload.pop("owner_profile", None)
+        payload.pop("base_url", None)
+        payload.pop("api_key", None)
+        payload.pop("byok_api_key", None)
+        header_api_key = (request.headers.get("x-llm-api-key") or "").strip()
+        if header_api_key:
+            payload["byok_api_key"] = header_api_key
         payload["prompt"] = prompt
         payload["mode"] = mode
 

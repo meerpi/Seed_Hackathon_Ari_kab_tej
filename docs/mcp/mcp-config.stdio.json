@@ -15,9 +15,9 @@
         "8765"
       ],
       "env": {
-        "OPENAI_API_KEY": "YOUR_API_KEY",
-        "COC_LLM_PROVIDER": "openai",
-        "COC_LLM_MODEL": "gpt-4.1-mini"
+        "NVIDIA_API_KEY": "YOUR_NVIDIA_API_KEY",
+        "COC_LLM_PROVIDER": "nvidia",
+        "COC_LLM_MODEL": "nvidia/nemotron-3.5-super-vl-120b-a12b"
       }
     }
   }

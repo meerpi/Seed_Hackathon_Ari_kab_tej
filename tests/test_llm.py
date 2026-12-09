@@ -15,7 +15,7 @@ from chain_of_command.graph.models import (
     HesitationFlag,
     LLMResponse,
 )
-from chain_of_command.llm.client import LLMClient
+from chain_of_command.llm.client import LLMClient, validate_endpoint_credentials
 from chain_of_command.llm.parser import extract_thought_and_payload, scan_thought_hesitation
 from chain_of_command.llm.voting import first_to_ahead_by_k, is_red_flagged
 
@@ -1253,3 +1253,82 @@ async def test_audit_hardening_llm_thinking_repair_count_smart_quotes_and_bpe_lo
             assert client.last_repair_calls == 1
     finally:
         await client.aclose()
+
+
+async def test_first_class_nvidia_provider_defaults_to_nim_url_and_thinking_budget() -> None:
+    seen_urls: list[str] = []
+    seen_auth: list[str] = []
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        seen_auth.append(request.headers.get("authorization", ""))
+        seen_payloads.append(json.loads(request.content.decode()))
+        if len(seen_payloads) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "non-json prose",
+                                "reasoning_content": "Checked numbers.",
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": '{"ok": true}'},
+                    }
+                ],
+                "usage": {"prompt_tokens": 60, "completion_tokens": 10},
+            },
+        )
+
+    endpoint = ModelEndpointConfig(
+        provider="nvidia",
+        model="nvidia/nemotron-3.5-super-vl-120b-a12b",
+        api_key="nvapi-first-class",
+    )
+    validate_endpoint_credentials(endpoint)
+
+    with pytest.raises(ValueError, match="NVIDIA_API_KEY"):
+        validate_endpoint_credentials(
+            ModelEndpointConfig(
+                provider="nvidia",
+                model="nvidia/nemotron-3.5-super-vl-120b-a12b",
+                api_key=None,
+            )
+        )
+
+    async with LLMClient(endpoint, transport=_mock_transport(handler), retry_delay=0.0) as client:
+        resp, parsed = await client.complete_json_with_repair(
+            [{"role": "user", "content": "Return JSON"}],
+            max_tokens=1024,
+            thinking_mode="low",
+        )
+
+    assert seen_urls == [
+        "https://integrate.api.nvidia.com/v1/chat/completions",
+        "https://integrate.api.nvidia.com/v1/chat/completions",
+    ]
+    assert seen_auth == ["Bearer nvapi-first-class", "Bearer nvapi-first-class"]
+    assert seen_payloads[0]["response_format"] == {"type": "json_object"}
+    assert seen_payloads[0]["chat_template_kwargs"] == {
+        "enable_thinking": True,
+        "reasoning_budget": 256,
+    }
+    assert seen_payloads[1]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert parsed.payload == {"ok": True}
+    assert resp.thinking == "Checked numbers."

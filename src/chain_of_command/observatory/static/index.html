@@ -927,7 +927,7 @@
             <h2 class="card-title">Launch Local MCP Runtime &amp; Observatory</h2>
             <ol class="doc-list">
               <li><strong>Install &amp; Sync:</strong> Run <code>uv sync --frozen</code> with Python 3.12 to lock dependencies reproducibly.</li>
-              <li><strong>Configure Model Provider:</strong> Set <code>GEMINI_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, or <code>OLLAMA_HOST</code> in <code>.env</code> (or pass per-request <code>X-LLM-*</code> BYOK headers).</li>
+              <li><strong>Configure Model Provider:</strong> Set <code>NVIDIA_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, or <code>OLLAMA_HOST</code> in <code>.env</code> (or paste a per-run BYOK key in Workbench / pass <code>X-LLM-*</code> headers).</li>
               <li><strong>Run Unified Daemon:</strong> Serve Streamable HTTP MCP (<code>:8000</code>) and the Observatory web interface (<code>:8765</code>) side by side sharing one SQLite database.</li>
             </ol>
           </div>
@@ -991,7 +991,7 @@ uv run coc serve --transport http --ui-port 8765 --allowed-host your-tunnel.tryc
               <li><strong>HTTP Headers / MCP <code>_meta</code>:</strong> <code>X-LLM-Provider</code>, <code>X-LLM-Model</code>, <code>X-LLM-API-Key</code>, <code>X-LLM-Base-URL</code>, <code>X-LLM-Profile</code>.</li>
               <li><strong>Per-Call Arguments:</strong> Explicit tool args (<code>provider</code>, <code>model_override</code>, <code>base_url</code>, <code>profile</code>, <code>workspace_path</code>).</li>
               <li><strong>Runtime Overrides:</strong> Dynamic switching via the <code>configure_model(...)</code> MCP tool.</li>
-              <li><strong>Environment / <code>.env</code> Defaults:</strong> Offline-first local fallback (<code>GEMINI_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, <code>OLLAMA_HOST</code>).</li>
+              <li><strong>Environment / <code>.env</code> Defaults:</strong> Offline-first local fallback (<code>NVIDIA_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, <code>OLLAMA_HOST</code>).</li>
             </ol>
           </section>
 
@@ -1286,6 +1286,7 @@ uv run coc serve --transport http --ui-port 8765 --allowed-host your-tunnel.tryc
                   <label class="field-group">
                     <span class="field-label">Provider</span>
                     <select id="user-provider" class="field-select">
+                      <option value="nvidia">nvidia (NIM)</option>
                       <option value="gemini">gemini</option>
                       <option value="openai">openai</option>
                       <option value="anthropic">anthropic</option>
@@ -1307,6 +1308,29 @@ uv run coc serve --transport http --ui-port 8765 --allowed-host your-tunnel.tryc
                       <option value="standard">standard</option>
                     </select>
                   </label>
+                </div>
+
+                <div class="wb-settings-grid-secondary">
+                  <div class="field-group">
+                    <label for="user-api-key" class="field-label">API Key (BYOK · Optional)</label>
+                    <div class="api-key-wrap">
+                      <input
+                        type="password"
+                        id="user-api-key"
+                        class="field-input"
+                        placeholder="Using server .env key or paste per-run key"
+                        autocomplete="off"
+                        spellcheck="false"
+                      />
+                      <button
+                        type="button"
+                        id="btn-user-api-key-toggle"
+                        class="api-key-toggle"
+                        aria-label="Show API key"
+                        aria-pressed="false"
+                      >Show</button>
+                    </div>
+                  </div>
                   <label class="field-group">
                     <span class="field-label">Workspace Path (Optional)</span>
                     <input type="text" id="user-workspace" class="field-input" placeholder="Optional project folder" />
@@ -2024,7 +2048,7 @@ uv run coc serve --transport http --ui-port 8765 --allowed-host your-tunnel.tryc
                   <li><strong>HTTP Headers / MCP <code>_meta</code>:</strong> <code>X-LLM-Provider</code>, <code>X-LLM-Model</code>, <code>X-LLM-API-Key</code>, <code>X-LLM-Base-URL</code>, <code>X-LLM-Profile</code></li>
                   <li><strong>Per-Call Arguments:</strong> <code>provider</code>, <code>model_override</code>, <code>base_url</code>, <code>profile</code>, <code>workspace_path</code></li>
                   <li><strong>Runtime Overrides:</strong> <code>configure_model(...)</code> MCP tool</li>
-                  <li><strong>Environment Variables:</strong> <code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, <code>OLLAMA_HOST</code></li>
+                  <li><strong>Environment Variables:</strong> <code>NVIDIA_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, <code>OLLAMA_HOST</code></li>
                 </ol>
               </section>
 
@@ -2117,7 +2141,7 @@ uv run coc serve --transport http --ui-port 8765 --allowed-host your-tunnel.tryc
           <dl id="settings-defaults-dl" class="kv-list"></dl>
         </div>
 
-        <p class="mono-meta">Provider API keys (<code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, or <code>OLLAMA_HOST</code>) are read securely from the server environment or BYOK HTTP headers. You can override the active provider or model per run from Workbench.</p>
+        <p class="mono-meta">Provider API keys (<code>NVIDIA_API_KEY</code>, <code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code>, <code>OPENROUTER_API_KEY</code>, or <code>OLLAMA_HOST</code>) are read from the server <code>.env</code> or sent per-run via the Workbench BYOK API Key field / <code>X-LLM-API-Key</code> header (never stored in SQLite).</p>
       </div>
       <footer class="dialog-footer">
         <button type="button" id="btn-settings-edit-model" class="btn-outline">Switch Model in Workbench</button>
@@ -2189,6 +2213,7 @@ uv run coc serve --transport http --ui-port 8765 --allowed-host your-tunnel.tryc
           <label class="field-group">
             <span class="field-label">Provider</span>
             <select id="launch-provider" name="provider" class="field-select">
+              <option value="nvidia">nvidia (NIM)</option>
               <option value="gemini">gemini</option>
               <option value="openai">openai</option>
               <option value="anthropic">anthropic</option>
@@ -2212,10 +2237,32 @@ uv run coc serve --transport http --ui-port 8765 --allowed-host your-tunnel.tryc
           </label>
         </div>
 
-        <label class="field-group">
-          <span class="field-label">Workspace Directory (Optional, bounded by server jail)</span>
-          <input type="text" id="launch-workspace" name="workspace_path" class="field-input" placeholder="Leave blank for pure prompt/sandbox task" />
-        </label>
+        <div class="form-grid-2">
+          <div class="field-group">
+            <label for="launch-api-key" class="field-label">API Key (BYOK · Optional)</label>
+            <div class="api-key-wrap">
+              <input
+                type="password"
+                id="launch-api-key"
+                class="field-input"
+                placeholder="Using server .env key or paste per-run key"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button
+                type="button"
+                id="btn-launch-api-key-toggle"
+                class="api-key-toggle"
+                aria-label="Show API key"
+                aria-pressed="false"
+              >Show</button>
+            </div>
+          </div>
+          <label class="field-group">
+            <span class="field-label">Workspace Directory (Optional, bounded by server jail)</span>
+            <input type="text" id="launch-workspace" name="workspace_path" class="field-input" placeholder="Leave blank for pure prompt/sandbox task" />
+          </label>
+        </div>
 
         <div class="checkbox-row">
           <label class="checkbox-item">
