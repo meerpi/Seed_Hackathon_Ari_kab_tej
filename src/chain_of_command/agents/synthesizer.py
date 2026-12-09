@@ -220,7 +220,6 @@ class Synthesizer:
             f"{patch_note}\n"
             f"{req_section}{outline}"
         )
-        t_mode = "off" if self._budget.is_degraded_mode() else "low"
         synth_max_tokens = (
             max(self._profile.max_output_tokens_reasoning, 4096)
             if (user_prompt.strip() and self._profile.name != "low_mem" and not snapshot.patches)
@@ -231,20 +230,9 @@ class Synthesizer:
             synth_messages,
             temperature=0.2,
             max_tokens=synth_max_tokens,
-            thinking_mode=t_mode,
+            thinking_mode="off",
         )
         self._budget.record_call(resp.input_tokens, resp.output_tokens)
-        if not resp.text.strip() and t_mode != "off" and not self._budget.exhausted():
-            # Reasoning models can spend max_tokens in hidden thoughts and return empty prose.
-            retry_resp = await self._llm.complete(
-                synth_messages,
-                temperature=0.2,
-                max_tokens=synth_max_tokens,
-                thinking_mode="off",
-            )
-            self._budget.record_call(retry_resp.input_tokens, retry_resp.output_tokens)
-            if retry_resp.text.strip():
-                resp = retry_resp
 
         async def _finish_truncated(
             base_msgs: list[dict[str, str]], text: str, finish_reason: str | None

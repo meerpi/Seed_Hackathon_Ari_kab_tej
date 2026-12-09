@@ -351,6 +351,10 @@ _RANGE_STANDALONE_RE = re.compile(
     rf"(?<![A-Za-z\d\.\-/])(?P<a>{_NUM_TOKEN_2PLUS})[ \t]*[-–][ \t]*(?P<b>{_NUM_TOKEN_2PLUS})(?![A-Za-z\d,\.\-/])",
     re.IGNORECASE,
 )
+_DIMENSION_RE = re.compile(
+    rf"(?<![A-Za-z\d\.])(?P<a>{_NUM_TOKEN})[ \t]*[x\u00d7][ \t]*(?P<b>{_NUM_TOKEN})(?![A-Za-z\d\.])",
+    re.IGNORECASE,
+)
 _NUM_UNIT_RE = re.compile(
     _APPROX_PREFIX_RE
     + r"(?<![A-Za-z\d\.])(?P<neg>(?<![A-Za-z\d\.%])[-\u2212])?"
@@ -731,6 +735,21 @@ class NumericMatcher:
             if not _free(m):
                 continue
             a_str, b_str = m.group("a"), m.group("b")
+            va, vb = _parse_num_token(a_str), _parse_num_token(b_str)
+            occupied_mask[m.start() : m.end()] = b"\x01" * (m.end() - m.start())
+            _add_span(
+                m.start("a"), m.end("a"), va, "", va, "", 1.0, _precision_decimals(a_str), False
+            )
+            _add_span(
+                m.start("b"), m.end("b"), vb, "", vb, "", 1.0, _precision_decimals(b_str), False
+            )
+
+        for m in _DIMENSION_RE.finditer(masked):
+            if not _free(m):
+                continue
+            a_str, b_str = m.group("a"), m.group("b")
+            if a_str == "0" and m.group(0).lower().startswith("0x"):
+                continue
             va, vb = _parse_num_token(a_str), _parse_num_token(b_str)
             occupied_mask[m.start() : m.end()] = b"\x01" * (m.end() - m.start())
             _add_span(

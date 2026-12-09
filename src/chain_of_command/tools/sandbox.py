@@ -80,7 +80,13 @@ def _uses_ro_workspace(code: str, ro_workspace: Path | None) -> bool:
             and node.value
             and node.value not in {".", ".."}
             and not node.value.startswith(("/", "\\"))
-            and (ro_workspace / node.value).exists()
+            and (
+                (ro_workspace / node.value).exists()
+                or (
+                    node.value.startswith("WORKSPACE_DIR/")
+                    and (ro_workspace / node.value.removeprefix("WORKSPACE_DIR/")).exists()
+                )
+            )
         ):
             return True
     return False
@@ -673,6 +679,23 @@ class PythonSandbox:
                 await asyncio.to_thread(
                     _copy_workspace_readonly, ro_workspace.resolve(), ro_copy_dir
                 )
+                # Expose read-only workspace entries via relative symlinks in scratch_dir so
+                # `open("foo.py")`, `open("./foo.py")`, and `open("WORKSPACE_DIR/foo.py")` work
+                # while _sandbox_audit_hook resolves realpath into ws_real and blocks all writes.
+                reserved = {"_coc_runner.py", "_coc_payload.json", "workspace", "WORKSPACE_DIR"}
+                try:
+                    os.symlink(ro_copy_dir, scratch_dir / "WORKSPACE_DIR")
+                except OSError:
+                    pass
+                for entry in ro_copy_dir.iterdir():
+                    if entry.name in reserved:
+                        continue
+                    link_path = scratch_dir / entry.name
+                    if not link_path.exists() and not link_path.is_symlink():
+                        try:
+                            os.symlink(entry, link_path)
+                        except OSError:
+                            pass
 
             payload_data: dict[str, Any] = {
                 "timeout_sec": self.timeout_sec,

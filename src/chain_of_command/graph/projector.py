@@ -96,9 +96,16 @@ def _format_audit_node(node: Any) -> str:
     if isinstance(node, EvidenceNode):
         excerpt = node.quote_or_stdout[:1200]
         url_part = f" url={node.url}" if node.url else ""
+        code_part = (
+            f" [code: {node.code.strip()[:400]}]"
+            if node.source_type == EvidenceSourceType.PYTHON_SANDBOX
+            and node.code
+            and len(excerpt) < 160
+            else ""
+        )
         return (
             f"EVIDENCE {node.id} [{node.source_type.value}] locator={node.locator}"
-            f"{url_part}: {excerpt}"
+            f"{url_part}: {excerpt}{code_part}"
         )
     if isinstance(node, FigureNode):
         return (
@@ -260,17 +267,29 @@ class PromptProjector:
             if t.assigned_agent and t.assigned_agent != task.assigned_agent
         ]
         if peers:
-            role_parts.append(f"Peer Specialists: {', '.join(peers)}")
+            role_parts.append(
+                f"Peer Specialists: {', '.join(peers)} — STRICT SCOPE: work ONLY on your own Task "
+                "Objective and Editable Globs; do NOT read, edit, or emit figures/claims/decisions "
+                "for files or subsystems owned by Peer Specialists."
+            )
         max_chars = suffix_budget_tokens * 4
         if task.owner_globs:
             role_parts.append(f"Editable Globs: {', '.join(task.owner_globs)}")
         if task.verification_checklist:
             role_parts.append(f"Checklist: {'; '.join(task.verification_checklist)}")
         if verification_mode == "build":
-            role_parts.append(
-                "Mode: BUILD — place runnable code in fenced blocks (```lang) or stage_file_edit; "
-                "label unprompted engineering defaults [DESIGN_DEFAULT] in prose; NEVER fabricate E_* IDs."
-            )
+            if task.owner_globs:
+                role_parts.append(
+                    "Mode: BUILD — apply file changes via stage_file_edit or include runnable fenced blocks "
+                    "(```lang); label unprompted engineering defaults [DESIGN_DEFAULT] in prose; NEVER fabricate E_* IDs."
+                )
+            else:
+                role_parts.append(
+                    "Mode: BUILD — emit the COMPLETE self-contained runnable deliverable inside fenced code blocks "
+                    "(```lang) in draft_text directly on your first response (skip python_sandbox for pure HTML/CSS/JS/UI "
+                    "unless computing non-trivial math); put unprompted design choices in ASSUMPTION/[DESIGN_DEFAULT] "
+                    "(only set origin='COMPUTED' if citing real E_sbx_*); NEVER fabricate E_* IDs."
+                )
         role_header = "\n".join(role_parts)
 
         parent_agents = {
@@ -433,7 +452,22 @@ class PromptProjector:
             if (pf_nums & prelim_nums) or key_hit:
                 cited_ids.add(pf.id)
 
-        patched_paths = {p.relative_path for p in snapshot.patches}
+        target_owners = {
+            owner
+            for nid in target_node_ids
+            if (node := node_map.get(nid)) is not None
+            and isinstance(owner := getattr(node, "owner_agent", None), str)
+            and owner
+        }
+        relevant_patches = [
+            p
+            for p in snapshot.patches
+            if not target_owners
+            or p.agent_id in target_owners
+            or p.patch_id in cited_ids
+            or p.patch_id in target_set
+        ]
+        patched_paths = {p.relative_path for p in relevant_patches}
         lines.extend(slice_body)
         for cid in sorted(cited_ids):
             cnode = node_map.get(cid)
@@ -455,7 +489,7 @@ class PromptProjector:
             if formatted:
                 lines.append(formatted)
 
-        for patch in snapshot.patches:
+        for patch in relevant_patches:
             excerpt = patch.new_content[:4000]
             lines.append(
                 f"STAGED_PATCH {patch.patch_id} (ACTIVE PROPOSED FILE STATE for path={patch.relative_path}) "

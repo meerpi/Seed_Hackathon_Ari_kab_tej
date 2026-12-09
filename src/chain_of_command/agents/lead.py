@@ -242,7 +242,9 @@ def _coerce_plan(
                 if isinstance(item.get("owner_globs"), list)
                 else []
             )
-            if workspace_listing:
+            if workspace_listing is None:
+                globs = []
+            elif workspace_listing:
                 known = set(workspace_listing)
                 globs = [
                     g for g in globs if g in known or any(c in g for c in ("*", "?", "/", "."))
@@ -374,6 +376,7 @@ class LeadArchitect:
             '5. Set `verification_mode` to `"epistemic"` (default: audits, compliance, math, research, multi-file analysis '
             'where every figure must cite @P#/@E#) OR `"build"` (greenfield coding, UI, games, or prototypes where design '
             "timings, sizes, colors, and dimensions are chosen by the engineer).\n"
+            "6. Keep `rationale` <= 2 sentences, `prompt_facts` concise, and `verification_checklist` <= 3 short items.\n"
             "Return ONLY a valid JSON object matching:\n"
             '{"decomposable": bool, "verification_mode": "epistemic"|"build", "rationale": str, '
             '"prompt_facts": [{"id": "P1", "quote": str, "key": str, "value": str}], '

@@ -179,8 +179,14 @@ class WorkspaceTools:
         self._overlays: list[Path] = []
         self._overlay_cache: dict[tuple[str, str], Path] = {}
         self._evidence_counter = 0
+        self._evidence_counter_lock = threading.Lock()
         self._pending_commits: set[asyncio.Task[Any]] = set()
         self._commit_errors: list[BaseException] = []
+        self._sync_commit_lock = threading.Lock()
+        try:
+            self._owner_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            self._owner_loop = None
 
         effective_root: Path | None = None
         if server_workspace_root is not None:
@@ -272,8 +278,15 @@ class WorkspaceTools:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            asyncio.run(coro)
+            owner = self._owner_loop
+            if owner is not None and owner.is_running():
+                # Run SCADG commit on owner event loop so concurrent to_thread calls never contend on asyncio.Lock cross-loop.
+                asyncio.run_coroutine_threadsafe(coro, owner).result()
+                return
+            with self._sync_commit_lock:
+                asyncio.run(coro)
             return
+        self._owner_loop = loop
         try:
             first_yield = coro.send(None)
         except StopIteration:
@@ -292,6 +305,8 @@ class WorkspaceTools:
 
     async def flush_pending_commits(self) -> None:
         """Await any background evidence commits scheduled from sync calls and surface errors."""
+        if self._owner_loop is None:
+            self._owner_loop = asyncio.get_running_loop()
         if self._pending_commits:
             results = await asyncio.gather(*list(self._pending_commits), return_exceptions=True)
             for res in results:
@@ -349,9 +364,11 @@ class WorkspaceTools:
             else excerpt
         )
 
-        self._evidence_counter += 1
+        with self._evidence_counter_lock:
+            self._evidence_counter += 1
+            ev_seq = self._evidence_counter
         node = EvidenceNode(
-            id=f"E_file_{self._evidence_counter}_{sha256_hex[:8]}",
+            id=f"E_file_{ev_seq}_{sha256_hex[:8]}",
             source_type=EvidenceSourceType.FILE,
             locator=f"{rel_posix}:L{start_idx}-L{actual_end}",
             quote_or_stdout=evidence_excerpt,

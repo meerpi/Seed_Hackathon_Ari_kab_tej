@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import builtins
 import json
+import keyword
 import math
 import re
 import uuid
@@ -46,6 +48,7 @@ from chain_of_command.numeric import sanitize_python_constraint_expr
 from chain_of_command.tools.workspace import WorkspaceTools
 
 _MAX_BATCH_TOOLS = 6
+_RESERVED_PREBIND_NAMES: frozenset[str] = frozenset(dir(builtins)) | {"math", "sp", "sympy"}
 _FLOAT_NUM_RE = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 _AT_ID_RE = re.compile(r"^@([A-Za-z0-9_.\-]+)$")
 _PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)(?::([^}]+))?\s*\}\}")
@@ -547,10 +550,10 @@ class SpecialistRunner:
 
         sbx_doc = (
             '- python_sandbox: {"code": "..."} (required for calculations & verifying staged edits; '
-            "import modules directly from WORKSPACE_DIR and run pure-Python assert/try-except checks — "
-            "external CLI commands and test runners are unavailable in sandbox)"
+            "import modules directly from WORKSPACE_DIR or open(WORKSPACE_DIR + '/<relpath>') and run pure-Python "
+            "assert/try-except checks — external CLI commands and test runners are unavailable in sandbox)"
             if self._ws_enabled
-            else '- python_sandbox: {"code": "..."} (required for calculations)'
+            else '- python_sandbox: {"code": "..."} (required for calculations; optional in BUILD mode unless verifying math)'
         )
         tools_doc: list[str] = [sbx_doc]
         if self._ws_enabled:
@@ -583,12 +586,19 @@ class SpecialistRunner:
                 "(alert a Peer Specialist if their assumptions or figures conflict with yours)",
             ]
         )
+        ws_tool_rule = (
+            "While reading or editing workspace files, respond ONLY with tool JSON "
+            '(`{"tool_calls": [...]}`) — never submit a `delta`/`draft_text` stating '
+            "you plan or need to read or edit files.\n"
+            if self._ws_enabled
+            else ""
+        )
         return (
             "TOOL PROTOCOL:\n"
             'Call tools with single `{"tool": "...", "args": {...}}` or batched '
             '`{"tool_calls": [{"tool": "...", "args": {...}}]}`:\n'
             + "\n".join(tools_doc)
-            + f"\nWhen finished, return ONLY JSON:\n{_DELTA_SCHEMA_HINT}"
+            + f"\n{ws_tool_rule}When finished, return ONLY JSON:\n{_DELTA_SCHEMA_HINT}"
         )
 
     async def _drain_inbox(self, agent_id: str) -> list[str]:
@@ -675,6 +685,11 @@ class SpecialistRunner:
                         "staged": True,
                         "patch_id": patch.patch_id,
                         "relative_path": patch.relative_path,
+                        "note": (
+                            "Staged in memory (applied atomically after verification). Do NOT call "
+                            "read_file to verify staged edits—read_file always shows pre-edit disk. "
+                            "Verify staged code via python_sandbox or proceed to submit; cite patch_id directly."
+                        ),
                     }
                 )
             if tool_name == "python_sandbox":
@@ -793,15 +808,21 @@ class SpecialistRunner:
             if not isinstance(item, dict):
                 continue
             explicit_expr = str(item.get("expr") or "").strip()
-            if explicit_expr:
-                if tmpl_m := _PLACEHOLDER_RE.fullmatch(explicit_expr):
-                    explicit_expr = tmpl_m.group(1)
-                fig_jobs.append((idx, f"_coc_f_{idx}", explicit_expr, True))
-                continue
             srcs = _coerce_ref_ids(
                 item, "source_ids", "evidence_ids", "sources", "source_id", "evidence_id"
             )
-            if any(s.startswith(("E_sbx_", "E_batch_")) for s in srcs):
+            has_sbx = any(s.startswith(("E_sbx_", "E_batch_")) for s in srcs)
+            if explicit_expr:
+                if tmpl_m := _PLACEHOLDER_RE.fullmatch(explicit_expr):
+                    explicit_expr = tmpl_m.group(1)
+                if has_sbx:
+                    try:
+                        ast.parse(explicit_expr, mode="eval")
+                    except SyntaxError:
+                        continue
+                fig_jobs.append((idx, f"_coc_f_{idx}", explicit_expr, True))
+                continue
+            if has_sbx:
                 continue
             auto_expr = _extract_pure_math_expr(str(item.get("raw_text") or ""))
             if not auto_expr:
@@ -838,7 +859,55 @@ class SpecialistRunner:
         if not compute_items and not fig_jobs:
             return payload, None
 
+        all_exprs = [e for _, e in compute_items] + [e for _, _, e, _ in fig_jobs]
         code_lines: list[str] = ["import json as _coc_json, math as _coc_math"]
+        if any(re.search(r"\bmath\.", expr) for expr in all_exprs):
+            code_lines.append("math = _coc_math")
+        if any(re.search(r"\b(?:sp|sympy)\b", expr) for expr in all_exprs):
+            code_lines.append("import sympy\nsp = sympy")
+        declared_compute_keys = {k for k, _ in compute_items}
+        prebound: dict[str, float] = {}
+        ambiguous_prebound: set[str] = set()
+
+        def _register_prebind(keys: tuple[Any, ...], fval: float) -> None:
+            for key_cand in keys:
+                k = str(key_cand or "").strip()
+                if (
+                    not k.isidentifier()
+                    or keyword.iskeyword(k)
+                    or k in declared_compute_keys
+                    or k in _RESERVED_PREBIND_NAMES
+                    or k in ambiguous_prebound
+                ):
+                    continue
+                if k in prebound and not math.isclose(prebound[k], fval):
+                    ambiguous_prebound.add(k)
+                    prebound.pop(k, None)
+                else:
+                    prebound[k] = fval
+
+        snap_for_bind = self._scadg.get_snapshot()
+        for existing_fig in snap_for_bind.figures:
+            if existing_fig.status in {
+                NodeStatus.REJECTED,
+                NodeStatus.SUPERSEDED,
+                NodeStatus.STALE,
+            }:
+                continue
+            fval = float(existing_fig.value)
+            if math.isfinite(fval):
+                _register_prebind((existing_fig.id, existing_fig.metric, existing_fig.entity), fval)
+        for item in raw_figs_list:
+            if not isinstance(item, dict):
+                continue
+            raw_v = item.get("value")
+            if not isinstance(raw_v, int | float) or isinstance(raw_v, bool):
+                continue
+            fval = float(raw_v)
+            if math.isfinite(fval):
+                _register_prebind((item.get("id"), item.get("metric"), item.get("entity")), fval)
+        for k, fval in prebound.items():
+            code_lines.append(f"{k} = {repr(fval)}")
         var_names: list[str] = []
         for var, expr in compute_items:
             code_lines.append(f"{var} = ({expr})")
@@ -856,9 +925,17 @@ class SpecialistRunner:
             code_lines.append(f"print({fid!r}, '=', {vname})")
             var_names.append(vname)
         code_lines.append(
-            "_coc_vals = {k: float(globals()[k]) for k in "
-            + repr(var_names)
-            + " if isinstance(globals().get(k), (int, float)) and not isinstance(globals().get(k), bool) and _coc_math.isfinite(float(globals()[k]))}"
+            "_coc_vals = {}\n"
+            f"for _k in {repr(var_names)}:\n"
+            "    _v = globals().get(_k)\n"
+            "    if isinstance(_v, bool):\n"
+            "        continue\n"
+            "    try:\n"
+            "        _fv = float(_v)\n"
+            "    except (TypeError, ValueError):\n"
+            "        continue\n"
+            "    if _coc_math.isfinite(_fv):\n"
+            "        _coc_vals[_k] = _fv"
         )
         code_lines.append(f"print({_COMPUTED_SENTINEL!r} + _coc_json.dumps(_coc_vals))")
 
@@ -1028,6 +1105,7 @@ class SpecialistRunner:
         last_payload: dict[str, Any] = {}
         last_text = ""
         turns_used = 0
+        is_build_task = "Mode: BUILD" in brief
 
         for turn in range(self._max_turns):
             rem_calls = rem_fn() if callable(rem_fn) else None
@@ -1038,16 +1116,26 @@ class SpecialistRunner:
                 if final_turn
                 else (
                     "low"
-                    if (turn > 0 or task.rework_count > 0 or self._budget.is_degraded_mode())
+                    if (
+                        is_build_task
+                        or turn > 0
+                        or task.rework_count > 0
+                        or self._budget.is_degraded_mode()
+                    )
                     else "default"
                 )
             )
             if final_turn and turn > 0:
                 messages[-1]["content"] += f"\n\n{self._protocol_instructions(tools_allowed=False)}"
 
+            turn_max_tokens = (
+                max(self._profile.max_output_tokens_reasoning, 4096)
+                if (is_build_task and not self._ws_enabled and self._profile.name != "low_mem")
+                else self._profile.max_output_tokens_reasoning
+            )
             resp, parsed = await self._llm.complete_json_with_repair(
                 messages,
-                max_tokens=self._profile.max_output_tokens_reasoning,
+                max_tokens=turn_max_tokens,
                 thinking_mode=t_mode,
             )
             self._record_llm_call(resp)
@@ -1139,6 +1227,18 @@ class SpecialistRunner:
                 getattr(p, "agent_id", None) == task.assigned_agent
                 for p in getattr(self._ws, "staged_patches", ())
             )
+            has_file_evidence = (
+                any(
+                    ev.source_type == EvidenceSourceType.FILE
+                    and (
+                        ev.owner_agent == agent_id
+                        or any(glob in ev.locator for glob in task.owner_globs)
+                    )
+                    for ev in self._scadg.get_snapshot().evidence
+                )
+                if self._ws_enabled and task.owner_globs and not has_staged_patches
+                else True
+            )
             needs_staged_edit = (
                 self._ws_enabled
                 and bool(task.owner_globs)
@@ -1153,18 +1253,20 @@ class SpecialistRunner:
                 messages.append(
                     {"role": "assistant", "content": resp.text or parsed.reasoning or "{}"}
                 )
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Workspace edit required: you emitted code or file changes in prose without "
-                            f"calling `stage_file_edit` for {task.owner_globs}. Prose alone never writes "
-                            "to disk. Call `stage_file_edit` now with "
-                            '`{"tool": "stage_file_edit", "args": {"path": "...", "new_content": "..."}}` '
-                            "before submitting your final JSON GraphDelta."
-                        ),
-                    }
+                staged_hint = (
+                    "Workspace edit required: call `read_file` via "
+                    '`{"tool_calls": [{"tool": "read_file", "args": {"path": "..."}}]}` first '
+                    f"if needed to inspect files, then call `stage_file_edit` for {task.owner_globs} via "
+                    '`{"tool": "stage_file_edit", "args": {"path": "...", "new_content": "..."}}` '
+                    "before submitting your final JSON GraphDelta."
+                    if not has_file_evidence and "```" not in probe_text
+                    else "Workspace edit required: you emitted code or file changes in prose without "
+                    f"calling `stage_file_edit` for {task.owner_globs}. Prose alone never writes "
+                    "to disk. Call `stage_file_edit` now with "
+                    '`{"tool": "stage_file_edit", "args": {"path": "...", "new_content": "..."}}` '
+                    "before submitting your final JSON GraphDelta."
                 )
+                messages.append({"role": "user", "content": staged_hint})
                 continue
             is_empty_submission = (
                 malformed_json_blob

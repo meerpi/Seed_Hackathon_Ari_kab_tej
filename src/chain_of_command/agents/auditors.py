@@ -107,6 +107,15 @@ def _stdout_proves_unsat(stdout: str) -> bool:
     return False
 
 
+_NON_DEFECT_CLASSES: frozenset[str] = frozenset(
+    {"NONE", "NO_DEFECT", "VALID", "VERIFIED", "OK", "PASS", "PASSED", "N/A", "NA"}
+)
+_NO_FIX_RE = re.compile(
+    r"^(?:no(?:ne|\s+fix|\s+action|\s+change|\s+issue|\s+defect)s?(?:\s+needed|\s+required)?|n/?a|valid|verified|already\s+verified|ok)\b",
+    re.IGNORECASE,
+)
+
+
 def _parse_defect_class(raw: Any, default: DefectClass) -> DefectClass:
     if isinstance(raw, DefectClass):
         return raw
@@ -133,13 +142,19 @@ def _parse_tickets_from_payload(
     for item in raw_items:
         if not isinstance(item, dict):
             continue
+        raw_defect = str(item.get("defect_class") or "").strip().upper()
+        if raw_defect in _NON_DEFECT_CLASSES:
+            continue
+        required_fix = str(item.get("required_fix") or "").strip()
+        if _NO_FIX_RE.match(required_fix):
+            continue
         ticket = RejectionTicket(
             ticket_id=str(item.get("ticket_id") or f"aud_{uuid.uuid4().hex[:8]}"),
             target_node_id=str(item.get("target_node_id") or "").strip(),
             defect_class=_parse_defect_class(item.get("defect_class"), default_defect),
             auditor_name=auditor_name,
             concrete_evidence=str(item.get("concrete_evidence") or "").strip(),
-            required_fix=str(item.get("required_fix") or "").strip(),
+            required_fix=required_fix,
             severity="soft" if str(item.get("severity", "hard")).lower() == "soft" else "hard",
         )
         if validate_ticket_contract(ticket):
@@ -274,6 +289,16 @@ class BlindAuditors:
         all_tickets: list[RejectionTicket] = []
         calls_used = 0
 
+        staged_patch_note = (
+            " Audit ONLY the target nodes in this slice—never reject a task for omitting unrelated files or "
+            "constraints owned by sibling parallel tasks. When STAGED_PATCH records exist, PRE_EDIT_FILE_SNAPSHOT "
+            "E_file_* records show disk state BEFORE patching, while STAGED_PATCH shows the ACTIVE PROPOSED CODE. "
+            "Verify patched claims/figures directly against STAGED_PATCH and E_sbx_*—never reject STAGED_PATCH-backed "
+            "claims for differing from pre-edit snapshots or SPEC E_file_* inputs, ignore earlier blocked CLI/subprocess "
+            "probes once STAGED_PATCH plus direct Python checks verify behavior, keep concrete_evidence under 140 chars, "
+            "and emit tickets ONLY for real defects needing fixes (return {\"tickets\": []} when valid—NEVER emit 'No fix' or valid confirmations in tickets)."
+        )
+
         if merged:
             merged_prompt = (
                 "You are a context-blind combined verification auditor (Source & Numeric Entailment, "
@@ -286,11 +311,8 @@ class BlindAuditors:
                 "reject it merely for omitting redundant ancestor IDs in its own source_ids. "
                 "EXPLICIT_ASSUMPTION and KNOWLEDGE_GAP claims backed by a declared ASSUMPTION (with sensitivity "
                 "threshold) or explicit CONDITIONAL_ON branch ARE valid transparent disclosures—never reject "
-                "them or conditional COMPUTED figures merely because the assumption is PROPOSED/unverified. "
-                "When STAGED_PATCH records exist, PRE_EDIT_FILE_SNAPSHOT E_file_* records show disk state BEFORE "
-                "patching—never reject fixed STAGED_PATCH edits, constraints, decisions, or matching claims for "
-                "differing from pre-edit snapshots or missing pre-edit new files, and ignore earlier failed CLI/subprocess "
-                "sandbox probes once STAGED_PATCH plus direct Python E_sbx_* checks verify behavior."
+                "them or conditional COMPUTED figures merely because the assumption is PROPOSED/unverified."
+                f"{staged_patch_note}"
                 f"{build_clause} "
                 'Emit ONLY JSON: {"tickets": [{"target_node_id", "defect_class", '
                 '"concrete_evidence", "required_fix"}], "z3_script": ""}.'
@@ -316,10 +338,8 @@ class BlindAuditors:
                 "already present on sibling/component nodes in the same slice. Never reject an "
                 "ASSUMPTION, EXPLICIT_ASSUMPTION, or KNOWLEDGE_GAP node for disclosing a sensitivity "
                 "boundary, and never reject conditional COMPUTED figures solely because an accompanying "
-                "ASSUMPTION notes sensitivity. When STAGED_PATCH records exist, PRE_EDIT_FILE_SNAPSHOT E_file_* "
-                "snapshots show disk state BEFORE patching—never reject fixed STAGED_PATCH edits, constraints, or matching "
-                "claims for differing from pre-edit files or earlier blocked CLI/subprocess probes once STAGED_PATCH + "
-                "direct Python checks verify them. Reject ONLY falsifiable factual defects; never emit style "
+                "ASSUMPTION notes sensitivity."
+                f"{staged_patch_note} Reject ONLY falsifiable factual defects; never emit style "
                 f'nitpicks.{build_clause} Return JSON: {{"tickets": [{{"target_node_id", "defect_class", '
                 '"concrete_evidence", "required_fix"}]}.'
             )

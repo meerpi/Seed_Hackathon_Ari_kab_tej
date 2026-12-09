@@ -465,6 +465,10 @@ class DeterministicGate:
         }
         prompt_by_id = {p.id: p for p in list(snapshot.prompt_facts) + list(delta.prompt_facts)}
         ev_by_id = {e.id: e for e in list(snapshot.evidence) + list(delta.evidence)}
+        patch_by_id = {p.patch_id: p for p in snapshot.patches}
+        if self._workspace is not None:
+            for p in getattr(self._workspace, "staged_patches", ()):
+                patch_by_id[p.patch_id] = p
 
         # Index existing active snapshot figures (excluding figures superseded/updated by this delta)
         existing_index: dict[tuple[str, str, str], list[FigureNode]] = {}
@@ -596,6 +600,8 @@ class DeterministicGate:
                     src_text = prompt_by_id[sid].quote
                 elif sid in ev_by_id:
                     src_text = ev_by_id[sid].quote_or_stdout
+                elif sid in patch_by_id:
+                    src_text = patch_by_id[sid].new_content
 
                 if src_text is not None and fig.origin != FigureOrigin.COMPUTED:
                     src_qtys = self._matcher.extract_quantities(src_text)
@@ -711,13 +717,19 @@ class DeterministicGate:
         replay_checks: dict[str, str] = {}
         constraint_checks: dict[str, str] = {}
         check_meta: dict[str, tuple[str, str, DefectClass]] = {}
-        # Deduplicate repeated replay of the same EvidenceNode across multiple COMPUTED figures.
-        ev_replay_cid: dict[str, str] = {}
+        # Deduplicate repeated replay of the same EvidenceNode or identical code across COMPUTED figures.
+        ev_replay_cid: dict[tuple[str, bool], str] = {}
         replay_targets: dict[str, list[tuple[FigureNode, str]]] = {}
 
         ev_by_id = {e.id: e for e in list(snapshot.evidence) + list(delta.evidence)}
+        prompt_by_id = {p.id: p for p in list(snapshot.prompt_facts) + list(delta.prompt_facts)}
+        patch_by_id = {p.patch_id: p for p in snapshot.patches}
+        if self._workspace is not None:
+            for p in getattr(self._workspace, "staged_patches", ()):
+                patch_by_id[p.patch_id] = p
 
-        # 1. COMPUTED figure replay checks (must cite at least one verified sandbox/Z3 evidence node)
+        # 1. COMPUTED figure replay checks (must cite at least one verified sandbox/Z3 evidence node,
+        # unless the value appears verbatim inside a cited verified FILE/PROMPT/STAGED_PATCH source).
         replay_passed: set[str] = set()
         replay_error_tickets: dict[str, list[RejectionTicket]] = {}
         replay_mismatch_tickets: dict[str, RejectionTicket] = {}
@@ -725,6 +737,8 @@ class DeterministicGate:
             if fig.origin != FigureOrigin.COMPUTED:
                 continue
             has_sandbox_source = False
+            verbatim_grounded = False
+            _, fig_norm_unit = normalize_value_and_unit(fig.value, fig.unit)
             for sid in fig.source_ids:
                 ev = ev_by_id.get(sid)
                 if ev and ev.source_type in {
@@ -733,14 +747,15 @@ class DeterministicGate:
                 }:
                     has_sandbox_source = True
                     if ev.code:
-                        cid = ev_replay_cid.get(sid)
+                        code_key = (ev.code_hash or ev.code, ev.verified)
+                        cid = ev_replay_cid.get(code_key)
                         if cid is None:
                             cid = (
                                 f"replay_{fig.id}"
                                 if f"replay_{fig.id}" not in replay_checks
                                 else f"replay_{fig.id}_{sid}"
                             )
-                            ev_replay_cid[sid] = cid
+                            ev_replay_cid[code_key] = cid
                             replay_checks[cid] = ev.code
                             check_meta[cid] = (
                                 fig.id,
@@ -749,7 +764,6 @@ class DeterministicGate:
                             )
                         replay_targets.setdefault(cid, []).append((fig, sid))
                     else:
-                        _, fig_norm_unit = normalize_value_and_unit(fig.value, fig.unit)
                         out_qtys = self._matcher.extract_quantities(ev.quote_or_stdout or "")
                         matched_out = any(
                             self._matcher.values_match(oq, fig.value, fig.unit, fig.raw_text)
@@ -781,7 +795,22 @@ class DeterministicGate:
                                 ),
                                 required_fix="Print the computed numeric value in sandbox stdout and match the FIGURE value to it.",
                             )
-            if not has_sandbox_source:
+                elif not verbatim_grounded:
+                    src_text: str | None = None
+                    if ev and ev.verified and ev.source_type == EvidenceSourceType.FILE:
+                        src_text = ev.quote_or_stdout
+                    elif sid in prompt_by_id:
+                        src_text = prompt_by_id[sid].quote
+                    elif sid in patch_by_id:
+                        src_text = patch_by_id[sid].new_content
+                    if src_text:
+                        s_qtys = self._matcher.extract_quantities(src_text)
+                        if any(
+                            self._matcher.values_match(sq, fig.value, fig.unit, fig.raw_text)
+                            for sq in s_qtys
+                        ) or self._matches_small_literal_source(src_text, fig, fig_norm_unit):
+                            verbatim_grounded = True
+            if not has_sandbox_source and not verbatim_grounded:
                 tickets.append(
                     self._make_ticket(
                         target_node_id=fig.id,
